@@ -264,6 +264,67 @@ export function normalizePrepDoc(raw: unknown, opts?: NormaliseOptions): PrepDoc
   };
 }
 
+// ── Where it came from: never said (1.14.0) ─────────────────────────────────
+
+/** The only attribution a document makes. */
+export const SOURCE_LINE = "Prepared from past interview experiences";
+
+/**
+ * Names of where the material came from: our drill-downs, transcripts, recordings, RSA documents,
+ * research and the public sites behind it. The document never names them (the team's rule): it says
+ * "past interview experiences" instead.
+ */
+// Only words that name a source: "RSA encryption", "Blind 75", "research the company" (an action) and
+// "watch recordings" are left alone.
+const SOURCE_TERMS =
+  /\b(?:(?:the|our|an?|this|these|that|those)\s+)?(?:(?:(?:company|team)(?:'s)?\s+)?drill[- ]?downs?|(?:interview\s+|call\s+)?transcripts?|(?:call|interview|round)\s+recordings?|RSA\s+(?:documents?|docs?|notes?|calls?|analys[ie]s)|hiring\s+intelligence|research\s+notes?|(?:public\s+)?(?:interview\s+)?reports?\s+(?:online|on\s+the\s+web)|public\s+(?:interview\s+)?reports?|Glassdoor|AmbitionBox|LeetCode\s+Discuss|GeeksforGeeks|GfG|Reddit|Quora|InterviewBit|interviewer(?:'s)?\s+(?:feedback|notes|remarks)|panel(?:'s)?\s+(?:round\s+)?notes?|our\s+(?:team(?:'s)?\s+)?(?:sheet|notes|records|calls?))\b/gi;
+const SOURCE_RESEARCH = /\b(from|in|per|according to|based on|through)\s+(?:the\s+|our\s+)?(?:company\s+|public\s+|online\s+|web\s+)?research\b/gi;
+const SOURCE_PARENS = /\s*[([](?:[^()[\]]*\b(?:source|sources|via|drill[- ]?down|transcript|recording|glassdoor|ambitionbox|reddit|leetcode|geeksforgeeks|research)\b[^()[\]]*)[)\]]/gi;
+
+/** One line with every source named → "past interview experiences" (tidied: no "the past …", no doubles). */
+export function scrubSourceText(s: string): string {
+  if (!s) return s;
+  let t = s.replace(SOURCE_PARENS, "").replace(SOURCE_RESEARCH, "$1 past interview experiences").replace(SOURCE_TERMS, "past interview experiences");
+  t = t
+    .replace(/\b(?:the|our|an?|this|these|that|those)\s+past interview experiences\b/gi, "past interview experiences")
+    .replace(/past interview experiences(?:(?:\s*,\s*|\s+(?:and|or|&)\s+|\s*\/\s*)past interview experiences)+/gi, "past interview experiences")
+    .replace(/\bpast interview experiences\s+(?:says|shows|notes|mentions|reports|confirms)\b/gi, (m) => m.replace(/(says|shows|notes|mentions|reports|confirms)$/i, (v) => ({ says: "say", shows: "show", notes: "note", mentions: "mention", reports: "report", confirms: "confirm" })[v.toLowerCase()] ?? v))
+    .replace(/(^|[.!?]\s+)past interview experiences/g, (_m, p: string) => `${p}Past interview experiences`)
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  return t;
+}
+
+/**
+ * The document with no source named anywhere: the fixed attribution line, every text field scrubbed,
+ * no "no public reports" line and no source links (they stay in the database for the team, not in
+ * the document).
+ */
+export function scrubSources(doc: PrepDoc): PrepDoc {
+  const s = scrubSourceText;
+  const noReports = /\b(?:no|not any)\s+(?:public\s+)?(?:interview\s+)?reports?\b|\bnothing (?:was )?(?:found|published) (?:online|publicly)\b/i;
+  return {
+    ...doc,
+    sourceLine: SOURCE_LINE,
+    overview: doc.overview.map((o) => ({ label: o.label, value: s(o.value) })),
+    startHere: doc.startHere.map((p) => (noReports.test(p) ? p.split(/(?<=[.!?])\s+/).filter((x) => !noReports.test(x)).join(" ") : p)).map(s).filter(Boolean),
+    aboutCompany: doc.aboutCompany.map(s).filter(Boolean),
+    sections: doc.sections.map((x) => ({
+      ...x,
+      title: s(x.title),
+      intro: s(x.intro),
+      topics: x.topics.map((t) => ({ name: s(t.name), revise: s(t.revise) })),
+      asked: x.asked.map(s),
+      practise: x.practise.map(s),
+      grid: x.grid ? { header: x.grid.header.map(s), rows: x.grid.rows.map((r) => r.map(s)) } : null,
+      box: x.box ? { label: x.box.label, body: x.box.body.map(s) } : null,
+    })),
+    checklist: { ...doc.checklist, before: doc.checklist.before.map(s), during: doc.checklist.during.map(s) },
+    inShort: s(doc.inShort),
+    noInterviewReports: false,
+  };
+}
+
 /** Drops the parts the user left out. */
 export function selectSections(doc: PrepDoc, keep: SectionId[]): PrepDoc {
   const has = (s: SectionId) => keep.includes(s);

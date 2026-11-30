@@ -24,6 +24,7 @@ import {
   isActiveShare,
   isLiveInterview,
   matchRow,
+  notShareTab,
   MAX_ROWS_PER_TAB,
   outcomeOfValue,
   parseCrpsMaster,
@@ -131,6 +132,20 @@ test("header: found within the first 6 rows; round columns by name, links / time
   );
   // Seven banner rows: the header is out of reach (not guessed).
   assert.equal(findTabColumns([[], [], [], [], [], [], roundHeader]), null);
+});
+
+test("tabs that aren't shares: platform exports pasted in, SheetN scratch tabs (1.14.0)", () => {
+  const exportRows = [["fullName", "Mobile Number", "tr1Status", "dsaInterviewQualifyingStatus", "journeyStatus (read-only)", "Resume"], ["Asha", "9000000001", "Rejected", "Qualified", "x", ""]];
+  const ec = tabColumns(exportRows)!;
+  assert.ok(ec, "the header is still found");
+  assert.equal(notShareTab({ title: "Edge 2027 Pool" }, exportRows, ec), true);
+  assert.equal(notShareTab({ title: "Applied Users" }, exportRows, ec), false, "an applications tab is read as applications");
+  const scratch = [["Name", "Phone", "Resume"], ["Asha", "9000000001", "https://files.example.com/r.pdf"]];
+  const sc = tabColumns(scratch)!;
+  assert.equal(notShareTab({ title: "Sheet3" }, scratch, sc), true);
+  assert.equal(notShareTab({ title: "Shortlisted Profiles" }, scratch, sc), false);
+  const withRounds = [["Name", "Phone", "TR Round 1"], ["Asha", "9000000001", "Selected"]];
+  assert.equal(notShareTab({ title: "Sheet1" }, withRounds, tabColumns(withRounds)!), false, "a SheetN tab with rounds is a real list");
 });
 
 test("header: no phone column, or nothing about a process, is not a share list", () => {

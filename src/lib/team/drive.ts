@@ -72,7 +72,8 @@ export async function findPrepDoc(company: string, round: string): Promise<{ id:
     });
     const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "");
     const r = norm(round);
-    const hit = (res.data.files ?? []).find((f) => !r || norm(f.name ?? "").includes(r));
+    // A personal copy ("… Preparation Guide – Asha", 1.14.0) is never taken for the shared guide.
+    const hit = (res.data.files ?? []).find((f) => !/preparation guide\s*[–-]\s*\S/i.test(f.name ?? "") && (!r || norm(f.name ?? "").includes(r)));
     return hit?.id ? { id: hit.id, url: hit.webViewLink ?? `https://docs.google.com/document/d/${hit.id}/edit`, name: hit.name ?? "" } : null;
   });
 }

@@ -40,7 +40,7 @@ export function whatsappPrepDoc(c: DraftContext): string {
     `Here is your preparation document for the ${roundText(c)} interview${c.interviewWhen ? ` on ${c.interviewWhen}` : ""}.`,
     c.docUrl ? c.docUrl : false,
     "",
-    "Please go through it fully before our prep call. It has the questions asked in this company's interviews and what to focus on.",
+    "Please go through it fully before our prep call. It is prepared from past interview experiences: the questions asked and what to focus on.",
     "",
     `${c.mentor}`,
     "NxtWave Placements",

@@ -133,9 +133,17 @@ test("forms: application forms count, availability / assignment forms and our sh
   const cols = findApplicationColumns(form, "Total Applied")!;
   const read = readApplicationRows(form, cols, Date.UTC(2026, 11, 1));
   assert.equal(read[1].appliedAt, IST("2026-10-03 09:00:00").getTime());
-  // Nothing in the column decides it: a form is day-first (Indian locale), an export month-first.
+  // Nothing in the column decides it: the spreadsheet's locale does (en_IN day-first, en_US month-first);
+  // without one, month-first (every sheet whose order could be told was m/d/yyyy — 1.14.0 audit).
   const undecided = [form[0], ["3/10/2026 9:00:00", "Ravi", "9000000002", "", ""]];
-  assert.equal(readApplicationRows(undecided, findApplicationColumns(undecided, "Total Applied")!, Date.UTC(2026, 11, 1))[0].appliedAt, IST("2026-10-03 09:00:00").getTime());
+  const cols2 = findApplicationColumns(undecided, "Total Applied")!;
+  assert.equal(readApplicationRows(undecided, cols2, Date.UTC(2026, 11, 1))[0].appliedAt, IST("2026-03-10 09:00:00").getTime());
+  assert.equal(readApplicationRows(undecided, cols2, Date.UTC(2026, 11, 1), "en_IN")[0].appliedAt, IST("2026-10-03 09:00:00").getTime());
+  assert.equal(readApplicationRows(undecided, cols2, Date.UTC(2026, 11, 1), "en_US")[0].appliedAt, IST("2026-03-10 09:00:00").getTime());
+  // Long dates from platform exports.
+  assert.equal(parseAppliedAt("August 5, 2026, 5:04 PM", "unknown", Date.UTC(2026, 11, 1)), IST("2026-08-05 17:04:00").getTime());
+  assert.equal(parseAppliedAt("5 Aug 2026 17:04", "unknown", Date.UTC(2026, 11, 1)), IST("2026-08-05 17:04:00").getTime());
+  assert.equal(parseAppliedAt("Sept 30, 2026", "unknown", Date.UTC(2026, 11, 1)), IST("2026-09-30 00:00:00").getTime());
   const exp = [EXPORT_HEAD, ["3/10/2026 9:00:00", "uid-ravi-0002", "JOB-A", "", "Ravi", "9000000002", "", "", ""]];
   assert.equal(readApplicationRows(exp, findApplicationColumns(exp, "Applied Users")!, Date.UTC(2026, 11, 1))[0].appliedAt, IST("2026-03-10 09:00:00").getTime());
   // A form belongs to the sheet's only job, or to the job whose role its title names.

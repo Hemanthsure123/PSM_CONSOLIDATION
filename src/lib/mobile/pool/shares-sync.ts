@@ -4,7 +4,7 @@ import { query, transaction } from "@/lib/db/client";
 import { env } from "@/lib/env";
 import { UserError } from "@/lib/mobile/http";
 import { refreshHubspotDeals } from "@/lib/hubspot/deals";
-import { poolLookup } from "@/lib/mobile/pool/applications";
+import { mapLimit, poolLookup } from "@/lib/mobile/pool/applications";
 import { syncApplications } from "@/lib/mobile/pool/applications-sync";
 import { notifyShareEvents, type ShareNotice } from "@/lib/mobile/pool/notify";
 import { academySchemaReady, companiesSchemaReady, feedbackSchemaReady, hasRunBefore } from "@/lib/mobile/pool/schema";
@@ -74,7 +74,9 @@ const MASTER_ID = "1y1FgqMNvSFR8f3HRHlb4RYP1rDIDfRTYN5GwD6IXg7U";
  * 023 has added the column, so a deploy before the migration doesn't use up the re-read.
  */
 export const SHARE_RULES_VERSION = "2026-11-27.status";
-export const SHARE_RULES_VERSION_RESUME = "2026-11-28.resume";
+// 1.14.0: platform exports and "SheetN" scratch tabs aren't shares; form dates by the sheet's locale —
+// every sheet is read again once, silently.
+export const SHARE_RULES_VERSION_RESUME = "2026-12-01.tabs";
 
 /** The master sheet and tab (ACADEMY_CRP_SHEET / ACADEMY_CRP_TAB override them). */
 export function crpMaster(): { spreadsheetId: string; tab: string } {
@@ -323,11 +325,12 @@ async function runSync(by: string): Promise<SharesSyncResult> {
     const now = Date.now();
     const plan: { sheet: MasterSheet; meta: DriveMeta; priority: number; tried: number }[] = [];
     const noAccess: { id: string; error: string }[] = [];
-    for (const sheet of master.sheets) {
+    // Drive's modifiedTime for every sheet, 5 at a time (one at a time with a pause took ~3.5 min a run).
+    const metas = await mapLimit(master.sheets, 5, (sheet) => driveMeta(sheet.sheetId));
+    for (const [i, sheet] of master.sheets.entries()) {
       const st = states.get(sheet.sheetId);
-      const meta = await driveMeta(sheet.sheetId);
+      const meta = metas[i];
       out.sheetsChecked++;
-      await sleep(100);
       const triedRecently = st?.last_tried_at ? now - st.last_tried_at.getTime() < STALE_MS : false;
       const stale = !st?.last_read_at || now - st.last_read_at.getTime() >= STALE_MS;
       if (!meta.ok && meta.noAccess) {

@@ -139,8 +139,16 @@ export function parseSheetDate(value: unknown): { at: Date; explicitMeridiem: bo
     const utc = Date.UTC(Number(m[3]), Number(m[1]) - 1, Number(m[2]), hour, Number(m[5] ?? 0), Number(m[6] ?? 0));
     return { at: new Date(utc - IST_OFFSET_MS), explicitMeridiem: Boolean(meridiem) };
   }
-  const iso = Date.parse(s);
-  return Number.isFinite(iso) ? { at: new Date(iso), explicitMeridiem: true } : null;
+  // Anything else ("19 Oct 2026,12:05", "Oct 19, 2026 12:05 PM", ISO): with an explicit zone as
+  // written; without one, as India time. (Date.parse reads zone-less text in the server's own zone —
+  // UTC on Render — which put such rows 5½ hours late.)
+  const parsed = Date.parse(s.replace(/,(?=\s*\d{1,2}:\d{2})/, " "));
+  if (!Number.isFinite(parsed)) return null;
+  const meridiem = /\b[ap]\.?m\.?\b/i.test(s);
+  if (/(?:z|gmt|utc|[+-]\d{2}:?\d{2})\s*$/i.test(s)) return { at: new Date(parsed), explicitMeridiem: true };
+  const d = new Date(parsed);
+  const wall = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds());
+  return { at: new Date(wall - IST_OFFSET_MS), explicitMeridiem: meridiem || d.getHours() >= 13 };
 }
 
 /**

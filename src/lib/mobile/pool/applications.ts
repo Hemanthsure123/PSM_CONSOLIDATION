@@ -113,6 +113,18 @@ export type DateOrder = "dmy" | "mdy" | "unknown";
 const SLASH = /^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})(?:,?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?)?$/i;
 const ISO = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?)?(z|[+-]\d{2}:?\d{2})?$/i;
 const SERIAL = /^\d{5}(?:\.\d+)?$/;
+/** "August 5, 2026, 5:04 PM" / "Aug 5, 2026 17:04" / "5 August 2026 5:04 PM" (platform exports' long dates). */
+const LONG_MDY = /^([a-z]{3,9})\.?\s+(\d{1,2}),?\s+(\d{4})(?:,?\s+(?:at\s+)?(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?)?$/i;
+const LONG_DMY = /^(\d{1,2})\s+([a-z]{3,9})\.?,?\s+(\d{4})(?:,?\s+(?:at\s+)?(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?)?$/i;
+const MONTH_NAMES = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+const monthOf = (name: string) => MONTH_NAMES.indexOf(name.slice(0, 3).toLowerCase());
+
+/** A spreadsheet locale's date order: en_US and a few others write month-first; most (en_IN, en_GB …) day-first. Null when unknown. */
+export function localeOrder(locale: string | undefined | null): DateOrder | null {
+  const l = String(locale ?? "").trim();
+  if (!l) return null;
+  return /^(en_US|en_PH|en_CA|es_US|fil|en_BZ)/i.test(l) ? "mdy" : "dmy";
+}
 
 /**
  * Whether a column's slash dates are day-first or month-first: one value with a first part above 12
@@ -172,6 +184,20 @@ export function parseAppliedAt(raw: unknown, order: DateOrder = "unknown", now =
     if (ap === "pm" && h < 12) h += 12;
     if (ap === "am" && h === 12) h = 0;
     ms = month >= 1 && month <= 12 && day >= 1 && day <= 31 ? Date.UTC(y, month - 1, day, h, mi, s) - IST_MS : null;
+  } else if (LONG_MDY.test(t) || LONG_DMY.test(t)) {
+    const m = t.match(LONG_MDY);
+    const d = m ? null : t.match(LONG_DMY);
+    const month = monthOf(m ? m[1] : d![2]);
+    const day = Number(m ? m[2] : d![1]);
+    const y = Number(m ? m[3] : d![3]);
+    const g = (m ?? d)!;
+    let h = Number(g[4] ?? 0);
+    const mi = Number(g[5] ?? 0);
+    const s = Number(g[6] ?? 0);
+    const ap = (g[7] ?? "").toLowerCase();
+    if (ap === "pm" && h < 12) h += 12;
+    if (ap === "am" && h === 12) h = 0;
+    ms = month >= 0 && day >= 1 && day <= 31 ? Date.UTC(y, month, day, h, mi, s) - IST_MS : null;
   } else if (SERIAL.test(t)) {
     // Days since 1899-12-30 in the sheet's own time zone (India).
     ms = Math.round((Number(t) - 25569) * 86_400_000) - IST_MS;
@@ -198,11 +224,12 @@ export interface ApplicationRow {
 export const normJobId = (raw: unknown) => cellText(raw, 80).toLowerCase();
 
 /** The data rows of an applications tab, at most MAX_ROWS_PER_TAB. Rows naming nobody are skipped. */
-export function readApplicationRows(rows: unknown[][], cols: ApplicationColumns, now = Date.now()): ApplicationRow[] {
+export function readApplicationRows(rows: unknown[][], cols: ApplicationColumns, now = Date.now(), locale?: string): ApplicationRow[] {
   const end = Math.min(rows.length, cols.headerRow + 1 + MAX_ROWS_PER_TAB);
   const seen = cols.appliedAt === null ? "unknown" : dateOrderOf(rows.slice(cols.headerRow + 1, end).map((r) => String(r?.[cols.appliedAt!] ?? "")));
-  // Undecided: platform exports write month-first; Google Forms here are in an Indian locale (day-first).
-  const order: DateOrder = seen !== "unknown" ? seen : cols.source === "form" ? "dmy" : "mdy";
+  // Undecided (every day ≤ 12): the spreadsheet's locale decides (a form writes its timestamps in it);
+  // without it, month-first — every form and export whose order could be told was m/d/yyyy (audit, Nov 2026).
+  const order: DateOrder = seen !== "unknown" ? seen : localeOrder(locale) ?? "mdy";
   const out: ApplicationRow[] = [];
   for (let i = cols.headerRow + 1; i < end; i++) {
     const r = rows[i] ?? [];
@@ -359,7 +386,7 @@ export function buildApplications(
     if (cols.source === "form" && t.info.hidden) continue;
     tabsRead++;
     const tabJob = only || (cols.source === "form" ? jobOfTitle(t.info.title, sheet.jobs ?? []) : "");
-    for (const row of readApplicationRows(t.rows, cols, now)) {
+    for (const row of readApplicationRows(t.rows, cols, now, t.info.locale)) {
       rowsSeen++;
       const m = matchApplicant(row, pool);
       if (!m) continue;
@@ -416,4 +443,18 @@ export function internalSheetsOf(reqs: { internalSheetId?: string | null; compan
     by.set(r.internalSheetId, s);
   }
   return [...by.values()];
+}
+
+/** [fn] over [items] with at most [limit] running at once; results in input order. */
+export async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i], i);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
+  return out;
 }

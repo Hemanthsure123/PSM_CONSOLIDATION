@@ -156,7 +156,11 @@ export async function pushToUser(p: PushRequest): Promise<{ delivered: number; s
       const outcome = await sendOne(d.fcm_token, data, accessToken);
       if (outcome === "ok") delivered++;
       else failed++;
-      if (outcome === "dead") await query("delete from app.devices where fcm_token = $1", [d.fcm_token]);
+      if (outcome === "dead") {
+        // Logged so a person who stops getting notifications can be traced (their phone re-registers on next open).
+        await query("delete from app.devices where fcm_token = $1", [d.fcm_token]);
+        console.warn(`[push] removed a device Firebase no longer knows (${p.email}); ${devices.length - 1} left for that person`);
+      }
     }
   }
   if (p.dedupeKey) {

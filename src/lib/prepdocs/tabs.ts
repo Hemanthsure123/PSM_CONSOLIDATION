@@ -17,7 +17,9 @@ export interface DocTab {
   level: number;
 }
 
-const TTL = 10 * 60_000;
+const TTL = 6 * 3600_000;
+/** A document the Docs API can't read (an uploaded .docx, no access) is not asked again for a day. */
+const MISS_TTL = 24 * 3600_000;
 const g = globalThis as unknown as { __docTabs?: Map<string, { at: number; tabs: DocTab[] | null }> };
 const cache = (g.__docTabs ??= new Map());
 
@@ -42,13 +44,15 @@ function flatten(tabs: docs_v1.Schema$Tab[] | undefined, level = 0, out: DocTab[
 }
 
 /**
- * The tabs of a Google Doc (with sub-tabs), or null when they can't be read. Cached 10 minutes per
- * document version ([modifiedAt]), so the documents screen stays fast.
+ * The tabs of a Google Doc (with sub-tabs), or null when they can't be read. Cached per document
+ * version ([modifiedAt]) for 6 hours; a failure for a day (it was retried on every open before).
  */
 export async function docTabs(fileId: string, modifiedAt: string | null): Promise<DocTab[] | null> {
   const key = `${fileId}|${modifiedAt ?? ""}`;
   const hit = cache.get(key);
-  if (hit && Date.now() - hit.at < TTL) return hit.tabs;
+  if (hit && Date.now() - hit.at < (hit.tabs ? TTL : MISS_TTL)) return hit.tabs;
+  // The same document failing under an older version key: still unreadable, don't retry yet.
+  for (const [k, v] of cache) if (k.startsWith(`${fileId}|`) && v.tabs === null && Date.now() - v.at < MISS_TTL) return null;
   let tabs: DocTab[] | null = null;
   if (!(await docsAvailable())) return null;
   try {

@@ -14,7 +14,7 @@ import {
   type Priority,
   TRACK_LABEL,
 } from "@/lib/mobile/pool/parse";
-import { bestOutcome, bestStatus, isActiveStatus, type ShareDto, type ShareOutcome, type ShareStatus } from "@/lib/mobile/pool/shares";
+import { bestOutcome, bestStatus, isActiveStatus, type ShareDto, type ShareOutcome, type ShareStatus, STATUS_RANK } from "@/lib/mobile/pool/shares";
 import { lastSharesSync, type ShareRow, sharesByUid } from "@/lib/mobile/pool/shares-store";
 import { groupKeyOf, type PoolGroupDto, poolGroups, poolSummary, type PoolSummaryDto } from "@/lib/mobile/pool/summary";
 import { lastPoolSync } from "@/lib/mobile/pool/sync";
@@ -22,6 +22,8 @@ import { assessmentInfo, type AssessmentScore } from "@/lib/pool/scores/catalogu
 import { scoresFor } from "@/lib/pool/scores/queries";
 import { rsaDocumentsForPhone } from "@/lib/rsa/list";
 import { feedbackDocsForDetail } from "@/lib/feedback-docs/docs";
+import { applicationsOf, applyingFor } from "@/lib/mobile/pool/applying";
+import type { ApplyingDto } from "@/lib/mobile/pool/applying-model";
 
 /**
  * Academy priority pool — what the app reads and what mentors change.
@@ -335,11 +337,13 @@ export interface PoolItemDto {
    * Company sheets the candidate is in (null: the shares were never synced). 1.12.0: count / active
    * count profiles we shared only; applied = rows in applications tabs (the candidate applied).
    */
-  shares: { count: number; active: number; applied: number; companies: string[]; latest: ShareDto | null } | null;
+  shares: { count: number; active: number; applied: number; companies: string[]; latest: ShareDto | null; best: ShareDto | null } | null;
   /** The most advanced outcome across companies (1.10 enum); null when never shared. */
   stage: ShareOutcome | null;
   /** 1.12.0: the most advanced status across companies (shared rows, else applications); null when in no company sheet. */
   status: ShareStatus | null;
+  /** 1.14.0: actively applying this month (applied to ≥ 50% of this month's companies they could apply to); null before migration 023. */
+  applying: Omit<ApplyingDto, "appliedTo"> | null;
   updatedAt: string;
 }
 
@@ -358,6 +362,8 @@ export interface PoolListDto {
   groups: PoolGroupDto[];
   /** When the company sheets were last synced (null: never). */
   sharesSyncedAt: string | null;
+  /** 1.14.0: the month the applying tags are about and how many of the listed candidates are in each (null before migration 023). */
+  applying: { month: string; monthLabel: string; active: number; inactive: number; unknown: number } | null;
 }
 
 /** A row counts as shared when it is a profile tab, or an applications tab with a round filled in. */
@@ -373,12 +379,22 @@ function shareSummary(rows: ShareRow[]): NonNullable<PoolItemDto["shares"]> {
   for (const r of [...shared, ...rows.filter((x) => !isSharedRow(x))]) {
     if (companies.length < 5 && !companies.some((c) => c.toLowerCase() === r.dto.company.toLowerCase())) companies.push(r.dto.company);
   }
+  // Counted per company, not per tab: one sheet with "Applied Users" and "Academy Applied" is one company.
+  const companyOf = (r: ShareRow) => r.dto.company.trim().toLowerCase();
+  const sharedCos = new Set(shared.map(companyOf));
+  const activeCos = new Set(shared.filter((r) => isActiveStatus(r.dto.status)).map(companyOf));
+  const appliedOnly = new Set(rows.filter((r) => !isSharedRow(r)).map(companyOf).filter((c) => !sharedCos.has(c)));
+  // The row that holds the candidate's best status (what the card's chip shows), newest first on ties.
+  const pool = shared.length ? shared : rows;
+  let best: ShareRow | null = null;
+  for (const r of pool) if (!best || STATUS_RANK[r.dto.status] > STATUS_RANK[best.dto.status]) best = r;
   return {
-    count: shared.length,
-    active: shared.filter((r) => isActiveStatus(r.dto.status)).length,
-    applied: rows.length - shared.length,
+    count: sharedCos.size,
+    active: activeCos.size,
+    applied: appliedOnly.size,
     companies,
     latest: shared[0]?.dto ?? rows[0]?.dto ?? null,
+    best: best?.dto ?? null,
   };
 }
 
@@ -401,7 +417,14 @@ export async function listPool(user: RosterUser): Promise<{ body: PoolListDto; e
     lastSharesSync(),
   ]);
   const ids = rows.map((r) => Number(r.candidate_id)).filter((n) => n > 0);
-  const [scores, interviews] = await Promise.all([scoresFor(ids), interviewsByPhone(rows.map((r) => r.phone ?? ""))]);
+  const [scores, interviews, applying] = await Promise.all([
+    scoresFor(ids),
+    interviewsByPhone(rows.map((r) => r.phone ?? "")),
+    applyingFor(rows.map((r) => ({ uid: r.uid, yog: r.yog })), { all: true }).catch((err) => {
+      console.warn("[pool] applying tags unavailable:", err instanceof Error ? err.message.slice(0, 160) : err);
+      return null;
+    }),
+  ]);
   const today = dayOf(new Date());
   const roster2 = new Map(roster.map((u) => [u.email, u]));
   const items: PoolItemDto[] = rows.map((r) => {
@@ -445,6 +468,13 @@ export async function listPool(user: RosterUser): Promise<{ body: PoolListDto; e
       shares: own ? shareSummary(own) : null,
       stage: own ? bestOutcome(own.filter(isSharedRow).map((x) => x.dto.outcome)) : null,
       status: own ? candidateStatus(own) : null,
+      // The company names stay in the detail: the list carries the numbers only.
+      applying: (() => {
+        const a = applying?.get(r.uid);
+        if (!a) return null;
+        const { appliedTo: _names, ...summary } = a;
+        return summary;
+      })(),
       updatedAt: (r.state_updated_at && r.state_updated_at > r.updated_at ? r.state_updated_at : r.updated_at).toISOString(),
     };
   });
@@ -473,6 +503,12 @@ export async function listPool(user: RosterUser): Promise<{ body: PoolListDto; e
     summary: poolSummary(summaryItems),
     groups: poolGroups(summaryItems),
     sharesSyncedAt: sharesSyncedAt?.toISOString() ?? null,
+    applying: (() => {
+      const first = items.find((i) => i.applying)?.applying;
+      if (!first) return null;
+      const count = (st: string) => items.filter((i) => i.applying?.status === st).length;
+      return { month: first.month, monthLabel: first.monthLabel, active: count("active"), inactive: count("inactive"), unknown: count("unknown") };
+    })(),
   };
   // Day-bucketed so "upcoming" counts roll over at midnight even when nothing else changed.
   const etag = `"${createHash("sha1").update(JSON.stringify(body)).update(today).digest("hex").slice(0, 32)}"`;
@@ -533,7 +569,7 @@ export async function poolDetail(user: RosterUser, uid: string) {
   const roster = await listRoster();
   const r = await visibleCandidate(user, uid, roster);
   const candidateId = Number(r.candidate_id);
-  const [scores, interviews, resumes, events, meetings, rsaDocuments, shares, feedbackDocuments] = await Promise.all([
+  const [scores, interviews, resumes, events, meetings, rsaDocuments, shares, feedbackDocuments, applying, applications] = await Promise.all([
     candidateId > 0 ? scoresFor([candidateId]) : Promise.resolve({} as Record<number, AssessmentScore[]>),
     interviewsByPhone([r.phone ?? ""]),
     query<ResumeRow>(
@@ -551,6 +587,8 @@ export async function poolDetail(user: RosterUser, uid: string) {
     rsaDocumentsForPhone(r.phone ?? "").catch(() => []),
     sharesByUid([uid]),
     feedbackDocsForDetail(user, uid, r.canEdit && Boolean(r.mentor_name.trim()), roster).catch(() => []),
+    applyingFor([{ uid, yog: r.yog }]).catch(() => null),
+    applicationsOf(uid).catch(() => []),
   ]);
   const all = (candidateId > 0 ? scores[candidateId] ?? [] : []).map(scoreDto);
   const latest = latestPerAssessment(candidateId > 0 ? scores[candidateId] ?? [] : []);
@@ -586,6 +624,10 @@ export async function poolDetail(user: RosterUser, uid: string) {
     shares: (shares?.get(uid) ?? []).map((x) => x.dto),
     /** 1.13.0: the candidate's feedback documents, newest period first (at most 5). */
     feedbackDocuments,
+    /** 1.14.0: actively applying this month (null before migration 023). */
+    applying: applying?.get(uid) ?? null,
+    /** 1.14.0: every company where the candidate applied, newest first (at most 300). */
+    applications,
     resumes: resumes.map((x) => resumeDto(x, roster)),
     meetings: meetings.map((m) => ({
       id: m.id,

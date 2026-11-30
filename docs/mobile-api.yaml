@@ -1,9 +1,37 @@
 openapi: 3.1.0
 info:
   title: PSM Shortlisting — mobile API
-  version: 1.13.0
+  version: 1.14.0
   description: |
     The contract between the Android app (private repo `psm-android`) and this server.
+
+    1.14.0 (server side; migration 024, which the server detects: before it, personal prep documents
+    answer 503 not_ready and the rest keeps working):
+    - Prep documents never say where their content came from: the line under the title is always
+      "Prepared from past interview experiences", every mention of drill-downs, transcripts,
+      recordings, RSA documents, research or public sites becomes "past interview experiences", and
+      the source links are no longer printed (they stay in the database for the team).
+    - Personal prep documents: POST /preps/{prepId}/documents with resume "on" writes a personal copy
+      for that candidate — the job + round's guide plus "Your Resume for This Round" (the projects to
+      lead with and how to pitch them, the questions the resume invites, what the company expects that
+      the resume doesn't show, the skills to defend) — built from the resume the company got (the
+      company sheet's resume link; else the stored application; else the drill-down row; or a link the
+      mentor pastes). Its own Google Doc and link; the shared guide never carries anyone's resume. GET
+      documents: `personal` (supported, candidate, resume) and PrepDocument.personal / candidate. The
+      WhatsApp draft and "Mark prep given" use the candidate's personal copy when there is one.
+    - Pool card counts and chip: shares.count / active / applied count distinct companies (one sheet with
+      two applications tabs is one company), and shares.best is the share behind PoolItem.status — the
+      card shows its status and company (it showed latest, so a selected candidate could look rejected).
+    - Fixes from the data audit: Google Form dates follow the spreadsheet's locale (else month-first),
+      long export dates ("August 5, 2026, 5:04 PM") are read, NxtWave platform exports pasted into a
+      company sheet and "SheetN" scratch tabs aren't counted as shares (every sheet is re-read once,
+      silently), a "Panel didn't join" interview is no longer the candidate's no-show (state other),
+      control-sheet dates typed as text are India time.
+    - Actively applying: PoolItem.applying / PoolDetail.applying — whether the candidate applied to at
+      least 50% of this month's companies they could apply to (CRP month; the companies whose
+      applications we can read; their year of passing in the requirement's Pass Out Year and no
+      college-only limit — an application always counts). PoolList.applying has the month and how many
+      candidates are in each state. PoolDetail.applications: every company where the candidate applied.
 
     1.13.0 (server side; migration 023, which the server detects: before it, the feedback documents
     answer 503 not_ready and the rest keeps working):
@@ -946,7 +974,14 @@ paths:
         (what company research would search — the app shows it and the mentor confirms before anything is searched) }.
         sources[].kind is drilldown | transcript | rsa (an RSA document of an earlier candidate for the same company AND round).
         PrepDocument = { id, kind: gdoc|notion, url, title, version, round, updatedAt,
-        updatedBy, sections, status: up_to_date|update_available, reasons, lastChanges, unverified }.
+        updatedBy, sections, status: up_to_date|update_available, reasons, lastChanges, unverified,
+        personal: boolean (1.14.0: this candidate's personal copy, built with their resume), candidate: string|null (its first name) }.
+        documents lists the job + round's shared guide(s) and this candidate's personal copy (never another candidate's).
+        1.14.0 personal = { supported: boolean (false before migration 024, or when the row has no phone or name),
+        candidate: string (first name), resume: { available: boolean, url: string|null, source: company_sheet|application|drilldown|null,
+        where: string|null ("Stan company sheet · Shortlisted", or "The company sheet is slow to read: try again") } } —
+        the resume a personal copy would use, found within about 12 s.
+        whatsapp uses the personal copy's link when there is one.
       parameters: [{ $ref: "#/components/parameters/PrepId" }]
       responses:
         "200": { description: "OK" }
@@ -969,11 +1004,13 @@ paths:
                 linkedin: { type: string, format: uri }
                 sections: { type: array, items: { type: string, enum: [overview, start_here, about_company, topics, checklist, summary] }, description: "topics is required" }
                 tabs: { type: object, additionalProperties: { type: array, items: { type: string } }, description: "{ [source url]: [tab id] } — required (at least one tab) for every chosen source that lists tabs; only those tabs are read" }
-                research: { type: string, enum: ["on", "off"], default: "off", description: "on = the mentor confirmed researchPlan; only questions from sources that name the company are used, and the sources line lists only pages the search returned. Absent = off." }
+                research: { type: string, enum: ["on", "off"], default: "off", description: "on = the mentor confirmed researchPlan; only questions from sources that name the company are used. Absent = off. (Nothing in the document says research was done: no source is ever named.)" }
+                resume: { type: string, enum: ["on", "off"], default: "off", description: "1.14.0. on = this candidate's personal copy: the guide plus \"Your Resume for This Round\" built from their resume (its own Google Doc; one per candidate, job, round and kind). Absent = off: the shared guide." }
+                resumeUrl: { type: string, format: uri, description: "1.14.0, with resume on: a resume link the mentor pasted (replaces the one found in the company sheet)" }
       responses:
-        "202": { description: "The run (poll /preps/runs/{runId}) — the same run when one is already in progress. Documents use format v2 (the team's master prompt): title block, overview, START HERE, [About], numbered sections with real vs practice questions, checklist, IN SHORT, [sources]; at most 7 pages." }
-        "422": { description: "no_sources / no_tabs / invalid_sections" }
-        "503": { description: "team_not_connected / notion_not_configured" }
+        "202": { description: "The run (poll /preps/runs/{runId}) — the same run when one is already in progress for that document. Documents use format v2 (the team's master prompt): title block (the line under it is always \"Prepared from past interview experiences\"), overview, START HERE, [About], numbered sections with real vs practice questions, checklist, IN SHORT; at most 7 pages. A personal copy's section 1 is \"Your Resume for This Round\" (tag RESUME-SPECIFIC; its questions are practice questions)." }
+        "422": { description: "no_sources / no_tabs / invalid_sections / no_resume (1.14.0: no resume found for the candidate: paste a link) / invalid_resume_url / no_candidate (the row has no phone or name)" }
+        "503": { description: "team_not_connected / notion_not_configured / not_ready (1.14.0: resume on before migration 024)" }
 
   /preps/{prepId}/documents/edit-access:
     post:
@@ -990,7 +1027,7 @@ paths:
     get:
       tags: [prep-document]
       x-phase: P5
-      summary: "Progress of a document run: { id, status: queued|running|done|failed, step, error, mode: create|update, kind, result: { url, title, changes, unverified, sections, model, skipped, pageBudget, cuts, research }, createdAt }."
+      summary: "Progress of a document run: { id, status: queued|running|done|failed, step, error, mode: create|update, kind, result: { url, title, changes, unverified, sections, model, skipped, pageBudget, cuts, research, personal: { resume: where the resume came from, model, dropped: how many of the model's claims about the resume were dropped for not being in it } | null (1.14.0) }, createdAt }. A personal copy's steps add \"Reading the candidate's resume\" and \"Personalising with the resume\"; a resume that can't be downloaded or read fails the run with a sentence saying so."
       parameters:
         - { name: runId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
@@ -2417,14 +2454,51 @@ components:
           type: [object, "null"]
           description: "1.10.0. The company sheets the candidate is in. Null when the shares were never synced (unknown, not never shared)."
           properties:
-            count: { type: integer }
-            active: { type: integer, description: "Still going: outcome in_process / on_hold / unknown, and the master doesn't mark the requirement closed" }
+            count: { type: integer, description: "1.14.0: distinct companies the profile was shared with (was: rows / tabs)" }
+            active: { type: integer, description: "Distinct companies still going: outcome in_process / on_hold / unknown, and the master doesn't mark the requirement closed (1.14.0: companies, was rows)" }
             companies: { type: array, maxItems: 5, items: { type: string }, description: "Distinct companies, newest activity first" }
-            latest: { oneOf: [{ $ref: "#/components/schemas/Share" }, { type: "null" }] }
-            applied: { type: integer, description: "1.12.0. Rows in applications tabs with nothing filled in (the candidate applied; not counted in count / active)" }
+            latest: { oneOf: [{ $ref: "#/components/schemas/Share" }, { type: "null" }], description: "The newest activity" }
+            best: { oneOf: [{ $ref: "#/components/schemas/Share" }, { type: "null" }], description: "1.14.0. The share holding the candidate's best status (PoolItem.status) — the card's status chip and its company come from this, not from latest" }
+            applied: { type: integer, description: "1.12.0. Companies where the candidate is only in an applications tab (1.14.0: distinct companies, not counted in count / active)" }
         stage: { oneOf: [{ $ref: "#/components/schemas/ShareOutcome" }, { type: "null" }], description: "1.10.0. The most advanced outcome across companies (selected > in_process > on_hold > unknown > no_show > rejected); null when never shared" }
         status: { oneOf: [{ $ref: "#/components/schemas/ShareStatus" }, { type: "null" }], description: "1.12.0. The most advanced status across shared rows (else applications): selected > in_process > awaiting > on_hold > shared > applied > closed > no_show > rejected; null when in no company sheet" }
+        applying: { oneOf: [{ $ref: "#/components/schemas/ApplyingSummary" }, { type: "null" }], description: "1.14.0. Actively applying this month; null before migration 023" }
         updatedAt: { type: string, format: date-time }
+    ApplyingSummary:
+      type: object
+      description: >
+        1.14.0. Actively applying this month (IST). The month's companies are the CRPs master's requirements with
+        this CRP month. A company counts when its applications can be read (an internal sheet, an applications tab
+        in its company sheet, or a reviewed analysis) and the candidate applied, or could have: their year of passing
+        is in the requirement's Pass Out Year (or either is blank) and it isn't limited to particular colleges.
+        active = applied to at least 50% of the counted companies; unknown = nothing could be counted.
+      required: [month, monthLabel, status, applied, companies, unknownCompanies]
+      properties:
+        month: { type: string, description: "\"2026-11\"" }
+        monthLabel: { type: string, description: "\"November 2026\"" }
+        status: { type: string, enum: [active, inactive, unknown], description: "Unknown values: treat as unknown" }
+        applied: { type: integer, description: "Companies applied to this month" }
+        companies: { type: integer, description: "Companies counted (the denominator)" }
+        percent: { type: [integer, "null"], description: "applied / companies, whole percent; null when nothing was counted" }
+        unknownCompanies: { type: integer, description: "This month's companies whose applications couldn't be read (not counted)" }
+    ApplyingDetail:
+      allOf:
+        - { $ref: "#/components/schemas/ApplyingSummary" }
+        - type: object
+          properties:
+            appliedTo: { type: array, items: { type: string }, description: "The companies applied to this month, A–Z" }
+    Application:
+      type: object
+      description: "1.14.0. One application of a candidate (one job; a company sheet's applications tab when the job isn't known)."
+      required: [company, role, source]
+      properties:
+        company: { type: string }
+        role: { type: string }
+        jobId: { type: [string, "null"] }
+        appliedAt: { type: [string, "null"], format: date-time, description: "When they applied (the export's / form's own time); null when the source has none" }
+        seenAt: { type: [string, "null"], format: date-time, description: "When our sync first saw it; null for a reviewed analysis" }
+        crpMonth: { type: [string, "null"], description: "The job's CRP month, \"Nov 2026\"" }
+        source: { type: string, enum: [internal_sheet, company_sheet, review], description: "internal_sheet: the platform export / application form; company_sheet: the company sheet's applications tab; review: a reviewed analysis. Unknown values: show as an application" }
     PoolList:
       type: object
       properties:
@@ -2436,6 +2510,15 @@ components:
         scope: { type: string, enum: [all, mine], description: "Always all since 1.10.0" }
         syncedAt: { type: [string, "null"], format: date-time }
         interviewsAvailable: { type: boolean }
+        applying:
+          type: [object, "null"]
+          description: "1.14.0. The month the applying tags are about and how many listed candidates are in each state; null before migration 023"
+          properties:
+            month: { type: string }
+            monthLabel: { type: string }
+            active: { type: integer }
+            inactive: { type: integer }
+            unknown: { type: integer }
         summary:
           type: object
           description: "1.10.0. Header numbers. shared / neverShared are 0 until the shares were synced once."
@@ -2676,7 +2759,7 @@ components:
         createdAt: { type: string, format: date-time }
     PoolDetail:
       type: object
-      description: "PoolItem's profile fields plus course, specialization, assessments (every attempt), latestAssessments, interviews (null = drill-down unavailable), resumes, meetings [{ id, kind, title, startsAt, endsAt, status, meetUrl, createdByName }], history [{ at, action, value, by, byName }] (1.13.0 adds action feedback_doc: a feedback document was built, reviewed or sent, value \"Built · Nov 2026\" / \"Built · Nov 2026 (v2)\" / \"Reviewed · Nov 2026 (v2)\" / \"Feedback document sent · Nov 2026 (v2)\", plain text to show as it is; a WhatsApp send is recorded as action whatsapp with the same value), updatedBy, updatedAt. 1.10.0: mine, canEdit, and shares: Share[] (every company, newest activity first; [] when never shared or never synced). 1.13.0: feedbackDocuments: CandidateFeedbackDoc[] (newest period first, at most 5; [] when none or before migration 023)."
+      description: "PoolItem's profile fields plus course, specialization, assessments (every attempt), latestAssessments, interviews (null = drill-down unavailable), resumes, meetings [{ id, kind, title, startsAt, endsAt, status, meetUrl, createdByName }], history [{ at, action, value, by, byName }] (1.13.0 adds action feedback_doc: a feedback document was built, reviewed or sent, value \"Built · Nov 2026\" / \"Built · Nov 2026 (v2)\" / \"Reviewed · Nov 2026 (v2)\" / \"Feedback document sent · Nov 2026 (v2)\", plain text to show as it is; a WhatsApp send is recorded as action whatsapp with the same value), updatedBy, updatedAt. 1.10.0: mine, canEdit, and shares: Share[] (every company, newest activity first; [] when never shared or never synced). 1.13.0: feedbackDocuments: CandidateFeedbackDoc[] (newest period first, at most 5; [] when none or before migration 023). 1.14.0: applying: ApplyingDetail | null (null before migration 023); applications: Application[] (every company where the candidate applied, newest first, at most 300; [] when none)."
     ApiKeyProvider:
       type: object
       required: [id, label]

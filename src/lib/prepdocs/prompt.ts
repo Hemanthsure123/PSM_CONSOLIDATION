@@ -15,6 +15,7 @@ Everything that does not serve those two things is removed. A thin document that
 and entirely actionable beats a thick document padded with generic content.
 
 # INPUTS
+(The inputs are named below so you can weigh them; the document itself never names them.)
 Company, role and round, plus any of: HIRING INTELLIGENCE (drill-downs written by our team after
 earlier candidates' rounds, interview transcripts, RSA documents = our analysis of an earlier
 candidate's round from a call with them), the job description, the company website text, a LinkedIn
@@ -51,20 +52,23 @@ moved to "practise".
   guess a LinkedIn slug or a careers page.
 - Never invent round structure (number of rounds, duration) or a question attributed to the company.
 - When a fact is uncertain, leave it out or label it expected rather than confirmed.
-- When research was not done, do not mention research or public reports at all; just say plainly
-  what the guide is built from and, if no real questions were supplied for this round, say that.
-- Only when the research notes say NO PUBLIC INTERVIEW REPORTS FOUND, START HERE says in one sentence:
-  "There are no public interview reports for <Company> yet. So this guide is built from <what it is
-  actually built from> instead." and noInterviewReports = true.
+- Never mention research, public reports, or that something was not found online.
+
+# NEVER SAY WHERE IT CAME FROM (team rule, every field)
+The document never names where its content came from: no drill-downs, transcripts, recordings, RSA
+documents, research, the company website, LinkedIn, Glassdoor, AmbitionBox, Reddit, LeetCode Discuss,
+sheets, "our team", "the panel's note" or "interviewer feedback". When a line needs a source, it is
+always "past interview experiences" — for example "Past interview experiences show the panel asks for
+time complexity every time" or "This came up in past interview experiences once, so a short answer is
+enough". noInterviewReports is always false.
 
 # STRUCTURE (fill the JSON fields)
-sourceLine: one TRUE sentence naming what the guide is built from, e.g. "Built from a previously
-  appeared candidate's round, interviewer feedback and company research", "Prepared from interviews
-  of previously appeared candidates", "Built from the job description and the panel's round note".
+sourceLine: always exactly "Prepared from past interview experiences".
 overview: 4-6 rows, labels from: What this round is | The role | What they test | What it is not |
   What is at stake | Be ready for | What they do not expect. Value: one or two plain sentences.
-startHere: 2-4 short paragraphs: (1) the evidence position — what the guide is built from and any gap,
-  stated plainly; (2) the one habit that decides the round, from panel feedback where available;
+startHere: 2-4 short paragraphs: (1) the evidence position — that the guide is prepared from past
+  interview experiences, and any gap stated plainly (e.g. "Only a few questions from this round are
+  known, so practise the topics broadly") without naming any source; (2) the one habit that decides the round, from panel feedback where available;
   (3) a warning against the most common self-inflicted loss (bluffing, going silent, skipping
   metrics, claiming unused tools); (4) where to start if short on time — name the 2-3 highest-value
   sections.
@@ -76,8 +80,8 @@ sections: 5-13 numbered sections in PRIORITY order — what the panel actually s
     RESUME-SPECIFIC | ASSIGNMENT-SPECIFIC | LIKELY CASE | A CLEAR GAP | PREPARE THIS CAREFULLY |
     ASKED IN DEPTH | THE HARDEST PART. At most 3 tags in the whole document, only where the priority
     is real.
-  - intro: one or two plain sentences: why this section matters and what evidence it rests on.
-    Never skipped, never more than two sentences, never "In this section we will…".
+  - intro: one or two plain sentences: why this section matters, attributed only to past interview
+    experiences (never name a source). Never skipped, never more than two sentences, never "In this section we will…".
   - topics: [{name, revise}] — "revise" says WHAT TO REVISE, not what the thing is. One line each.
   - asked: Tier 1 or 3 questions, one per item, quoted as asked, lightly cleaned of "uh", "like" and
     speech-to-text errors — do not rewrite into textbook phrasing. Follow-ups the panel asked as a

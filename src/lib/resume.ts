@@ -1,5 +1,6 @@
 import "server-only";
 import { getDrive } from "@/lib/drive";
+import { safeFetch } from "@/lib/safe-fetch";
 
 /**
  * Resolve a resume URL (taken from the internal sheet's resume column) to raw
@@ -40,6 +41,8 @@ function isDriveUrl(url: string): boolean {
 /** A resume download that takes longer than this is abandoned (it would stall a whole batch). */
 const DRIVE_TIMEOUT_MS = 60_000;
 const URL_TIMEOUT_MS = 30_000;
+/** A resume or JD file is a few MB at most; anything over this is refused before it fills the memory. */
+const MAX_FILE_BYTES = 20 * 1024 * 1024;
 
 async function fetchFromDrive(fileId: string): Promise<ResumeBytes | null> {
   const drive = getDrive();
@@ -75,12 +78,13 @@ async function fetchFromDrive(fileId: string): Promise<ResumeBytes | null> {
 }
 
 async function fetchFromUrl(url: string): Promise<ResumeBytes | null> {
-  const res = await fetch(url, { signal: AbortSignal.timeout(URL_TIMEOUT_MS), redirect: "follow", cache: "no-store" });
+  // Public addresses only (every redirect checked) and a size cap: a pasted link can't reach the
+  // server's own network or exhaust its memory.
+  const res = await safeFetch(url, { timeoutMs: URL_TIMEOUT_MS, maxBytes: MAX_FILE_BYTES });
   if (res.status === 429 || res.status >= 500) throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
-  if (!res.ok) return null;
-  const buf = Buffer.from(await res.arrayBuffer());
+  if (res.status < 200 || res.status >= 300) return null;
   const mimeType = res.headers.get("content-type")?.split(";")[0] || "application/pdf";
-  return { data: buf, mimeType };
+  return { data: res.body, mimeType };
 }
 
 /**
@@ -96,7 +100,11 @@ async function fetchDrivePublic(fileId: string): Promise<ResumeBytes | null> {
   });
   const type = res.headers.get("content-type")?.split(";")[0] ?? "";
   if (!res.ok || type.startsWith("text/html")) return null;
-  return { data: Buffer.from(await res.arrayBuffer()), mimeType: type === "application/octet-stream" ? "application/pdf" : type || "application/pdf" };
+  const declared = Number(res.headers.get("content-length") ?? 0);
+  if (declared > MAX_FILE_BYTES) throw Object.assign(new Error("the file is too large"), { status: 413 });
+  const data = Buffer.from(await res.arrayBuffer());
+  if (data.length > MAX_FILE_BYTES) throw Object.assign(new Error("the file is too large"), { status: 413 });
+  return { data, mimeType: type === "application/octet-stream" ? "application/pdf" : type || "application/pdf" };
 }
 
 export type ResumeFetch = { ok: true; bytes: ResumeBytes } | { ok: false; transient: boolean; error: string };

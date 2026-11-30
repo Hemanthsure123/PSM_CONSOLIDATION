@@ -105,7 +105,9 @@ test("statuses: prep given and candidate status", () => {
   assert.equal(interviewStateOf("Selected for Next round"), "next_round");
   assert.equal(interviewStateOf("She selected for the tr 2"), "next_round");
   assert.equal(interviewStateOf("Rejected in TR round"), "rejected");
-  assert.equal(interviewStateOf("Panel Didn't Join"), "no_show");
+  // The panel missing it isn't the candidate's no-show (1.14.0 audit): shown as typed.
+  assert.equal(interviewStateOf("Panel Didn't Join"), "other");
+  assert.equal(interviewStateOf("Candidate didn't join"), "no_show");
   assert.equal(interviewStateOf("Final stage-hold"), "hold");
   assert.equal(interviewStateOf("Hired"), "selected");
   assert.equal(interviewStateOf("TR1 Done but got rescheduled again"), "rescheduled");

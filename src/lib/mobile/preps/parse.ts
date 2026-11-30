@@ -210,6 +210,11 @@ export function parseTimeRange(value: unknown): TimeRange | null {
   if (typeof value === "number" && Number.isFinite(value)) {
     const frac = value - Math.floor(value);
     if (value >= 1 && frac === 0) return null; // a date, no time
+    // "15.45" typed into a number cell: 15:45, not a fraction of a day (no date serial is under 24).
+    if (value >= 1 && value < 24) {
+      const minutes = Math.round(frac * 100);
+      return minutes < 60 ? { start: Math.floor(value) * 60 + minutes, end: null } : null;
+    }
     return { start: Math.round(frac * 1440) % 1440, end: null };
   }
   const s = String(value ?? "").toLowerCase().replace(/\s*:\s*/g, ":").replace(/\./g, ":").trim();
@@ -294,6 +299,8 @@ export function interviewStateOf(raw: string): InterviewState {
   if (/hold/.test(s)) return "hold";
   if (/resched/.test(s)) return "rescheduled";
   if (/cancel/.test(s)) return "cancelled";
+  // The panel (not the candidate) missing it is not the candidate's no-show: shown as typed.
+  if (/\b(panel|interviewer|hr|company|recruiter|client)s?\b.*\b(didn'?t|did not|not|no)\s*(join|show)/.test(s)) return "other";
   if (/didn'?t join|did not join|no show|not join|absent/.test(s)) return "no_show";
   if (/complet|attended|waiting|done/.test(s)) return "completed";
   return "other";

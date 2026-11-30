@@ -482,6 +482,8 @@ export interface TabInfo {
   hidden: boolean;
   rowCount: number;
   columnCount: number;
+  /** The spreadsheet's locale ("en_US", "en_IN"), when read: how its forms write dates. */
+  locale?: string;
 }
 
 /**
@@ -947,6 +949,22 @@ export interface BuiltSheet {
 }
 
 /**
+ * A tab that holds candidates but isn't profiles shared with the company (1.14.0, from the data audit):
+ *  - a NxtWave platform export pasted into the sheet (camelCase headers such as tr1Status,
+ *    journeyStatus, "(read-only)" columns): its "rounds" are NxtWave's own interview results;
+ *  - a default "Sheet3"-style scratch tab with neither round columns nor a Final Status.
+ * Applications tabs are never skipped here (they are read as applications).
+ */
+export function notShareTab(info: Pick<TabInfo, "title">, rows: unknown[][], cols: TabColumns): boolean {
+  if (isApplicationsTab(info.title)) return false;
+  const head = (rows[cols.headerRow] ?? []).map((h) => String(h ?? "").trim());
+  const camel = head.filter((h) => /^[a-z][a-z0-9]*[A-Z][A-Za-z0-9]*$/.test(h)).length;
+  if (camel >= 3 || head.some((h) => /\(read[- ]?only\)/i.test(h))) return true;
+  if (/^(sheet\s*\d+|copy of .*)$/i.test(info.title.trim()) && !cols.rounds.length && cols.finalStatus === null) return true;
+  return false;
+}
+
+/**
  * Every Academy assessed candidate in a company sheet's tabs. A candidate listed twice in a tab
  * keeps the row that got furthest (most round values). Role = the tab title, or the master Role
  * when the sheet has a single candidate tab.
@@ -956,7 +974,7 @@ export function buildShares(sheet: Pick<MasterSheet, "company" | "roles">, tabs:
     .map((info) => {
       const t = tabs.find((x) => x.info.gid === info.gid && x.info.title === info.title)!;
       const cols = tabColumns(t.rows);
-      return cols ? { info, cols, rows: readTabRows(t.rows, cols, now) } : null;
+      return cols && !notShareTab(info, t.rows, cols) ? { info, cols, rows: readTabRows(t.rows, cols, now) } : null;
     })
     .filter((x): x is { info: TabInfo; cols: TabColumns; rows: TabRow[] } => x !== null);
   const single = parsed.length === 1;

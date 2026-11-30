@@ -5,8 +5,9 @@ import type { PrepDoc } from "@/lib/prepdocs/model";
  * PrepDoc → .docx with the master prompt's exact visual specification (§7: Letter page, Calibri /
  * Cambria, one accent per company, INFO / GRID tables, callout boxes, one bullet level), converted
  * into the Google Doc on upload; → Notion blocks; → plain text (an update reads it back). The fixed
- * order (§6): title block, overview, START HERE, [About], numbered sections, checklist, IN SHORT,
- * [sources].
+ * order (§6): title block, overview, START HERE, [About], numbered sections, checklist, IN SHORT.
+ * Since 1.14.0 no source is named: the line under the title is always "Prepared from past interview
+ * experiences" and the source links are kept in the database only.
  */
 
 export async function renderDocx(doc: PrepDoc, company: string): Promise<Buffer> {
@@ -62,10 +63,7 @@ export async function renderDocx(doc: PrepDoc, company: string): Promise<Buffer>
     b.spacer(110);
     b.box("IN SHORT", [doc.inShort], "info");
   }
-  if (doc.sources.length) {
-    b.spacer(90);
-    b.links("Sources: ", doc.sources.map((s) => ({ label: s.title, url: s.url })));
-  }
+  // No source links (1.14.0): the document never says where its content came from.
   return b.build(`${doc.title} ${doc.subtitle}`.trim());
 }
 
@@ -86,7 +84,6 @@ export function renderText(doc: PrepDoc): string {
   if (doc.checklist.before.length) lines.push("", doc.checklist.beforeHeading.toUpperCase(), ...doc.checklist.before.map((c, i) => `${i + 1}. ${c}`));
   if (doc.checklist.during.length) lines.push("", doc.checklist.duringHeading.toUpperCase(), ...doc.checklist.during.map((c, i) => `${i + 1}. ${c}`));
   if (doc.inShort) lines.push("", "IN SHORT", doc.inShort);
-  if (doc.sources.length) lines.push("", `Sources: ${doc.sources.map((s) => `${s.title} (${s.url})`).join(" · ")}`);
   return lines.join("\n").replace(/\n{3,}/g, "\n\n");
 }
 
@@ -113,7 +110,8 @@ const h2 = (t: RichText[]): NotionBlock => ({ object: "block", type: "heading_2"
 const h3 = (t: string): NotionBlock => ({ object: "block", type: "heading_3", heading_3: { rich_text: rt(t) } });
 const bullet = (texts: RichText[]): NotionBlock => ({ object: "block", type: "bulleted_list_item", bulleted_list_item: { rich_text: texts } });
 const numbered = (t: string): NotionBlock => ({ object: "block", type: "numbered_list_item", numbered_list_item: { rich_text: rt(t) } });
-const callout = (texts: RichText[], color: string): NotionBlock => ({ object: "block", type: "callout", callout: { rich_text: texts, color, icon: null } });
+// No "icon" key at all: Notion refuses icon: null ("callout.icon should be an object or undefined").
+const callout = (texts: RichText[], color: string): NotionBlock => ({ object: "block", type: "callout", callout: { rich_text: texts, color } });
 const table = (rows: RichText[][][], width: number, header: boolean): NotionBlock => ({
   object: "block",
   type: "table",
@@ -166,6 +164,5 @@ export function renderNotionBlocks(doc: PrepDoc): NotionBlock[] {
     }
   }
   if (doc.inShort) b.push(callout([...rt("IN SHORT\n", { bold: true }), ...rt(doc.inShort)], "blue_background"));
-  if (doc.sources.length) b.push(para([...rt("Sources: "), ...doc.sources.flatMap((s, i) => [...(i ? rt(" · ") : []), ...rt(s.title, { url: s.url })])]));
   return b;
 }

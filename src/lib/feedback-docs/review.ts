@@ -149,7 +149,8 @@ export const hasNoProjectLinks = (urls: string[]) => !urls.some((u) => /github\.
 const g = globalThis as unknown as { __fbJd?: Map<string, { at: number; text: string | null }> };
 const jdCache = (g.__fbJd ??= new Map());
 
-async function jdText(url: string | null): Promise<string | null> {
+/** A job description link's text (PDF, Doc, image …), best effort, cached an hour; also used by personal prep documents. */
+export async function jdText(url: string | null): Promise<string | null> {
   if (!url) return null;
   const hit = jdCache.get(url);
   if (hit && Date.now() - hit.at < 3_600_000) return hit.text;
@@ -385,9 +386,11 @@ function verifyResumeLevel(raw: RawReview, resume: ResumeText): ResumeLevel {
   return { isResume: raw.isResume !== false || looksLikeResume(resume.text), genericBullets: generic, spellingIssues: spelling };
 }
 
+// automation.judgement_cache keys are a bare 64-hex SHA-256 (its check constraint): the kind ("fb:job",
+// "fb:resume") goes inside what is hashed, not in front of it — a prefixed key was refused on every write.
 const jobKeyHash = (resumeHash: string, j: JobToReview, jd: string | null) =>
-  `fb:job:${sha256(JSON.stringify([REVIEW_VERSION, resumeHash, j.company.toLowerCase(), j.role.toLowerCase(), j.techStack.toLowerCase(), jd ? sha256(jd) : ""])).slice(0, 48)}`;
-const resumeKeyHash = (resumeHash: string) => `fb:resume:${sha256(JSON.stringify([REVIEW_VERSION, resumeHash])).slice(0, 48)}`;
+  sha256(JSON.stringify(["fb:job", REVIEW_VERSION, resumeHash, j.company.toLowerCase(), j.role.toLowerCase(), j.techStack.toLowerCase(), jd ? sha256(jd) : ""]));
+const resumeKeyHash = (resumeHash: string) => sha256(JSON.stringify(["fb:resume", REVIEW_VERSION, resumeHash]));
 
 export interface ReviewOutcome {
   review: ResumeReview;

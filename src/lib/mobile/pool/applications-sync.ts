@@ -1,7 +1,7 @@
 import "server-only";
 import { google, type sheets_v4 } from "googleapis";
 import { query, transaction } from "@/lib/db/client";
-import { buildApplications, type BuiltApplications, findApplicationColumns, internalSheetsOf, type PoolLookup } from "@/lib/mobile/pool/applications";
+import { buildApplications, type BuiltApplications, findApplicationColumns, internalSheetsOf, mapLimit, type PoolLookup } from "@/lib/mobile/pool/applications";
 import { type MasterRequirement, pickTabs, type SheetTab, type TabInfo } from "@/lib/mobile/pool/shares";
 import { getSheets, withSheetsRetry } from "@/lib/sheets";
 import { teamStatus, withTeam } from "@/lib/team/google";
@@ -62,10 +62,11 @@ export async function readInternalSheet(spreadsheetId: string, pace: () => Promi
   await pace();
   const meta = await withSheetsRetry(() =>
     client.spreadsheets.get(
-      { spreadsheetId, fields: "sheets.properties(sheetId,title,hidden,sheetType,gridProperties(rowCount,columnCount))" },
+      { spreadsheetId, fields: "properties.locale,sheets.properties(sheetId,title,hidden,sheetType,gridProperties(rowCount,columnCount))" },
       { timeout: 60_000 },
     ),
   );
+  const locale = meta.data.properties?.locale ?? undefined;
   const all: TabInfo[] = (meta.data.sheets ?? [])
     .map((s) => s.properties ?? {})
     .filter((p) => p.title && (p.sheetType ?? "GRID") === "GRID")
@@ -75,6 +76,7 @@ export async function readInternalSheet(spreadsheetId: string, pace: () => Promi
       hidden: Boolean(p.hidden),
       rowCount: p.gridProperties?.rowCount ?? 1000,
       columnCount: p.gridProperties?.columnCount ?? 26,
+      locale,
     }));
   // pickTabs drops hidden tabs and read-mes; hidden exports are kept here, read-mes are not.
   const visible = new Set(pickTabs(all).map((t) => t.gid));
@@ -230,12 +232,10 @@ export async function syncApplications(input: {
       .catch(() => false);
     const plan: { sheet: (typeof sheets)[number]; modifiedAt: Date | null; priority: number; tried: number; via: "service_account" | "team" }[] = [];
     const noAccess: { id: string; error: string }[] = [];
-    for (const sheet of sheets) {
+    // Drive's modifiedTime is the only way to know the sheet changed: one cheap call per sheet, 5 at a
+    // time. A sheet last read as the team account is checked as the team account straight away.
+    const checks = await mapLimit(sheets, 5, async (sheet) => {
       const st = states.get(sheet.sheetId);
-      const stale = !st?.last_read_at || now - st.last_read_at.getTime() >= STALE_MS;
-      const triedRecently = st?.last_tried_at ? now - st.last_tried_at.getTime() < STALE_MS : false;
-      // Drive's modifiedTime is the only way to know the sheet changed: one cheap call per sheet.
-      // A sheet last read as the team account is checked as the team account straight away.
       let via: "service_account" | "team" = "service_account";
       let meta: DriveCheck = st?.read_via === "team" && team ? { ok: false, noAccess: true, error: NO_ACCESS } : await input.driveCheck(sheet.sheetId);
       if (!meta.ok && meta.noAccess && team) {
@@ -245,8 +245,14 @@ export async function syncApplications(input: {
           via = "team";
         } else meta = viaTeam.noAccess ? { ok: false, noAccess: true, error: NO_ACCESS } : viaTeam;
       }
+      return { meta, via };
+    });
+    for (const [i, sheet] of sheets.entries()) {
+      const st = states.get(sheet.sheetId);
+      const stale = !st?.last_read_at || now - st.last_read_at.getTime() >= STALE_MS;
+      const triedRecently = st?.last_tried_at ? now - st.last_tried_at.getTime() < STALE_MS : false;
+      const { meta, via } = checks[i];
       out.sheetsChecked++;
-      await sleep(80);
       if (!meta.ok && meta.noAccess && (triedRecently || !stale)) {
         noAccess.push({ id: sheet.sheetId, error: meta.error.includes("internal sheet") ? meta.error : NO_ACCESS });
         continue;

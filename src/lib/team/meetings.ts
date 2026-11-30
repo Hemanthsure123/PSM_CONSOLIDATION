@@ -384,7 +384,10 @@ async function sendMeetingEmails(r: MeetingRow, actor: string, method: "REQUEST"
   const lines: string[] = [];
   const by = (await listRoster()).find((u) => u.email === actor)?.name ?? actor;
   const what = method === "CANCEL" ? "Meeting cancellation" : `${KIND_LABEL[r.kind]} invite`;
-  for (const a of r.attendees) {
+  // Three at a time (one at a time made a 20-guest invite take ~40 s); Gmail allows a few sends a second.
+  const results: string[] = new Array(r.attendees.length);
+  let next = 0;
+  const sendTo = async (a: (typeof r.attendees)[number], idx: number) => {
     try {
       await sendEmail({
         to: [a.email],
@@ -403,13 +406,22 @@ async function sendMeetingEmails(r: MeetingRow, actor: string, method: "REQUEST"
           method,
         },
       });
-      lines.push(messageLine({ channel: "Email", purpose: what, to: a.email, status: "sent", by }));
+      results[idx] = messageLine({ channel: "Email", purpose: what, to: a.email, status: "sent", by });
     } catch (err) {
       failed++;
       lastError = err instanceof Error ? err.message.slice(0, 300) : String(err);
-      lines.push(messageLine({ channel: "Email", purpose: what, to: a.email, status: "failed", by, error: lastError }));
+      results[idx] = messageLine({ channel: "Email", purpose: what, to: a.email, status: "failed", by, error: lastError });
     }
-  }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(3, r.attendees.length) }, async () => {
+      while (next < r.attendees.length) {
+        const i = next++;
+        await sendTo(r.attendees[i], i);
+      }
+    }),
+  );
+  lines.push(...results.filter(Boolean));
   // Each candidate's row gets the lines (newest first, so the list reads top-down).
   if (lines.length) await logMessageInSheet(keysOf(r), lines.reverse().join("\n"));
   if (method === "CANCEL") return { row: r, failed };
