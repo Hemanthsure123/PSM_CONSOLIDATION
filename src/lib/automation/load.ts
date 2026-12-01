@@ -46,10 +46,14 @@ export function adaptiveConcurrency(base: number, max: number, rss: number = pro
  * it. (Throttling the whole unit on event-loop lag left a 0.1-CPU instance screening one resume
  * at a time.)
  */
-export function ioConcurrency(base: number, max: number, rss: number = process.memoryUsage().rss): number {
+export function ioConcurrency(base: number, max: number, rss: number = process.memoryUsage().rss, lagMs: number = loopLagMs()): number {
   const width = Math.min(max, Math.max(1, Math.floor(base)));
   if (rss >= HARD_MB * MB) return Math.min(width, 2);
   if (rss >= SOFT_MB * MB) return Math.max(1, Math.floor(width / 2));
+  // The main thread lags (the app and /api/health wait behind the work): fewer at once, but never
+  // fewer than 2 (throttling to 1 on lag once left a 0.1-CPU instance screening one resume at a time).
+  if (lagMs >= LAG_HARD_MS) return Math.min(width, 2);
+  if (lagMs >= LAG_SOFT_MS) return Math.max(Math.min(width, 2), Math.floor(width / 2));
   return width;
 }
 

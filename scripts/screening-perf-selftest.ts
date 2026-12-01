@@ -10,6 +10,8 @@
 import "./server-only-shim";
 import { runQueue } from "@/lib/parallel-queue";
 import { Gate, ioConcurrency } from "@/lib/automation/load";
+import { inPrereadWindow } from "@/lib/automation/preread";
+import { parseInWorker, pdfWorkerEnabled, stopPdfWorker } from "@/lib/pdf-worker";
 import { parsePdf, parseStats, pdfAnnotationLinks, pdfBufferToLines, pdfBufferToText } from "@/lib/pdf-text";
 import { compareOpinions, MAX_SECOND_OPINIONS, possibleMissFlag, secondOpinionPicks } from "@/lib/automation/second-opinion";
 import { mainModelOf, missFlags, reviewFlags } from "@/lib/automation/validation";
@@ -196,7 +198,9 @@ async function main() {
     await gate.run(async () => void (after = true));
     check("gate: a failing task releases its slot", threw && after);
     const MB = 1024 * 1024;
-    check("io width: memory only — full at 200 MB, halved at 400 MB, at most 2 at 460 MB", ioConcurrency(6, 10, 200 * MB) === 6 && ioConcurrency(6, 10, 400 * MB) === 3 && ioConcurrency(6, 10, 460 * MB) === 2);
+    check("io width: memory — full at 200 MB, halved at 400 MB, at most 2 at 460 MB", ioConcurrency(6, 10, 200 * MB, 0) === 6 && ioConcurrency(6, 10, 400 * MB, 0) === 3 && ioConcurrency(6, 10, 460 * MB, 0) === 2);
+    check("overnight pre-read: 01:00–06:30 IST only", inPrereadWindow(new Date("2026-12-01T20:00:00Z")) && !inPrereadWindow(new Date("2026-12-02T01:30:00Z")) && !inPrereadWindow(new Date("2026-12-01T19:00:00Z")));
+    check("io width: event-loop lag — halved at 400 ms, 2 at 1.2 s, never under 2", ioConcurrency(6, 10, 200 * MB, 400) === 3 && ioConcurrency(6, 10, 200 * MB, 1200) === 2 && ioConcurrency(3, 10, 200 * MB, 400) === 2 && ioConcurrency(1, 10, 200 * MB, 1200) === 1);
   }
 
   // ── One-pass PDF reading ──────────────────────────────────────────────────
@@ -219,6 +223,10 @@ async function main() {
     check("pdf: another Buffer with the same bytes (no database here) is parsed once more", parseStats.parses - before === 2);
     const broken = Buffer.from("%PDF-1.4 not really a pdf");
     check("pdf: an unreadable file gives empty text and no links, never throws", (await pdfBufferToText(broken)) === "" && (await pdfAnnotationLinks(broken)).length === 0);
+    // Free plan: PDFs are read on the low-priority worker thread, with the same result.
+    check("pdf: read on the worker thread (off the main thread)", pdfWorkerEnabled());
+    const w = await parseInWorker(Buffer.from(pdf));
+    check("pdf: the worker reads it exactly like unpdf does", w.complete && w.pages.join("\n").replace(/\s+/g, " ").trim() === merged.trim() && w.links.join() === "https://github.com/asha-k", w);
   }
 
   // ── Second opinions: who, and when they disagree ──────────────────────────
@@ -291,6 +299,7 @@ async function main() {
   }
 
   console.log(failed ? `\n${failed} FAILED, ${passed} passed` : `All ${passed} screening speed / safeguard checks passed.`);
+  await stopPdfWorker();
   process.exit(failed ? 1 : 0);
 }
 

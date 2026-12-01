@@ -1,5 +1,6 @@
 import "server-only";
 import { PDF_READER_VERSION, readResumeCache, sha256, writeResumeCache } from "@/lib/resume-cache";
+import { parseInWorker, pdfWorkerEnabled, PdfWorkerUnavailable } from "@/lib/pdf-worker";
 
 /**
  * Reading a PDF's text layer and its link annotations with `unpdf` (a bundled pdf.js).
@@ -39,6 +40,25 @@ interface PdfAnnotation {
 }
 
 async function parseUncached(buffer: Buffer): Promise<ParseOutcome> {
+  // Off the main thread at low priority (pdf-worker.ts); in-process only when the worker can't start.
+  if (pdfWorkerEnabled()) {
+    try {
+      const r = await parseInWorker(buffer);
+      if (r.error) console.warn("[pdf-text] reading was incomplete:", r.error);
+      return { pages: r.pages, links: r.links, complete: r.complete };
+    } catch (err) {
+      if (!(err instanceof PdfWorkerUnavailable)) {
+        // A crash or a stuck read: unreadable this time (never cached), like a scanned file.
+        console.warn("[pdf-text] the PDF couldn't be read:", err instanceof Error ? err.message : err);
+        return { pages: [], links: [], complete: false };
+      }
+      console.warn("[pdf-text] the PDF worker is unavailable, reading in-process:", err.message.slice(0, 160));
+    }
+  }
+  return parseInProcess(buffer);
+}
+
+async function parseInProcess(buffer: Buffer): Promise<ParseOutcome> {
   const out: ParseOutcome = { pages: [], links: [], complete: true };
   let pdf: Awaited<ReturnType<typeof import("unpdf")["getDocumentProxy"]>> | undefined;
   try {

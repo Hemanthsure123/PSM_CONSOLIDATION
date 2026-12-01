@@ -232,7 +232,7 @@ The self-tests are `scripts/automation-selftest.ts` (instructions, columns, flag
 | Recent jobs | `GET /api/automation/jobs?limit=20` |
 | Database | Schema `automation`: `jobs`, `job_requests`, `job_events`, `job_candidates` (with per-candidate `metrics`), `resume_cache`, `judgement_cache`. Checkpoints of jobs finished more than 30 days ago are pruned; the jobs and their events stay. Cache rows unused for 90 days are deleted. |
 | Turn the worker off | Set `AUTOMATION_WORKER` to anything but `on`. Jobs wait as `PENDING` until it is on again. |
-| Speed | `AUTOMATION_CONCURRENCY` (default 6, max 10) sets how many resumes are in flight at once; `AUTOMATION_CPU_PARALLEL` (default 1, max 4) how many files are opened at once. Raise the second only on an instance with a full CPU or more. The first drops automatically while memory is high, so the free plan's 512 MB is never exceeded. The timing line at the end of screening shows where the time went. |
+| Speed | `AUTOMATION_CONCURRENCY` (default 6, max 10) sets how many resumes are in flight at once; `AUTOMATION_CPU_PARALLEL` (default 1, max 4) how many files are opened at once. Raise the second only on an instance with a full CPU or more. The first drops automatically while memory is high, so the free plan's 512 MB is never exceeded. It also drops while the server's main thread lags (halved from 300 ms, 2 from 1 s; never below 2). PDFs are read on a low-priority worker thread (`workers/pdf-parse.mjs`, `src/lib/pdf-worker.ts`; on Linux at the lowest priority), so the app and Render's health check are answered while a resume is read (`PDF_WORKER=off` reads in-process, as before; `PDF_WORKER_MEMORY_MB`, default 160, caps the worker). Between 01:00 and 06:30 IST, while no screening runs, the resumes of recent applications and company-sheet rows are read ahead into the resume cache (`src/lib/automation/preread.ts`), so a daytime screening downloads them but doesn't read them again. The timing line at the end of screening shows where the time went. |
 
 Server settings (Render → Environment):
 
@@ -244,6 +244,8 @@ Server settings (Render → Environment):
 | `AUTOMATION_CONTROL_TABS` | Optional; defaults to `Profile Shortlisting - New` |
 | `AUTOMATION_CONCURRENCY` | Optional; defaults to 6 (lowered automatically under memory pressure) |
 | `AUTOMATION_CPU_PARALLEL` | Optional; defaults to 1 (files opened at once; keep 1 on the free plan) |
+| `PDF_WORKER` | Optional; `off` reads PDFs on the main thread (default: the low-priority worker) |
+| `PDF_WORKER_MEMORY_MB` | Optional; the PDF worker's heap limit, default 160 |
 | `AUTOMATION_SECOND_OPINION` | Optional; `off` switches second opinions off (they need OpenAI keys) |
 
 ## Troubleshooting

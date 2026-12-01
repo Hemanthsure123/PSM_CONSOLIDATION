@@ -39,6 +39,8 @@ COPY --from=build --chown=node:node /app/package.json /app/next.config.mjs ./
 COPY --from=build --chown=node:node /app/node_modules ./node_modules
 COPY --from=build --chown=node:node /app/public ./public
 COPY --from=build --chown=node:node /app/.next ./.next
+# The PDF reader's worker thread (src/lib/pdf-worker.ts): plain ESM, loaded at runtime, not bundled.
+COPY --from=build --chown=node:node /app/workers ./workers
 # Writable at runtime: the 24 h caches and the local PDF fallback (ephemeral on Render).
 RUN mkdir -p .cache public/reports && chown -R node:node .cache public/reports
 USER node

@@ -1,5 +1,6 @@
 import "server-only";
 import { engagementTick } from "@/lib/mobile/engagement";
+import { prereadTick } from "@/lib/automation/preread";
 import { databaseConfigured } from "@/lib/db/client";
 import { syncAssignments } from "@/lib/mobile/assignments";
 import { sendAcademyDigest, syncPoolInterviews } from "@/lib/mobile/pool/notify";
@@ -38,6 +39,8 @@ export async function mobileTick(): Promise<{ tasks: { checked: number; pushed: 
     academyTick(),
     // 1.15.0: the 19:30 day summary and the Monday applying nudge (never throws).
     engagementTick(),
+    // Free plan: 01:00–06:30 IST, resumes read ahead into the cache while nothing else runs (never throws).
+    prereadTick(),
   ]);
   if (tasks.status === "rejected") console.warn("[mobile] task tick failed:", short(tasks.reason));
   if (pool.status === "rejected") console.warn("[mobile] pool tick failed:", short(pool.reason));
