@@ -1,6 +1,8 @@
 import "server-only";
 import { query } from "@/lib/db/client";
-import { PREP_CALL_HEADERS, readPrepExtraCells, writePrepExtraCells } from "@/lib/mobile/preps/sheet";
+import { withSheetsRetry } from "@/lib/automation/control-sheet";
+import { PREP_CALL_HEADERS, readPrepExtraCells, readPrepSnapshot, writePrepExtraCells } from "@/lib/mobile/preps/sheet";
+import { getSheetsWriter } from "@/lib/sheets";
 import { type CallSummary, durationText, summaryCell } from "@/lib/team/summary";
 
 /**
@@ -82,6 +84,7 @@ export async function recordCallInSheet(prepKey: string, call: CallEntry): Promi
       [H.summary]: withEntry(current[H.summary], tag, `${head}\n${call.summary ? summaryCell(call.summary) : "(the call was too short to summarise)"}`),
       [H.duration]: await durationCell(prepKey),
     });
+    forgetCallSummaries();
   });
 }
 
@@ -117,6 +120,63 @@ export async function logMessageInSheet(prepKeys: string[], line: string): Promi
     }).catch((err) => console.warn("[sheetlog] message not written:", err instanceof Error ? err.message.slice(0, 160) : err));
   }
 }
+
+// ── 1.15.0: reading the calls' summaries back (Analytics → Prep calls) ─────────
+
+const SUMMARY_CACHE_MS = 3 * 60_000;
+const gs = globalThis as unknown as { __callSummaries?: { at: number; map: Map<string, Map<string, string>> } };
+
+const colName = (n: number): string => {
+  let s = "";
+  for (let x = n; x > 0; x = Math.floor((x - 1) / 26)) s = String.fromCharCode(65 + ((x - 1) % 26)) + s;
+  return s;
+};
+
+/** One cell's entries by tag ("#c1a2b3c4" → the summary under its header line). */
+export function summaryEntries(cell: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const block of cell.split(SEP)) {
+    const b = block.trim();
+    const nl = b.indexOf("\n");
+    const head = nl >= 0 ? b.slice(0, nl) : b;
+    const tag = head.match(/#([cm][0-9a-f]{8})\b/)?.[1];
+    if (!tag) continue;
+    out.set(tag, (nl >= 0 ? b.slice(nl + 1) : "").trim());
+  }
+  return out;
+}
+
+/**
+ * Every prep row's call summaries (prep key → tag → text), read in one call from the drill-down's
+ * Prep Call Summary column; cached 3 minutes. Empty when the column isn't there yet.
+ */
+export async function callSummaries(): Promise<Map<string, Map<string, string>>> {
+  const hit = gs.__callSummaries;
+  if (hit && Date.now() - hit.at < SUMMARY_CACHE_MS) return hit.map;
+  const snap = await readPrepSnapshot();
+  const sheets = getSheetsWriter();
+  const tab = `'${snap.tab.replace(/'/g, "''")}'`;
+  const head = await withSheetsRetry(() => sheets.spreadsheets.values.get({ spreadsheetId: snap.spreadsheetId, range: `${tab}!A1:ZZ1` }));
+  const header = ((head.data.values?.[0] ?? []) as unknown[]).map((h) => String(h ?? "").trim().toLowerCase().replace(/\s+/g, " "));
+  const at = header.indexOf(PREP_CALL_HEADERS.summary.toLowerCase());
+  const map = new Map<string, Map<string, string>>();
+  if (at >= 0) {
+    const col = colName(at + 1);
+    const res = await withSheetsRetry(() => sheets.spreadsheets.values.get({ spreadsheetId: snap.spreadsheetId, range: `${tab}!${col}1:${col}` }));
+    const cells = (res.data.values ?? []) as unknown[][];
+    for (const p of snap.preps) {
+      const text = String(cells[p.row - 1]?.[0] ?? "");
+      if (text.trim()) map.set(p.key, summaryEntries(text));
+    }
+  }
+  gs.__callSummaries = { at: Date.now(), map };
+  return map;
+}
+
+/** Drops the cached summaries (a call was just written). */
+export const forgetCallSummaries = () => {
+  gs.__callSummaries = undefined;
+};
 
 /** The message line, in IST. */
 export function messageLine(parts: { at?: Date; channel: "Email" | "WhatsApp"; purpose: string; to: string; status: string; by: string; error?: string | null }): string {

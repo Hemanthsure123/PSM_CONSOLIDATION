@@ -27,6 +27,7 @@ import { type CellWrite, istSerialNow, readDropdowns, readPrepSnapshot, writePre
 import { mentorsOf, rememberAction, trackPreps, type Tracked } from "@/lib/mobile/preps/track";
 import { listRoster, matchMentor, type RosterUser } from "@/lib/mobile/roster";
 import { rsaDocumentsForPhone } from "@/lib/rsa/list";
+import { type PrepCallTotal, prepCallTotals } from "@/lib/team/prep-calls";
 
 /**
  * The /preps endpoints (docs/mobile-api.yaml): interviews and preps from the drill-down tab for
@@ -68,11 +69,13 @@ export interface PrepItemDto {
   mode: string;
   hasResume: boolean;
   hasLinks: boolean;
+  /** 1.15.0: the prep's finished calls (phone + Meet); short = calls were made and add up to less than 10 minutes. */
+  calls: { count: number; totalSec: number; short: boolean };
 }
 
 const iso = (d: Date | null | undefined) => (d ? d.toISOString() : null);
 
-function toItem(p: PrepRow, cls: CandidateClass, tracked: Tracked | undefined, roster: RosterUser[], user: RosterUser): PrepItemDto {
+function toItem(p: PrepRow, cls: CandidateClass, tracked: Tracked | undefined, roster: RosterUser[], user: RosterUser, calls?: PrepCallTotal): PrepItemDto {
   const start = p.interviewTime ? interviewStart(p) : null;
   const end = start && p.interviewDay ? atIst(p.interviewDay, p.interviewTime?.end ?? p.interviewTime!.start + DEFAULT_INTERVIEW_LENGTH_MIN) : null;
   const sla = slaFor(p, tracked?.firstSeenAt ?? null, tracked?.baseline ?? true);
@@ -112,6 +115,7 @@ function toItem(p: PrepRow, cls: CandidateClass, tracked: Tracked | undefined, r
     mode: p.mode,
     hasResume: Boolean(p.resumeUrl),
     hasLinks: Boolean(p.drilldownUrl || p.transcriptUrl),
+    calls: calls ?? { count: 0, totalSec: 0, short: false },
   };
 }
 
@@ -158,8 +162,11 @@ export async function listPreps(user: RosterUser, from: Day, to: Day): Promise<{
       // Interview date still to be confirmed, entered recently, prep not given yet.
       (p.interviewDay === null && p.interviewTbd && p.prepStatus === "pending" && (p.entryDay ?? "") >= recentEntry),
   );
-  const classes = await classifyMany(picked.map((p) => ({ phone: p.phone, product: p.product })));
-  const items = picked.map((p) => toItem(p, classes.get(classKey(p.phone, p.product))!, tracked.get(p.key), roster, user));
+  const [classes, calls] = await Promise.all([
+    classifyMany(picked.map((p) => ({ phone: p.phone, product: p.product }))),
+    prepCallTotals(picked.map((p) => p.key)).catch(() => new Map<string, PrepCallTotal>()),
+  ]);
+  const items = picked.map((p) => toItem(p, classes.get(classKey(p.phone, p.product))!, tracked.get(p.key), roster, user, calls.get(p.key)));
   items.sort((a, b) => (a.interviewStart ?? a.interviewDay ?? "").localeCompare(b.interviewStart ?? b.interviewDay ?? "") || comparePreps(a, b));
   const stats = await statsOf(snap, tracked, today, now);
   const syncedAt = snap.readAt.toISOString();
@@ -243,7 +250,7 @@ export async function prepDetail(user: RosterUser, key: string) {
   const cls = (await classifyMany([{ phone: p.phone, product: p.product }])).get(classKey(p.phone, p.product))!;
   const sameJob = p.jobId ? snap.preps.filter((r) => r.jobId === p.jobId) : snap.preps.filter((r) => r.company === p.company);
   const links = linksFor(p, sameJob);
-  const [tags, meta, events, rsaDocuments] = await Promise.all([
+  const [tags, meta, events, rsaDocuments, calls] = await Promise.all([
     detailTags(p.phone, cls),
     docMetaFor(links.map((l) => l.url)),
     query<{ at: Date; actor_email: string; action: string; value: string }>(
@@ -251,6 +258,7 @@ export async function prepDetail(user: RosterUser, key: string) {
       [key],
     ).catch(() => []),
     rsaDocumentsForPhone(p.phone, key).catch(() => []),
+    prepCallTotals([key]).catch(() => new Map<string, PrepCallTotal>()),
   ]);
   for (const l of links) {
     const m = meta.get(driveFileId(l.url) ?? "");
@@ -276,7 +284,7 @@ export async function prepDetail(user: RosterUser, key: string) {
         .slice(0, 20)
     : [];
   const names = new Map(roster.map((u) => [u.email, u.name]));
-  const item = toItem(p, cls, tracked.get(key), roster, user);
+  const item = toItem(p, cls, tracked.get(key), roster, user, calls.get(key));
   return {
     ...item,
     tags,
@@ -316,8 +324,11 @@ export async function jobView(user: RosterUser, jobId: string) {
   const id = jobId.trim().toLowerCase();
   const rows = snap.preps.filter((r) => r.jobId === id);
   if (!rows.length) throw new UserError(404, "No interviews for this job in the drill-down sheet.", "not_found");
-  const classes = await classifyMany(rows.map((p) => ({ phone: p.phone, product: p.product })));
-  const items = rows.map((p) => toItem(p, classes.get(classKey(p.phone, p.product))!, tracked.get(p.key), roster, user));
+  const [classes, calls] = await Promise.all([
+    classifyMany(rows.map((p) => ({ phone: p.phone, product: p.product }))),
+    prepCallTotals(rows.map((p) => p.key)).catch(() => new Map<string, PrepCallTotal>()),
+  ]);
+  const items = rows.map((p) => toItem(p, classes.get(classKey(p.phone, p.product))!, tracked.get(p.key), roster, user, calls.get(p.key)));
   items.sort((a, b) => (b.interviewStart ?? b.interviewDay ?? "").localeCompare(a.interviewStart ?? a.interviewDay ?? ""));
   const rounds = new Map<string, { round: string; total: number; selected: number; rejected: number; pending: number }>();
   for (const it of items) {

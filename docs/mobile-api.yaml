@@ -1,9 +1,33 @@
 openapi: 3.1.0
 info:
   title: PSM Shortlisting — mobile API
-  version: 1.14.0
+  version: 1.15.0
   description: |
     The contract between the Android app (private repo `psm-android`) and this server.
+
+    1.15.0 (server side; no migration):
+    - The interview schedule counts: an Academy candidate's interview in the EDGE drill-down makes its
+      drive active in GET /pool/companies even before the company sheet is updated. The candidate is
+      listed (CompanyCandidate.kind "interview" when the sheet doesn't have them yet), a newer
+      interview brings a lagging sheet row up to date, and an interview still to come keeps the drive
+      in_progress even when the master says closed. A company that is only in the schedule becomes a
+      drive of its own (Company.fromSchedule, id "iv:<name>"). Company.counts.upcoming / fromSchedule,
+      Company.nextInterviewDay and CompanyCandidate.interview are new.
+    - PoolDetail.companies: the candidate's companies in three lists — active (a round next, a result
+      awaited, or an interview to come), the last 10 applied to, and every other one — one entry per
+      company (sheet rows, applications and interviews merged), each with the companyId of its drive in
+      Pool → Companies (the candidate's page opens the company, the company's page the candidate).
+    - GET /analytics/calls: items — every call in the range (phone and Meet), newest first, with its
+      prep (candidate, company, round), minutes, the call's summary read back from the drill-down row,
+      and short (the prep's calls add up to less than 10 minutes); members[].shortCalls, team.shortCalls.
+      The app asks for Today, Last 7 days or Last 30 days (from / to IST days).
+    - PrepItem.calls: the prep's finished calls (count, total seconds, short).
+    - GET /jobs/{jobId}/shortlist: the delivered shortlist read back from the job's tab by column name
+      (shortlisted by rank, then the others with why they weren't shortlisted).
+    - Pushes: prep_short (a prep's calls add up to less than 10 minutes → its mentor), day_summary
+      (19:30 IST: my calls, minutes, preps given, short preps; leads and admins also get the team's),
+      applying_nudge (Mondays 10:30 IST: my candidates not actively applying this month; filter
+      "applying_inactive").
 
     1.14.0 (server side; migration 024, which the server detects: before it, personal prep documents
     answer 503 not_ready and the rest keeps working):
@@ -581,20 +605,14 @@ paths:
     parameters:
       - $ref: "#/components/parameters/JobId"
     get:
-      tags: [review]
-      x-phase: P2
-      summary: The AI shortlist, best first, with evidence for manual review
+      tags: [jobs]
+      x-phase: "1.15.0"
+      summary: The delivered shortlist, read back from the job's psm_final_shortlisted_<date> tab by column name (same access as the job)
       responses:
-        "200":
-          description: OK
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [candidates, deliveredTabUrl]
-                properties:
-                  candidates: { type: array, items: { $ref: "#/components/schemas/ShortlistCandidate" } }
-                  deliveredTabUrl: { type: string, format: uri }
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Shortlist" } } } }
+        "404": { description: "not_found: no such job, or not yours; tab_missing: the tab was renamed or deleted in the sheet; not_in_tab: the tab has none of this job's rows (it was edited)" }
+        "409": { description: "not_delivered: nothing delivered yet" }
+        "503": { description: "sheets_unavailable: the tab can't be read right now" }
 
   /jobs/{jobId}/shares:
     parameters:
@@ -1490,12 +1508,18 @@ paths:
     get:
       tags: [call-recordings]
       x-phase: P5
-      summary: "Prep calls per mentor from the real durations (submitted phone calls + Meet prep / mock / guidance calls): { from, to, members: [{ email, name, calls, totalSec, avgSec, phoneCalls, meetCalls }], team: { calls, totalSec, avgSec }, daily: [{ day, calls, totalSec }] }. Admins / leads see everyone."
+      summary: "Prep calls per mentor from the real durations (submitted phone calls + Meet prep / mock / guidance calls): { from, to, members: [{ email, name, calls, totalSec, avgSec, phoneCalls, meetCalls, shortCalls }], team: { calls, totalSec, avgSec, shortCalls }, daily: [{ day, calls, totalSec }], items: [CallItem] }. Admins / leads see everyone."
+      description: |
+        1.15.0: items — every call in the range (newest first, at most 500) with its prep and its summary
+        read back from the drill-down row's Prep Call Summary column (cached 3 minutes). short: the
+        prep's finished calls add up to less than 10 minutes (a call without a prep: the call itself).
+        shortCalls counts the calls flagged short. The app asks for Today (from = to = today, IST),
+        Last 7 days and Last 30 days.
       parameters:
         - { name: from, in: query, schema: { type: string, format: date } }
         - { name: to, in: query, schema: { type: string, format: date } }
       responses:
-        "200": { description: "OK" }
+        "200": { description: "OK", content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: "#/components/schemas/CallItem" } } } } } } }
 
   /admin/integrations:
     get:
@@ -2164,30 +2188,42 @@ components:
         startedAt: { type: string, format: date-time }
         finishedAt: { type: string, format: date-time }
 
+    Shortlist:
+      type: object
+      description: "1.15.0. GET /jobs/{jobId}/shortlist."
+      required: [jobId, company, tab, shortlisted, others, othersTotal]
+      properties:
+        jobId: { type: string }
+        company: { type: string }
+        tab: { type: string }
+        tabUrl: { type: [string, "null"], format: uri }
+        deliveredAt: { type: string, description: "As written in the tab (\"1 Dec 2026, 16:05 IST\")" }
+        shortlisted: { type: array, items: { $ref: "#/components/schemas/ShortlistCandidate" } }
+        others: { type: array, items: { $ref: "#/components/schemas/ShortlistCandidate" }, description: "The complete screening's other candidates, best first (at most 100)" }
+        othersTotal: { type: integer }
     ShortlistCandidate:
       type: object
-      required: [key, rank, name, score]
+      description: "1.15.0. One row of the delivered tab."
       properties:
-        key: { type: string, description: Mobile number key }
-        rank: { type: integer }
+        rank: { type: [integer, "null"] }
         name: { type: string }
-        score: { type: integer, minimum: 0, maximum: 100 }
+        phone: { type: string }
+        shortlisted: { type: boolean }
+        priority: { type: string, description: "P1 / P2 / P3 or \"\"" }
+        rankScore: { type: [number, "null"] }
+        domainScore: { type: [number, "null"] }
+        meetsMandatory: { type: [boolean, "null"] }
+        experience: { type: string }
+        coreSkills: { type: array, items: { type: string } }
         signals: { type: array, items: { type: string } }
-        mustHaves:
-          type: array
-          items:
-            type: object
-            required: [item, met]
-            properties:
-              item: { type: string }
-              met: { type: boolean }
-              evidence: { type: string }
-        githubUrl: { type: string, format: uri }
-        resumeUrl: { type: string, format: uri }
-        dsa: { type: string, description: Short summary, e.g. "CF 1612 · LC 420 solved" }
-        standing: { type: string, description: Eligible-pool standing / Job Eligibility tag }
-        conflicts: { type: array, items: { type: string }, description: "e.g. shared with another company this week" }
-        decision: { type: string, enum: [share, hold, reject] }
+        flags: { type: array, items: { type: string }, description: "Review flags" }
+        reason: { type: string, description: "Not shortlisted: why" }
+        resumeUrl: { type: [string, "null"], format: uri }
+        githubUrl: { type: [string, "null"], format: uri }
+        githubFit: { type: [number, "null"] }
+        internalStanding: { type: string }
+        mentor: { type: string }
+        sourceTab: { type: string }
 
     Analytics:
       type: object
@@ -2330,6 +2366,31 @@ components:
         mode: { type: string }
         hasResume: { type: boolean }
         hasLinks: { type: boolean }
+        calls:
+          type: object
+          description: "1.15.0: the prep's finished calls (phone recordings + Meets). short: calls were made and add up to less than 10 minutes (the app shows a \"Less than 10 minutes\" flag)."
+          properties:
+            count: { type: integer }
+            totalSec: { type: integer }
+            short: { type: boolean }
+    CallItem:
+      type: object
+      description: "1.15.0. One prep call (GET /analytics/calls items)."
+      properties:
+        id: { type: string, description: "c:<recording id> (phone) or m:<meeting id> (Meet)" }
+        source: { type: string, enum: [phone, meet] }
+        meetingKind: { type: [string, "null"], description: "Meet only: prep, mock or guidance" }
+        at: { type: string, format: date-time }
+        durationSec: { type: integer }
+        short: { type: boolean, description: "The prep's calls add up to less than 10 minutes" }
+        status: { type: string, enum: [ready, processing], description: "processing: still being transcribed / summarised" }
+        mentorEmail: { type: string }
+        mentorName: { type: string }
+        prepId: { type: [string, "null"] }
+        candidate: { type: string }
+        company: { type: string }
+        round: { type: string }
+        summary: { type: [string, "null"], description: "The call's summary from the drill-down row (at most 700 characters); null when none yet" }
     PrepStats:
       type: object
       properties:
@@ -2602,9 +2663,13 @@ components:
             onHold: { type: integer }
             closed: { type: integer }
             noUpdate: { type: integer }
+            upcoming: { type: integer, description: "1.15.0: candidates with an interview today or later (or not dated yet) in the drill-down" }
+            fromSchedule: { type: integer, description: "1.15.0: candidates known only from the interview schedule (not in the company sheet yet)" }
         academy: { type: object, properties: { sent: { type: [integer, "null"] }, assessed: { type: [integer, "null"] }, nonAssessed: { type: [integer, "null"] } } }
         mine: { type: integer }
         lastActivityAt: { type: [string, "null"], format: date-time }
+        fromSchedule: { type: boolean, description: "1.15.0: the drive is known only from the interview schedule (no company sheet or CRPs row matched yet); its id is iv:<name>" }
+        nextInterviewDay: { type: [string, "null"], format: date, description: "1.15.0: the soonest interview day still to come" }
         candidates:
           type: array
           items:
@@ -2616,10 +2681,42 @@ components:
               mine: { type: boolean }
               status: { $ref: "#/components/schemas/ShareStatus" }
               stage: { type: string }
-              kind: { type: string, enum: [shared, applied] }
+              kind: { type: string, enum: [shared, applied, interview], description: "1.15.0 interview: known only from the interview schedule (older apps read an unknown kind as shared)" }
               role: { type: string }
               sharedOn: { type: [string, "null"], format: date }
               updatedAt: { type: [string, "null"], format: date-time }
+              interview: { oneOf: [{ $ref: "#/components/schemas/CompanyInterview" }, { type: "null" }], description: "1.15.0: the latest interview with this company in the drill-down" }
+    CompanyInterview:
+      type: object
+      description: "1.15.0. An Academy candidate's interview in the EDGE drill-down."
+      properties:
+        prepId: { type: string }
+        round: { type: string }
+        day: { type: [string, "null"], format: date }
+        time: { type: string }
+        state: { type: string, enum: [scheduled, completed, rescheduled, cancelled, no_show, next_round, selected, rejected, hold, other] }
+        upcoming: { type: boolean, description: "Still scheduled, today or later (or no date yet)" }
+    CandidateCompany:
+      type: object
+      description: "1.15.0. One company of a candidate: the sheet rows, applications and interviews of the same company merged."
+      properties:
+        key: { type: string }
+        companyId: { type: [string, "null"], description: "Its drive in GET /pool/companies (null: not listed there)" }
+        company: { type: string }
+        role: { type: string }
+        status: { oneOf: [{ $ref: "#/components/schemas/ShareStatus" }, { type: "null" }] }
+        stage: { type: string }
+        sources: { type: array, items: { type: string, enum: [shared, applied, application, interview] } }
+        appliedAt: { type: [string, "null"], format: date-time }
+        lastActivityAt: { type: [string, "null"], format: date-time }
+        interview: { oneOf: [{ $ref: "#/components/schemas/CompanyInterview" }, { type: "null" }] }
+    CandidateCompanies:
+      type: object
+      description: "1.15.0. active: a round next, a result awaited, or an interview to come (soonest first); recentApplications: the last 10 applied to (newest first; may repeat an active one); others: every other company."
+      properties:
+        active: { type: array, items: { $ref: "#/components/schemas/CandidateCompany" } }
+        recentApplications: { type: array, items: { $ref: "#/components/schemas/CandidateCompany" } }
+        others: { type: array, items: { $ref: "#/components/schemas/CandidateCompany" } }
     Requirement:
       type: object
       description: "1.12.0. One CRPs master row."
@@ -2759,7 +2856,9 @@ components:
         createdAt: { type: string, format: date-time }
     PoolDetail:
       type: object
-      description: "PoolItem's profile fields plus course, specialization, assessments (every attempt), latestAssessments, interviews (null = drill-down unavailable), resumes, meetings [{ id, kind, title, startsAt, endsAt, status, meetUrl, createdByName }], history [{ at, action, value, by, byName }] (1.13.0 adds action feedback_doc: a feedback document was built, reviewed or sent, value \"Built · Nov 2026\" / \"Built · Nov 2026 (v2)\" / \"Reviewed · Nov 2026 (v2)\" / \"Feedback document sent · Nov 2026 (v2)\", plain text to show as it is; a WhatsApp send is recorded as action whatsapp with the same value), updatedBy, updatedAt. 1.10.0: mine, canEdit, and shares: Share[] (every company, newest activity first; [] when never shared or never synced). 1.13.0: feedbackDocuments: CandidateFeedbackDoc[] (newest period first, at most 5; [] when none or before migration 023). 1.14.0: applying: ApplyingDetail | null (null before migration 023); applications: Application[] (every company where the candidate applied, newest first, at most 300; [] when none)."
+      description: "PoolItem's profile fields plus course, specialization, assessments (every attempt), latestAssessments, interviews (null = drill-down unavailable), resumes, meetings [{ id, kind, title, startsAt, endsAt, status, meetUrl, createdByName }], history [{ at, action, value, by, byName }] (1.13.0 adds action feedback_doc: a feedback document was built, reviewed or sent, value \"Built · Nov 2026\" / \"Built · Nov 2026 (v2)\" / \"Reviewed · Nov 2026 (v2)\" / \"Feedback document sent · Nov 2026 (v2)\", plain text to show as it is; a WhatsApp send is recorded as action whatsapp with the same value), updatedBy, updatedAt. 1.10.0: mine, canEdit, and shares: Share[] (every company, newest activity first; [] when never shared or never synced). 1.13.0: feedbackDocuments: CandidateFeedbackDoc[] (newest period first, at most 5; [] when none or before migration 023). 1.14.0: applying: ApplyingDetail | null (null before migration 023); applications: Application[] (every company where the candidate applied, newest first, at most 300; [] when none). 1.15.0: companies: CandidateCompanies (active, the last 10 applied to, every other company; each links to its drive)."
+      properties:
+        companies: { $ref: "#/components/schemas/CandidateCompanies" }
     ApiKeyProvider:
       type: object
       required: [id, label]
@@ -2842,6 +2941,17 @@ components:
         FCM **data** message (not a notification message), so the app always builds the notification
         itself: sticky assignment with countdown, re-post on swipe. High priority for assignment,
         reminder and overdue; normal for job updates.
+
+        1.15.0 (also in the inbox; older apps keep them in the inbox only):
+        - `prep_short` → the mentor whose call was just processed, when the prep's finished calls add up
+          to less than 10 minutes (once per prep). Data: prepId, candidate, company, round, totalSec,
+          title "Prep under 10 minutes", body. Tapping opens the prep.
+        - `day_summary` → everyone with something done today, 19:30 IST: calls, minutes, preps given,
+          preps under 10 minutes; leads and admins also get the team's numbers. Data: day, title, body.
+          Tapping opens Analytics on Today.
+        - `applying_nudge` → each mentor with candidates not actively applying this month, Mondays
+          10:30 IST. Data: filter ("applying_inactive"), month, title, body. Tapping opens the Pool
+          filtered to Not actively applying.
 
         1.13.0:
         - `feedback_doc_ready` → the person who asked for a feedback document, when it is built (or

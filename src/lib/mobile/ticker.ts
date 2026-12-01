@@ -1,4 +1,5 @@
 import "server-only";
+import { engagementTick } from "@/lib/mobile/engagement";
 import { databaseConfigured } from "@/lib/db/client";
 import { syncAssignments } from "@/lib/mobile/assignments";
 import { sendAcademyDigest, syncPoolInterviews } from "@/lib/mobile/pool/notify";
@@ -35,6 +36,8 @@ export async function mobileTick(): Promise<{ tasks: { checked: number; pushed: 
     poolTick(),
     sharesTick(),
     academyTick(),
+    // 1.15.0: the 19:30 day summary and the Monday applying nudge (never throws).
+    engagementTick(),
   ]);
   if (tasks.status === "rejected") console.warn("[mobile] task tick failed:", short(tasks.reason));
   if (pool.status === "rejected") console.warn("[mobile] pool tick failed:", short(pool.reason));

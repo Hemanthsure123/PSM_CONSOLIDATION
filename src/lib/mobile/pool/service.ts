@@ -23,6 +23,8 @@ import { scoresFor } from "@/lib/pool/scores/queries";
 import { rsaDocumentsForPhone } from "@/lib/rsa/list";
 import { feedbackDocsForDetail } from "@/lib/feedback-docs/docs";
 import { applicationsOf, applyingFor } from "@/lib/mobile/pool/applying";
+import { candidateCompanies } from "@/lib/mobile/pool/candidate-companies";
+import { companyRefs } from "@/lib/mobile/pool/companies";
 import type { ApplyingDto } from "@/lib/mobile/pool/applying-model";
 
 /**
@@ -569,7 +571,7 @@ export async function poolDetail(user: RosterUser, uid: string) {
   const roster = await listRoster();
   const r = await visibleCandidate(user, uid, roster);
   const candidateId = Number(r.candidate_id);
-  const [scores, interviews, resumes, events, meetings, rsaDocuments, shares, feedbackDocuments, applying, applications] = await Promise.all([
+  const [scores, interviews, resumes, events, meetings, rsaDocuments, shares, feedbackDocuments, applying, applications, refs] = await Promise.all([
     candidateId > 0 ? scoresFor([candidateId]) : Promise.resolve({} as Record<number, AssessmentScore[]>),
     interviewsByPhone([r.phone ?? ""]),
     query<ResumeRow>(
@@ -589,6 +591,7 @@ export async function poolDetail(user: RosterUser, uid: string) {
     feedbackDocsForDetail(user, uid, r.canEdit && Boolean(r.mentor_name.trim()), roster).catch(() => []),
     applyingFor([{ uid, yog: r.yog }]).catch(() => null),
     applicationsOf(uid).catch(() => []),
+    companyRefs().catch(() => []),
   ]);
   const all = (candidateId > 0 ? scores[candidateId] ?? [] : []).map(scoreDto);
   const latest = latestPerAssessment(candidateId > 0 ? scores[candidateId] ?? [] : []);
@@ -628,6 +631,13 @@ export async function poolDetail(user: RosterUser, uid: string) {
     applying: applying?.get(uid) ?? null,
     /** 1.14.0: every company where the candidate applied, newest first (at most 300). */
     applications,
+    /** 1.15.0: the candidate's companies: active, the last 10 applied to, every other one (each links to its drive). */
+    companies: candidateCompanies({
+      shares: (shares?.get(uid) ?? []).map((x) => x.dto),
+      applications,
+      interviews: interviews?.get(r.phone ?? "") ?? [],
+      companies: refs,
+    }),
     resumes: resumes.map((x) => resumeDto(x, roster)),
     meetings: meetings.map((m) => ({
       id: m.id,

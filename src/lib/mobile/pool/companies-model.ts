@@ -105,6 +105,24 @@ export interface PersonFact {
   mine: boolean;
 }
 
+/**
+ * 1.15.0: an Academy candidate's interview in the EDGE drill-down. The interview schedule is often
+ * ahead of the company sheet, so a scheduled interview makes the drive active (and lists the
+ * candidate) even before the company sheet is updated.
+ */
+export interface InterviewFact {
+  uid: string;
+  prepId: string;
+  company: string;
+  round: string;
+  /** YYYY-MM-DD (IST), null when the sheet has no date yet. */
+  day: string | null;
+  /** "4:00 PM – 5:00 PM" or the cell's text. */
+  time: string;
+  /** The drill-down's interview state (preps/parse.ts InterviewState). */
+  state: string;
+}
+
 export type CompanyState = "in_progress" | "waiting" | "on_hold" | "done";
 export const COMPANY_STATES: CompanyState[] = ["in_progress", "waiting", "on_hold", "done"];
 
@@ -143,6 +161,16 @@ export interface RequirementDto {
   tentativeStart: TentativeStartDto | null;
 }
 
+export interface CompanyInterviewDto {
+  prepId: string;
+  round: string;
+  day: string | null;
+  time: string;
+  state: string;
+  /** Today or later (or no date yet) and still scheduled. */
+  upcoming: boolean;
+}
+
 export interface CompanyCandidateDto {
   uid: string;
   name: string;
@@ -150,10 +178,13 @@ export interface CompanyCandidateDto {
   mine: boolean;
   status: ShareStatus;
   stage: string;
-  kind: "shared" | "applied";
+  /** 1.15.0 "interview": known only from the interview schedule (not in the company sheet yet). */
+  kind: "shared" | "applied" | "interview";
   role: string;
   sharedOn: string | null;
   updatedAt: string | null;
+  /** 1.15.0: the candidate's latest interview with this company in the drill-down (null: none). */
+  interview: CompanyInterviewDto | null;
 }
 
 export interface CompanyCounts {
@@ -168,6 +199,10 @@ export interface CompanyCounts {
   onHold: number;
   closed: number;
   noUpdate: number;
+  /** 1.15.0: candidates with an interview today or later (or not dated yet) in the drill-down. */
+  upcoming: number;
+  /** 1.15.0: candidates known only from the interview schedule (the company sheet doesn't have them yet). */
+  fromSchedule: number;
 }
 
 export interface CompanyDto {
@@ -188,6 +223,10 @@ export interface CompanyDto {
   mine: number;
   lastActivityAt: string | null;
   candidates: CompanyCandidateDto[];
+  /** 1.15.0: the drive is known only from the interview schedule (no company sheet or CRPs row matched yet). */
+  fromSchedule: boolean;
+  /** 1.15.0: the next interview day (YYYY-MM-DD) of any Academy candidate, null when none is coming. */
+  nextInterviewDay: string | null;
 }
 
 /** Internal: a requirement with the full remarks (the export keeps up to 10,000 characters; JSON 2,000). */
@@ -280,12 +319,168 @@ export function checkText(r: Pick<RequirementRecord, "academySent" | "assessedSe
 /** A candidate counts as sent when the row is in a shared tab, or an applications tab with something filled in. */
 const isSent = (kind: "shared" | "applied", own: ShareStatus) => kind === "shared" || own !== "shared";
 
+// ── 1.15.0: the interview schedule (EDGE drill-down) ─────────────────────────
+
+/** An interview older than this (by its day) no longer says anything about a drive. */
+export const INTERVIEW_WINDOW_DAYS = 30;
+const LEGAL_WORDS = new Set(["pvt", "private", "ltd", "limited", "llp", "inc", "corp", "corporation", "co", "the", "india", "pte"]);
+const MONTH_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** A company's name for matching: lower case, punctuation and legal words ("Pvt Ltd", "India") dropped. */
+export function companyKey(name: string): string {
+  return norm(name)
+    .split(" ")
+    .filter((w) => w && !LEGAL_WORDS.has(w))
+    .join(" ");
+}
+
+/** The same company: the same key, or one name is the other plus more words ("Zaggle" / "Zaggle Prepaid Ocean"). */
+export function sameCompany(a: string, b: string): boolean {
+  const x = companyKey(a);
+  const y = companyKey(b);
+  if (!x || !y) return false;
+  if (x === y) return true;
+  const [s, l] = x.length <= y.length ? [x, y] : [y, x];
+  return s.length >= 4 && l.startsWith(`${s} `);
+}
+
+export const addDays = (day: string, n: number) => new Date(Date.parse(`${day}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
+const shortDay = (day: string) => {
+  const d = new Date(`${day}T00:00:00Z`);
+  return `${d.getUTCDate()} ${MONTH_SHORT[d.getUTCMonth()]}`;
+};
+
+/** Still scheduled, and today or later (or no date yet). */
+export function upcomingInterview(iv: Pick<InterviewFact, "day" | "state">, today: string): boolean {
+  return (iv.state === "scheduled" || iv.state === "rescheduled") && (iv.day === null || iv.day >= today);
+}
+
+/** What an interview says about the candidate at that company; null when it says nothing (too old, cancelled, unclear). */
+export function interviewVerdict(iv: Pick<InterviewFact, "day" | "state" | "round">, today: string): { status: ShareStatus; stage: string } | null {
+  if (iv.day !== null && iv.day < addDays(today, -INTERVIEW_WINDOW_DAYS)) return null;
+  const round = iv.round.trim() || "Interview";
+  const on = iv.day === null ? `${round} · date to be set` : iv.day === today ? `${round} today` : `${round} on ${shortDay(iv.day)}`;
+  switch (iv.state) {
+    case "scheduled":
+    case "rescheduled":
+      return iv.day !== null && iv.day < today ? { status: "awaiting", stage: `${on} · result awaited` } : { status: "in_process", stage: on };
+    case "completed":
+      return { status: "awaiting", stage: `${round} done · result awaited` };
+    case "next_round":
+      return { status: "in_process", stage: `${round} cleared · next round` };
+    case "selected":
+      return { status: "selected", stage: `${round} · Selected` };
+    case "rejected":
+      return { status: "rejected", stage: `${round} · Rejected` };
+    case "hold":
+      return { status: "on_hold", stage: `${round} · On hold` };
+    case "no_show":
+      return { status: "no_show", stage: `${round} · No show` };
+    default:
+      return null;
+  }
+}
+
+/** When the interview happened (or happens): its day at midnight IST; an undated one is "now". */
+const interviewAt = (iv: Pick<InterviewFact, "day">, now: Date) => (iv.day ? Date.parse(`${iv.day}T00:00:00+05:30`) : now.getTime());
+
+/** The newer of two interviews (undated ones are the newest: still to be set). */
+const newerInterview = (a: InterviewFact | undefined, b: InterviewFact) => (!a ? b : (b.day ?? "9999") >= (a.day ?? "9999") ? b : a);
+
+function interviewDto(iv: InterviewFact, today: string): CompanyInterviewDto {
+  return { prepId: iv.prepId, round: iv.round, day: iv.day, time: iv.time, state: iv.state, upcoming: upcomingInterview(iv, today) };
+}
+
 export interface BuildInput {
   requirements: RequirementRecord[];
   shares: ShareFact[];
   people: Map<string, PersonFact>;
   deals: Map<string, DealRecord>;
   starts: StartRecord[];
+  /** 1.15.0: Academy candidates' interviews from the EDGE drill-down (omitted: none). */
+  interviews?: InterviewFact[];
+  now?: Date;
+}
+
+type Row = {
+  s: ShareFact;
+  kind: "shared" | "applied" | "interview";
+  status: ShareStatus;
+  req: RequirementRecord | null;
+  sent: boolean;
+  iv: InterviewFact | null;
+};
+
+function countRows(rows: Row[], today: string): CompanyCounts {
+  const count = (st: ShareStatus) => rows.filter((r) => r.status === st).length;
+  const sent = rows.filter((r) => r.sent).length;
+  return {
+    candidates: rows.length,
+    shared: sent,
+    applied: rows.filter((r) => r.kind !== "interview" && !r.sent).length,
+    inProcess: count("in_process"),
+    awaiting: count("awaiting"),
+    selected: count("selected"),
+    rejected: count("rejected"),
+    noShow: count("no_show"),
+    onHold: count("on_hold"),
+    closed: count("closed"),
+    noUpdate: count("shared"),
+    upcoming: rows.filter((r) => r.iv && upcomingInterview(r.iv, today)).length,
+    fromSchedule: rows.filter((r) => r.kind === "interview").length,
+  };
+}
+
+/** The soonest interview day still to come (today or later), null when none. */
+function nextDay(rows: Row[], today: string): string | null {
+  const days = rows
+    .map((r) => r.iv)
+    .filter((iv): iv is InterviewFact => Boolean(iv && iv.day && upcomingInterview(iv, today)))
+    .map((iv) => iv.day as string)
+    .sort();
+  return days[0] ?? null;
+}
+
+function candidateRows(rows: Row[], people: Map<string, PersonFact>, today: string): CompanyCandidateDto[] {
+  return rows
+    .map((r) => {
+      const p = people.get(r.s.uid)!;
+      return {
+        uid: r.s.uid,
+        name: p.name,
+        mentor: p.mentor,
+        mine: p.mine,
+        status: r.status,
+        stage: r.s.stage,
+        kind: r.kind,
+        role: r.req?.role || r.s.role,
+        sharedOn: r.kind === "interview" ? null : IST_DAY(r.s.firstSeen),
+        updatedAt: r.s.changed.toISOString(),
+        interview: r.iv ? interviewDto(r.iv, today) : null,
+      };
+    })
+    .sort((a, b) => STATUS_RANK[b.status] - STATUS_RANK[a.status] || a.name.localeCompare(b.name, "en", { sensitivity: "base" }));
+}
+
+/** A row for a candidate known only from the schedule, or the sheet's row brought up to date by a newer interview. */
+function withInterview(cur: Row | undefined, iv: InterviewFact, sheetId: string | null, today: string, now: Date): Row | null {
+  const v = interviewVerdict(iv, today);
+  if (!v) return cur ?? null;
+  const at = interviewAt(iv, now);
+  if (!cur) {
+    return {
+      s: { sheetId: sheetId ?? "", tab: "", role: "", uid: iv.uid, own: v.status, stage: v.stage, firstSeen: new Date(at), changed: new Date(at) },
+      kind: "interview",
+      status: v.status,
+      req: null,
+      sent: false,
+      iv,
+    };
+  }
+  // The company sheet is behind the schedule: the interview is newer than the sheet's last change. An
+  // undated row never overrides the sheet (it can't be told how old it is).
+  if (iv.day !== null && at > cur.s.changed.getTime()) return { ...cur, status: v.status, s: { ...cur.s, stage: v.stage }, iv };
+  return { ...cur, iv };
 }
 
 /** Every hiring drive Academy candidates were sent to (master count above 0, or found in the sheet). */
@@ -298,21 +493,48 @@ export function buildCompanies(input: BuildInput): CompanyFull[] {
   const sharesBySheet = new Map<string, ShareFact[]>();
   for (const s of input.shares) sharesBySheet.set(s.sheetId, [...(sharesBySheet.get(s.sheetId) ?? []), s]);
   const starts = attachStarts(input.requirements, input.starts);
+  const now = input.now ?? new Date();
+  const today = IST_DAY(now);
   const out: CompanyFull[] = [];
+
+  // 1.15.0: each interview goes to the drive of the same company (the one the candidate is in, else the
+  // one with the latest CRP period); interviews with a company nobody else knows make drives of their own.
+  const interviewsByGroup = new Map<string, Map<string, InterviewFact>>();
+  const scheduleOnly = new Map<string, InterviewFact[]>();
+  const groupList = [...groups.entries()];
+  const latestCrp = (reqs: RequirementRecord[]) =>
+    reqs
+      .map(requirementPeriod)
+      .map((p) => p?.to ?? "")
+      .sort()
+      .at(-1) ?? "";
+  for (const iv of input.interviews ?? []) {
+    if (!input.people.has(iv.uid) || !iv.company.trim() || !interviewVerdict(iv, today)) continue;
+    const matches = groupList.filter(([, reqs]) => reqs.some((r) => sameCompany(r.company, iv.company)));
+    if (!matches.length) {
+      const key = companyKey(iv.company);
+      if (key) scheduleOnly.set(key, [...(scheduleOnly.get(key) ?? []), iv]);
+      continue;
+    }
+    const inSheet = matches.find(([, reqs]) => reqs[0].sheetId && (sharesBySheet.get(reqs[0].sheetId) ?? []).some((s) => s.uid === iv.uid));
+    const [id] = inSheet ?? [...matches].sort((a, b) => latestCrp(b[1]).localeCompare(latestCrp(a[1])))[0];
+    const byUid = interviewsByGroup.get(id) ?? new Map<string, InterviewFact>();
+    byUid.set(iv.uid, newerInterview(byUid.get(iv.uid), iv));
+    interviewsByGroup.set(id, byUid);
+  }
 
   for (const [id, reqs] of groups) {
     const sheetId = reqs[0].sheetId;
     const states = reqs.map(stateOf);
     const masterState = combinedState(states);
     // One entry per candidate: a shared tab beats an applications tab, then the most advanced status, then the newest.
-    type Row = { s: ShareFact; kind: "shared" | "applied"; status: ShareStatus; req: RequirementRecord | null; sent: boolean };
     const best = new Map<string, Row>();
     for (const s of sheetId ? sharesBySheet.get(sheetId) ?? [] : []) {
       if (!input.people.has(s.uid)) continue;
       const kind = isApplicationsTab(s.tab) ? "applied" : "shared";
       const req = pickRequirement({ tab: s.tab, role: s.role }, reqs);
       const status = effectiveStatus(s.own, kind, req ? stateOf(req) : masterState);
-      const row: Row = { s, kind, status, req, sent: isSent(kind, s.own) };
+      const row: Row = { s, kind, status, req, sent: isSent(kind, s.own), iv: null };
       const cur = best.get(s.uid);
       const better =
         !cur ||
@@ -320,10 +542,15 @@ export function buildCompanies(input: BuildInput): CompanyFull[] {
         (row.sent === cur.sent && (STATUS_RANK[row.status] - STATUS_RANK[cur.status] > 0 || (row.status === cur.status && row.s.changed > cur.s.changed)));
       if (better) best.set(s.uid, row);
     }
+    const ivs = interviewsByGroup.get(id);
+    for (const [uid, iv] of ivs ?? []) {
+      const row = withInterview(best.get(uid), iv, sheetId, today, now);
+      if (row) best.set(uid, row);
+    }
     const rows = [...best.values()];
     const sent = rows.filter((r) => r.sent);
     const masterSent = reqs.some((r) => (r.academySent ?? 0) > 0 || (r.assessedSent ?? 0) > 0 || (r.nonAssessedSent ?? 0) > 0);
-    if (!masterSent && !sent.length) continue;
+    if (!masterSent && !sent.length && !rows.some((r) => r.iv)) continue;
 
     // Verified per requirement: exact when the sheet serves one requirement, or every sent candidate's tab names its requirement.
     const verified = new Map<string, number | null>();
@@ -335,24 +562,13 @@ export function buildCompanies(input: BuildInput): CompanyFull[] {
       if (sheetId) note = `The company sheet serves ${reqs.length} requirements and has ${sent.length} Academy assessed in all`;
     }
 
-    const count = (st: ShareStatus) => rows.filter((r) => r.status === st).length;
-    const counts: CompanyCounts = {
-      candidates: rows.length,
-      shared: sent.length,
-      applied: rows.length - sent.length,
-      inProcess: count("in_process"),
-      awaiting: count("awaiting"),
-      selected: count("selected"),
-      rejected: count("rejected"),
-      noShow: count("no_show"),
-      onHold: count("on_hold"),
-      closed: count("closed"),
-      noUpdate: count("shared"),
-    };
+    const counts = countRows(rows, today);
     const active = rows.some((r) => r.status === "in_process" || r.status === "awaiting");
     const allFinal = rows.length > 0 && rows.every((r) => isFinalStatus(r.status));
     let state: CompanyState;
-    if (masterState === "closed" || allFinal) state = "done";
+    // An interview still to come keeps the drive active even when the master or the sheet says it's over.
+    if (counts.upcoming > 0) state = "in_progress";
+    else if (masterState === "closed" || allFinal) state = "done";
     else if (active) state = "in_progress";
     else if (masterState === "on_hold" || rows.some((r) => r.status === "on_hold")) state = "on_hold";
     else state = "waiting";
@@ -399,24 +615,8 @@ export function buildCompanies(input: BuildInput): CompanyFull[] {
         tentativeStart: st ? { date: st.date, by: st.by, at: st.at.toISOString() } : null,
       };
     });
-    const candidates: CompanyCandidateDto[] = rows
-      .map((r) => {
-        const p = input.people.get(r.s.uid)!;
-        return {
-          uid: r.s.uid,
-          name: p.name,
-          mentor: p.mentor,
-          mine: p.mine,
-          status: r.status,
-          stage: r.s.stage,
-          kind: r.kind,
-          role: r.req?.role || r.s.role,
-          sharedOn: IST_DAY(r.s.firstSeen),
-          updatedAt: r.s.changed.toISOString(),
-        };
-      })
-      .sort((a, b) => STATUS_RANK[b.status] - STATUS_RANK[a.status] || a.name.localeCompare(b.name, "en", { sensitivity: "base" }));
-    const activity = rows.map((r) => Math.max(r.s.changed.getTime(), r.s.firstSeen.getTime()));
+    const candidates = candidateRows(rows, input.people, today);
+    const activity = rows.map((r) => Math.max(r.s.changed.getTime(), r.s.firstSeen.getTime(), r.iv ? Math.min(interviewAt(r.iv, now), now.getTime()) : 0));
     out.push({
       id,
       company: reqs[0].company,
@@ -447,6 +647,45 @@ export function buildCompanies(input: BuildInput): CompanyFull[] {
       mine: candidates.filter((c) => c.mine).length,
       lastActivityAt: activity.length ? new Date(Math.max(...activity)).toISOString() : null,
       candidates,
+      fromSchedule: false,
+      nextInterviewDay: nextDay(rows, today),
+    });
+  }
+
+  // Drives known only from the interview schedule: the company sheet / CRPs row isn't there yet.
+  for (const [key, list] of scheduleOnly) {
+    const byUid = new Map<string, InterviewFact>();
+    for (const iv of list) byUid.set(iv.uid, newerInterview(byUid.get(iv.uid), iv));
+    const rows = [...byUid.values()].map((iv) => withInterview(undefined, iv, null, today, now)).filter((r): r is Row => r !== null);
+    if (!rows.length) continue;
+    const counts = countRows(rows, today);
+    const spellings = new Map<string, number>();
+    for (const iv of list) spellings.set(iv.company.trim(), (spellings.get(iv.company.trim()) ?? 0) + 1);
+    const company = [...spellings.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0][0];
+    const allFinal = rows.every((r) => isFinalStatus(r.status));
+    const state: CompanyState =
+      counts.upcoming > 0 || rows.some((r) => r.status === "in_process" || r.status === "awaiting") ? "in_progress" : allFinal ? "done" : rows.some((r) => r.status === "on_hold") ? "on_hold" : "waiting";
+    const candidates = candidateRows(rows, input.people, today);
+    out.push({
+      id: `iv:${key.replace(/\s+/g, "-").slice(0, 80)}`,
+      company,
+      sheetUrl: null,
+      state,
+      masterState: "unknown",
+      statusText: "",
+      stageText: "",
+      crp: { from: null, to: null, label: "" },
+      ctc: { text: "", min: null, max: null },
+      openings: null,
+      ise: "",
+      requirements: [],
+      counts,
+      academy: { sent: null, assessed: null, nonAssessed: null },
+      mine: candidates.filter((c) => c.mine).length,
+      lastActivityAt: new Date(Math.max(...rows.map((r) => Math.min(r.s.changed.getTime(), now.getTime())))).toISOString(),
+      candidates,
+      fromSchedule: true,
+      nextInterviewDay: nextDay(rows, today),
     });
   }
   return sortCompanies(out, "activity");

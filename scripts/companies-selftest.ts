@@ -19,11 +19,15 @@ import {
   crpLabel,
   exportRows,
   filterCompanies,
+  type InterviewFact,
+  interviewVerdict,
   type PersonFact,
   type RequirementRecord,
+  sameCompany,
   type ShareFact,
   sortCompanies,
   type StartRecord,
+  upcomingInterview,
 } from "@/lib/mobile/pool/companies-model";
 import { companiesWorkbook, dayOfCell, readStartsWorkbook, REF_HEADER, START_HEADER } from "@/lib/mobile/pool/companies-xlsx";
 import {
@@ -360,6 +364,105 @@ async function main() {
     assert.equal(acme.requirements[0].verifiedAssessed, null);
     assert.match(acme.requirements[0].check, /serves 2 requirements and has 1 Academy assessed/);
   });
+  // ── 1.15.0: the interview schedule ─────────────────────────────────────────
+  await test("1.15.0 company names match across spellings", () => {
+    assert.equal(sameCompany("Acme Labs Pvt. Ltd.", "acme labs"), true);
+    assert.equal(sameCompany("Zaggle", "Zaggle Prepaid Ocean Services"), true);
+    assert.equal(sameCompany("Blend", "Blend360"), false);
+    assert.equal(sameCompany("Acme", "Acmeware"), false);
+    assert.equal(sameCompany("", "Acme"), false);
+  });
+  await test("1.15.0 what an interview says: to come, result awaited, decided, too old", () => {
+    const today = "2026-12-01";
+    assert.deepEqual(interviewVerdict({ day: "2026-12-03", state: "scheduled", round: "TR 1" }, today), { status: "in_process", stage: "TR 1 on 3 Dec" });
+    assert.deepEqual(interviewVerdict({ day: today, state: "scheduled", round: "HR" }, today), { status: "in_process", stage: "HR today" });
+    assert.deepEqual(interviewVerdict({ day: null, state: "scheduled", round: "TR 2" }, today), { status: "in_process", stage: "TR 2 · date to be set" });
+    assert.deepEqual(interviewVerdict({ day: "2026-11-28", state: "scheduled", round: "TR 1" }, today), { status: "awaiting", stage: "TR 1 on 28 Nov · result awaited" });
+    assert.equal(interviewVerdict({ day: "2026-11-28", state: "rejected", round: "TR 1" }, today)?.status, "rejected");
+    assert.equal(interviewVerdict({ day: "2026-11-28", state: "cancelled", round: "TR 1" }, today), null);
+    assert.equal(interviewVerdict({ day: "2026-10-01", state: "scheduled", round: "TR 1" }, today), null);
+    assert.equal(upcomingInterview({ day: "2026-12-01", state: "rescheduled" }, today), true);
+    assert.equal(upcomingInterview({ day: "2026-11-30", state: "scheduled" }, today), false);
+  });
+  await test("1.15.0 a scheduled interview makes the drive active and lists the candidate before the company sheet does", () => {
+    const now = new Date("2026-12-01T06:00:00Z");
+    const iv = (uid: string, prepId: string, company: string, round: string, day: string | null, state: string): InterviewFact => ({ uid, prepId, company, round, day, time: "", state });
+    const list = buildCompanies({
+      requirements,
+      shares,
+      people,
+      deals,
+      starts,
+      now,
+      interviews: [
+        // u3 is only in Applied Users at Acme; her TR 1 on 3 Dec is in the drill-down already.
+        iv("u3", "p1", "Acme Labs Pvt Ltd", "TR 1", "2026-12-03", "scheduled"),
+        // u1's sheet row last changed on 20 Nov; the schedule is newer: cleared, next round.
+        iv("u1", "p2", "ACME LABS", "TR 2", "2026-11-25", "next_round"),
+        // u2's interview is older than the sheet's change: the sheet stays.
+        iv("u2", "p3", "Acme Labs", "TR 1", "2026-11-15", "rejected"),
+        // A company nobody else knows: a drive of its own.
+        iv("u2", "p4", "Delta Systems", "HR", "2026-12-02", "scheduled"),
+        iv("u1", "p5", "Delta Systems Pvt Ltd", "TR 1", "2026-11-28", "completed"),
+        iv("u3", "p6", "Delta Systems", "TR 1", "2026-11-30", "rejected"),
+        // Too old, and not in the pool: nothing.
+        iv("u1", "p7", "Omega", "TR 1", "2026-09-01", "scheduled"),
+        iv("nobody", "p8", "Acme Labs", "TR 1", "2026-12-03", "scheduled"),
+      ],
+    });
+    const acme = list.find((c) => c.company === "Acme Labs")!;
+    const by = new Map(acme.candidates.map((c) => [c.uid, c]));
+    assert.equal(by.get("u3")!.status, "in_process");
+    assert.equal(by.get("u3")!.stage, "TR 1 on 3 Dec");
+    assert.equal(by.get("u3")!.kind, "applied");
+    assert.equal(by.get("u3")!.interview?.upcoming, true);
+    assert.equal(by.get("u1")!.status, "in_process");
+    assert.equal(by.get("u1")!.stage, "TR 2 cleared · next round");
+    assert.equal(by.get("u2")!.status, "closed");
+    assert.equal(by.get("u2")!.interview?.state, "rejected");
+    assert.equal(by.has("nobody"), false);
+    assert.equal(acme.counts.upcoming, 1);
+    assert.equal(acme.counts.fromSchedule, 0);
+    assert.equal(acme.nextInterviewDay, "2026-12-03");
+    assert.equal(acme.state, "in_progress");
+    assert.equal(acme.fromSchedule, false);
+    const delta = list.find((c) => c.fromSchedule)!;
+    assert.equal(delta.company, "Delta Systems");
+    assert.equal(delta.id, "iv:delta-systems");
+    assert.equal(delta.state, "in_progress");
+    assert.equal(delta.sheetUrl, null);
+    assert.equal(delta.counts.fromSchedule, 3);
+    assert.equal(delta.counts.upcoming, 1);
+    const d = new Map(delta.candidates.map((c) => [c.uid, c]));
+    assert.equal(d.get("u1")!.status, "awaiting");
+    assert.equal(d.get("u3")!.status, "rejected");
+    assert.equal(d.get("u2")!.kind, "interview");
+    assert.equal(d.get("u2")!.sharedOn, null);
+    assert.equal(list.some((c) => c.company === "Omega"), false);
+    assert.equal(companyDto(delta).requirements.length, 0);
+    // Without interviews nothing changes.
+    assert.deepEqual(
+      buildCompanies({ requirements, shares, people, deals, starts, now }).map((c) => [c.company, c.state, c.counts.candidates]),
+      [["Acme Labs", "in_progress", 3]],
+    );
+  });
+  await test("1.15.0 an upcoming interview keeps a closed drive active", () => {
+    const now = new Date("2026-12-01T06:00:00Z");
+    const closed = requirements.map((r) => ({ ...r, finalStatus: "Closed" }));
+    const off = buildCompanies({ requirements: closed, shares, people, deals, starts, now });
+    assert.equal(off.find((c) => c.company === "Acme Labs")!.state, "done");
+    const on = buildCompanies({
+      requirements: closed,
+      shares,
+      people,
+      deals,
+      starts,
+      now,
+      interviews: [{ uid: "u1", prepId: "p1", company: "Acme Labs", round: "HR", day: "2026-12-04", time: "", state: "scheduled" }],
+    });
+    assert.equal(on.find((c) => c.company === "Acme Labs")!.state, "in_progress");
+  });
+
   await test("check text", () => {
     assert.equal(checkText({ academySent: 4, assessedSent: 3, nonAssessedSent: 1 }, 3), "");
     assert.equal(checkText({ academySent: 5, assessedSent: 3, nonAssessedSent: 1 }, 3), "Master total 5 ≠ assessed 3 + non-assessed 1");

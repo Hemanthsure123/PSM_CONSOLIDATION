@@ -12,6 +12,7 @@ import {
   type CompanySort,
   type DealRecord,
   filterCompanies,
+  type InterviewFact,
   type PersonFact,
   type RequirementRecord,
   requirementPeriod,
@@ -20,6 +21,8 @@ import {
   type StartRecord,
 } from "@/lib/mobile/pool/companies-model";
 import { loadRequirements } from "@/lib/mobile/pool/requirements-store";
+import { normRound, phone10 } from "@/lib/mobile/preps/parse";
+import { readPrepSnapshot } from "@/lib/mobile/preps/sheet";
 import { companiesSchemaReady } from "@/lib/mobile/pool/schema";
 import { ownStatusOf } from "@/lib/mobile/pool/shares";
 import { lastSharesSync } from "@/lib/mobile/pool/shares-store";
@@ -79,7 +82,7 @@ async function loadAll(): Promise<{ list: CompanyFull[]; meta: CompaniesMeta }> 
       `select sheet_id, tab, role, uid, rounds, final_status, outcome, status, stage, first_seen_at, changed_at
          from app.company_shares where removed_at is null`,
     ),
-    query<{ uid: string; name: string; mentor_name: string }>("select uid, name, mentor_name from app.pool_candidates where removed_at is null"),
+    query<{ uid: string; name: string; mentor_name: string; phone: string | null }>("select uid, name, mentor_name, phone from app.pool_candidates where removed_at is null"),
     query<{ deal_id: string; deal_name: string; jd_url: string | null; remarks: string | null; error: string | null; fetched_at: Date }>(
       "select deal_id, deal_name, jd_url, remarks, error, fetched_at from app.hubspot_deals",
     ),
@@ -103,7 +106,8 @@ async function loadAll(): Promise<{ list: CompanyFull[]; meta: CompaniesMeta }> 
   const deals = new Map<string, DealRecord>(
     dealRows.map((d) => [d.deal_id, { dealId: d.deal_id, dealName: d.deal_name, jdUrl: d.jd_url, remarks: d.remarks, error: d.error, fetchedAt: d.fetched_at }]),
   );
-  const list = buildCompanies({ requirements, shares, people: persons, deals, starts });
+  const interviews = await interviewFacts(people);
+  const list = buildCompanies({ requirements, shares, people: persons, deals, starts, interviews });
   const meta: CompaniesMeta = {
     sharesSyncedAt: synced?.toISOString() ?? null,
     masterReadAt: times?.master?.toISOString() ?? null,
@@ -111,6 +115,47 @@ async function loadAll(): Promise<{ list: CompanyFull[]; meta: CompaniesMeta }> 
   };
   g.__companies = { at: Date.now(), list, meta };
   return g.__companies;
+}
+
+const clockText = (m: number) => {
+  const h = Math.floor(m / 60) % 24;
+  return `${h % 12 || 12}:${String(m % 60).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`;
+};
+
+/**
+ * 1.15.0: the pool candidates' interviews in the EDGE drill-down (matched by phone). The schedule is
+ * often ahead of the company sheet; [] when the drill-down can't be read right now.
+ */
+async function interviewFacts(people: { uid: string; phone: string | null }[]): Promise<InterviewFact[]> {
+  const byPhone = new Map<string, string>();
+  for (const p of people) {
+    const ph = phone10(p.phone ?? "");
+    if (ph) byPhone.set(ph, p.uid);
+  }
+  if (!byPhone.size) return [];
+  try {
+    const snap = await readPrepSnapshot();
+    const out: InterviewFact[] = [];
+    for (const p of snap.preps) {
+      const uid = p.phone ? byPhone.get(p.phone) : undefined;
+      if (!uid || !p.company.trim()) continue;
+      out.push({
+        uid,
+        prepId: p.key,
+        company: p.company,
+        round: normRound(p.round),
+        day: p.interviewDay,
+        time: p.interviewTime
+          ? [clockText(p.interviewTime.start), p.interviewTime.end != null ? clockText(p.interviewTime.end) : null].filter(Boolean).join(" – ")
+          : p.interviewTimeText,
+        state: p.interviewState,
+      });
+    }
+    return out;
+  } catch (err) {
+    console.warn("[companies] interview schedule unavailable:", err instanceof Error ? err.message.slice(0, 160) : err);
+    return [];
+  }
 }
 
 /** The list with the caller's candidates marked (mine). */
@@ -134,6 +179,17 @@ export async function listCompanies(user: RosterUser): Promise<{ body: Companies
   const companies = forUser(list, user).map(companyDto);
   const etag = `"${createHash("sha1").update(JSON.stringify(companies)).update(meta.sharesSyncedAt ?? "").digest("hex").slice(0, 32)}"`;
   return { body: { generatedAt: new Date().toISOString(), sharesSyncedAt: meta.sharesSyncedAt, companies }, etag };
+}
+
+/** 1.15.0: every drive's id, company names and sheet (the candidate's page links its companies to them); [] before 022. */
+export async function companyRefs(): Promise<{ id: string; names: string[]; sheetId: string | null }[]> {
+  if (!(await companiesSchemaReady().catch(() => false))) return [];
+  const { list } = await loadAll();
+  return list.map((c) => ({
+    id: c.id,
+    names: [c.company],
+    sheetId: c.sheetUrl?.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]{20,})/)?.[1] ?? null,
+  }));
 }
 
 /** The drives matching the screen's filters, sorted, for the export. */

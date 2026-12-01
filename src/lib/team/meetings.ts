@@ -9,6 +9,7 @@ import { notifyPoolMeeting } from "@/lib/mobile/pool/notify";
 import { logPoolMeeting, poolMembersFor, type PoolMember } from "@/lib/mobile/pool/service";
 import { TRACK_LABEL } from "@/lib/mobile/pool/parse";
 import { pushToUser } from "@/lib/mobile/push";
+import { notifyShortPrep } from "@/lib/mobile/engagement";
 import { listRoster, type RosterUser } from "@/lib/mobile/roster";
 import { jobKeyOf } from "@/lib/prepdocs/service";
 import { isEmail } from "@/lib/team/contacts";
@@ -710,5 +711,10 @@ async function collect(r: MeetingRow, now: Date): Promise<boolean> {
     dedupeKey: `meet:ready:${r.id}`,
     data: { meetingId: r.id, ...(r.prep_key ? { prepId: r.prep_key } : {}), title: written ? "Meet call added to the sheet" : "Meet call finished", body: r.title },
   }).catch(() => undefined);
+  // 1.15.0: a prep (not a mock or guidance meet) whose calls add up to less than 10 minutes.
+  if (r.kind === "prep" && r.prep_key) {
+    const p = (await readPrepSnapshot().catch(() => null))?.byKey.get(r.prep_key);
+    await notifyShortPrep(r.prep_key, r.created_by, { candidate: p?.candidate ?? "", company: p?.company ?? r.company, round: p ? normRound(p.round) : "" }).catch(() => false);
+  }
   return true;
 }

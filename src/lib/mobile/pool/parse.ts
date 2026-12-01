@@ -83,7 +83,18 @@ export function trackOf(raw: string): PoolTrack | null {
   if (k === "backend" || k === "be" || k === "backenddeveloper") return "backend";
   if (k === "fullstack" || k === "fs" || k === "mernstack" || k === "mern" || k === "fullstackdeveloper") return "fullstack";
   if (k === "aiml" || k === "ai" || k === "ml" || k === "genai" || k === "aimlengineer" || k === "datascience") return "aiml";
-  return null;
+  // Several words in one cell ("AI/ML, DEEPLearning", "Frontend & Backend"): the tracks they name.
+  const named = new Set<PoolTrack>();
+  if (/aiml|machinelearning|deeplearning|datascience|genai|artificialintelligence/.test(k)) named.add("aiml");
+  if (/fullstack|mernstack|meanstack/.test(k)) named.add("fullstack");
+  if (/frontend/.test(k)) named.add("frontend");
+  if (/backend/.test(k)) named.add("backend");
+  if (named.has("frontend") && named.has("backend")) {
+    named.delete("frontend");
+    named.delete("backend");
+    named.add("fullstack");
+  }
+  return named.size === 1 ? [...named][0] : null;
 }
 
 /** 10-digit Indian mobile number (+91 / 0 / spaces removed), or null. */

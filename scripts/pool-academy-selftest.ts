@@ -126,6 +126,12 @@ test("tracks", () => {
   assert.equal(trackOf("Backend"), "backend");
   assert.equal(trackOf("Java"), null);
   assert.equal(trackOf(""), null);
+  // 1.15.0: several words in one cell.
+  assert.equal(trackOf("AI/ML, DEEPLearning"), "aiml");
+  assert.equal(trackOf("Machine Learning"), "aiml");
+  assert.equal(trackOf("Frontend & Backend"), "fullstack");
+  assert.equal(trackOf("Full Stack (MERN)"), "fullstack");
+  assert.equal(trackOf("AI/ML, Frontend"), null);
 });
 
 test("phones", () => {

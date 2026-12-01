@@ -4,9 +4,11 @@ import { UserError } from "@/lib/mobile/http";
 import { normRound } from "@/lib/mobile/preps/parse";
 import { readPrepSnapshot } from "@/lib/mobile/preps/sheet";
 import { listRoster, type RosterUser } from "@/lib/mobile/roster";
+import { notifyShortPrep } from "@/lib/mobile/engagement";
 import { pushToUser } from "@/lib/mobile/push";
 import { downloadFile, shareWith, subFolder, uploadFile } from "@/lib/team/drive";
-import { recordCallInSheet } from "@/lib/team/sheetlog";
+import { prepCallTotals, SHORT_PREP_SEC } from "@/lib/team/prep-calls";
+import { callSummaries, recordCallInSheet } from "@/lib/team/sheetlog";
 import { transcribe } from "@/lib/team/stt";
 import { durationText, summariseCall } from "@/lib/team/summary";
 
@@ -146,6 +148,8 @@ async function processRecording(id: string, file?: { bytes: Buffer; mime: string
         data: { prepId: rec.prep_key, title: "Call added to the sheet", body: `${ctx.candidate} · ${ctx.company} · ${durationText(rec.duration_sec)}` },
         dedupeKey: `recording_ready:${id}`,
       }).catch(() => undefined);
+      // 1.15.0: the prep's calls add up to less than 10 minutes → the mentor hears of it.
+      await notifyShortPrep(rec.prep_key, rec.mentor_email, ctx).catch(() => false);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       console.warn("[recordings] failed:", message.slice(0, 300));
@@ -175,51 +179,118 @@ export async function resumeRecordings(): Promise<number> {
 
 // ── Analytics ────────────────────────────────────────────────────────────────
 
+export interface CallItemDto {
+  /** "c:<recording id>" (phone) or "m:<meeting id>" (Google Meet). */
+  id: string;
+  source: "phone" | "meet";
+  /** Meet only: prep, mock or guidance. */
+  meetingKind: string | null;
+  at: string;
+  durationSec: number;
+  /** Less than 10 minutes. */
+  short: boolean;
+  /** ready: transcribed and in the sheet; processing: still being transcribed / summarised. */
+  status: "ready" | "processing";
+  mentorEmail: string;
+  mentorName: string;
+  prepId: string | null;
+  candidate: string;
+  company: string;
+  round: string;
+  /** The call's summary from the drill-down row (Prep Call Summary), at most 700 characters; null when none yet. */
+  summary: string | null;
+}
+
 export interface CallAnalytics {
   from: string;
   to: string;
-  members: { email: string; name: string; calls: number; totalSec: number; avgSec: number; phoneCalls: number; meetCalls: number }[];
-  team: { calls: number; totalSec: number; avgSec: number };
+  members: { email: string; name: string; calls: number; totalSec: number; avgSec: number; phoneCalls: number; meetCalls: number; shortCalls: number }[];
+  team: { calls: number; totalSec: number; avgSec: number; shortCalls: number };
   daily: { day: string; calls: number; totalSec: number }[];
+  /** 1.15.0: every call in the range, newest first (at most 500). */
+  items: CallItemDto[];
 }
 
-/** Prep calls per mentor between two IST days, from the recordings' real durations. */
+const ITEMS_MAX = 500;
+
+/** Prep calls per mentor between two IST days, from the recordings' real durations, and every call with its summary. */
 export async function callAnalytics(from: string, to: string, onlyEmail: string | null): Promise<CallAnalytics> {
-  const rows = await query<{ email: string; source: string; day: string; secs: number }>(
+  const rows = await query<{ id: string; email: string; source: "phone" | "meet"; kind: string | null; at: Date; day: string; secs: number; status: string; prep_key: string | null }>(
     // "day" is a SQL keyword: every alias takes AS.
-    `select mentor_email as email, 'phone' as source, to_char(call_at at time zone 'Asia/Kolkata', 'YYYY-MM-DD') as day, duration_sec as secs
+    `select id::text as id, mentor_email as email, 'phone' as source, null as kind, call_at as at, to_char(call_at at time zone 'Asia/Kolkata', 'YYYY-MM-DD') as day,
+            duration_sec as secs, status, prep_key
        from app.call_recordings where status <> 'failed'
         and (call_at at time zone 'Asia/Kolkata')::date between $1::date and $2::date
      union all
-     select created_by, 'meet', to_char(starts_at at time zone 'Asia/Kolkata', 'YYYY-MM-DD'), duration_sec
+     select id::text, created_by, 'meet', kind, starts_at, to_char(starts_at at time zone 'Asia/Kolkata', 'YYYY-MM-DD'), duration_sec, 'ready',
+            coalesce(prep_key, prep_keys[1])
        from app.meetings where kind in ('prep', 'mock', 'guidance') and artifacts_status = 'ready' and duration_sec is not null
         and (starts_at at time zone 'Asia/Kolkata')::date between $1::date and $2::date`,
     [from, to],
   );
   const roster = await listRoster();
+  const nameOf = (email: string) => roster.find((u) => u.email === email)?.name ?? email;
   const filtered = onlyEmail ? rows.filter((r) => r.email === onlyEmail) : rows;
+  // A call is flagged when its prep's calls add up to less than 10 minutes (the call alone, without a prep).
+  const totals = await prepCallTotals(filtered.map((r) => r.prep_key ?? "")).catch(() => new Map<string, { count: number; totalSec: number }>());
+  const shortOf = (r: (typeof rows)[number]) => {
+    const secs = Number(r.secs) || 0;
+    const t = r.prep_key ? totals.get(r.prep_key) : undefined;
+    const prepSec = (t?.totalSec ?? 0) + (r.status === "ready" && t ? 0 : secs);
+    return prepSec < SHORT_PREP_SEC;
+  };
   const by = new Map<string, CallAnalytics["members"][number]>();
   const daily = new Map<string, { calls: number; totalSec: number }>();
   for (const r of filtered) {
-    const m = by.get(r.email) ?? { email: r.email, name: roster.find((u) => u.email === r.email)?.name ?? r.email, calls: 0, totalSec: 0, avgSec: 0, phoneCalls: 0, meetCalls: 0 };
+    const secs = Number(r.secs) || 0;
+    const m = by.get(r.email) ?? { email: r.email, name: nameOf(r.email), calls: 0, totalSec: 0, avgSec: 0, phoneCalls: 0, meetCalls: 0, shortCalls: 0 };
     m.calls++;
-    m.totalSec += Number(r.secs) || 0;
+    m.totalSec += secs;
+    if (shortOf(r)) m.shortCalls++;
     if (r.source === "phone") m.phoneCalls++;
     else m.meetCalls++;
     by.set(r.email, m);
     const d = daily.get(r.day) ?? { calls: 0, totalSec: 0 };
     d.calls++;
-    d.totalSec += Number(r.secs) || 0;
+    d.totalSec += secs;
     daily.set(r.day, d);
   }
   const members = [...by.values()].map((m) => ({ ...m, avgSec: m.calls ? Math.round(m.totalSec / m.calls) : 0 })).sort((a, b) => b.totalSec - a.totalSec);
-  const calls = members.reduce((s, m) => s + m.calls, 0);
-  const totalSec = members.reduce((s, m) => s + m.totalSec, 0);
+  const calls = members.reduce((n, m) => n + m.calls, 0);
+  const totalSec = members.reduce((n, m) => n + m.totalSec, 0);
+  const shortCalls = members.reduce((n, m) => n + m.shortCalls, 0);
+
+  // Every call with its prep (the drill-down row) and its summary (the row's Prep Call Summary entry).
+  const newest = [...filtered].sort((a, b) => b.at.getTime() - a.at.getTime()).slice(0, ITEMS_MAX);
+  const [snap, summaries] = await Promise.all([readPrepSnapshot().catch(() => null), callSummaries().catch(() => new Map<string, Map<string, string>>())]);
+  const items: CallItemDto[] = newest.map((r) => {
+    const p = r.prep_key ? snap?.byKey.get(r.prep_key) : undefined;
+    const tag = `${r.source === "phone" ? "c" : "m"}${r.id.replace(/-/g, "").slice(0, 8)}`;
+    const text = r.prep_key ? summaries.get(r.prep_key)?.get(tag) ?? null : null;
+    const secs = Number(r.secs) || 0;
+    return {
+      id: `${r.source === "phone" ? "c" : "m"}:${r.id}`,
+      source: r.source,
+      meetingKind: r.source === "meet" ? r.kind : null,
+      at: r.at.toISOString(),
+      durationSec: secs,
+      short: shortOf(r),
+      status: r.status === "ready" ? "ready" : "processing",
+      mentorEmail: r.email,
+      mentorName: nameOf(r.email),
+      prepId: r.prep_key,
+      candidate: p?.candidate ?? "",
+      company: p?.company ?? "",
+      round: p ? normRound(p.round) : "",
+      summary: text && !/^(the call was too short to summarise)$/.test(text) ? (text.length > 700 ? `${text.slice(0, 699)}…` : text) : null,
+    };
+  });
   return {
     from,
     to,
     members,
-    team: { calls, totalSec, avgSec: calls ? Math.round(totalSec / calls) : 0 },
+    team: { calls, totalSec, avgSec: calls ? Math.round(totalSec / calls) : 0, shortCalls },
     daily: [...daily.entries()].map(([day, v]) => ({ day, ...v })).sort((a, b) => a.day.localeCompare(b.day)),
+    items,
   };
 }

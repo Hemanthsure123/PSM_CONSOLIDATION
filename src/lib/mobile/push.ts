@@ -41,7 +41,10 @@ export type PushKind =
   | "academy_digest"
   | "task_done"
   | "task_digest"
-  | "feedback_doc_ready";
+  | "feedback_doc_ready"
+  | "prep_short"
+  | "day_summary"
+  | "applying_nudge";
 
 const g = globalThis as unknown as { __fcmAuth?: JWT };
 
@@ -121,6 +124,9 @@ export function inboxText(kind: PushKind, d: Record<string, string>): { title: s
     task_done: [`${d.by || "A mentor"} finished ${company}'s shortlisting`, "Marked done in the app."],
     task_digest: ["Your tasks", ""],
     feedback_doc_ready: [`Feedback document ready · ${d.name || "your candidate"}`, "Review it before sending."],
+    prep_short: [`Prep under 10 minutes · ${who || company}`, "Plan a follow-up call."],
+    day_summary: ["Your day in numbers", ""],
+    applying_nudge: ["Candidates not actively applying", "Tap to see who."],
   };
   const [title, body] = t[kind] ?? ["Notification", ""];
   return { title: clip(title, 200), body: clip(body, 1000) };
