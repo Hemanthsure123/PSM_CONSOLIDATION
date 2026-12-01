@@ -11,6 +11,7 @@ import { UserError } from "@/lib/mobile/http";
 import { toMobileJob } from "@/lib/mobile/jobs";
 import { normName, type RosterUser } from "@/lib/mobile/roster";
 import { acknowledge, type TaskContext } from "@/lib/mobile/tasks";
+import { normalizePrivateKey } from "@/lib/private-key";
 
 /** ScreeningConfig in docs/mobile-api.yaml. */
 export interface ScreeningConfig {
@@ -96,7 +97,7 @@ function drive() {
     version: "v3",
     auth: new google.auth.JWT({
       email: process.env.GCP_SERVICE_ACCOUNT_CLIENT_EMAIL,
-      key: (process.env.GCP_SERVICE_ACCOUNT_PRIVATE_KEY ?? "").replace(/^["']|["']$/g, "").replace(/\\n/g, "\n"),
+      key: normalizePrivateKey(process.env.GCP_SERVICE_ACCOUNT_PRIVATE_KEY),
       scopes: ["https://www.googleapis.com/auth/drive.readonly"],
     }),
   });

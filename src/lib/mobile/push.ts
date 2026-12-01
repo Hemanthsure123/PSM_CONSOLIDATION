@@ -2,6 +2,7 @@ import "server-only";
 import { JWT } from "google-auth-library";
 import { query } from "@/lib/db/client";
 import { env } from "@/lib/env";
+import { normalizePrivateKey } from "@/lib/private-key";
 
 /**
  * FCM HTTP v1 pushes through the existing service account (it has "Firebase Cloud Messaging API
@@ -51,7 +52,7 @@ const g = globalThis as unknown as { __fcmAuth?: JWT };
 function auth(): JWT {
   g.__fcmAuth ??= new JWT({
     email: process.env.GCP_SERVICE_ACCOUNT_CLIENT_EMAIL,
-    key: (process.env.GCP_SERVICE_ACCOUNT_PRIVATE_KEY ?? "").replace(/^["']|["']$/g, "").replace(/\\n/g, "\n"),
+    key: normalizePrivateKey(process.env.GCP_SERVICE_ACCOUNT_PRIVATE_KEY),
     scopes: ["https://www.googleapis.com/auth/firebase.messaging"],
   });
   return g.__fcmAuth;

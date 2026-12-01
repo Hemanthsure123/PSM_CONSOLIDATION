@@ -4,6 +4,7 @@ import { getSheets, extractSpreadsheetId, withSheetsRetry } from "@/lib/sheets";
 import { coerceCell } from "@/lib/utils";
 import { poolSource, sheetUrl } from "@/lib/pool/sources";
 import type { ActionResult } from "@/lib/types";
+import { describeGoogleError } from "@/lib/google-errors";
 
 /**
  * Academy bucketing — reading the three Google Sheets. READ ONLY: the service
@@ -89,14 +90,5 @@ export async function readAcademyMaster(): Promise<ActionResult<{ url: string; s
 
 function describe(err: unknown): string {
   console.error("[academy-sheets] error:", err);
-  const message = err instanceof Error ? err.message : String(err);
-  if (/permission|forbidden|403|does not have access|caller does not/i.test(message)) {
-    return "The service account can't open this sheet. Share it with the service-account email (Viewer access) and try again.";
-  }
-  if (/not found|404|unable to parse range/i.test(message)) return "Sheet or tab not found — check the link and that the tab still exists.";
-  if (/invalid_grant|invalid.?jwt|account not found/i.test(message)) return "Google authentication failed — check the service-account credentials in .env.local.";
-  if (/premature close|econnreset|socket hang up|fetch failed|timeout/i.test(message)) {
-    return "A temporary network glitch occurred while connecting to Google. Please try again in a few moments.";
-  }
-  return `Could not read the sheet: ${message}`;
+  return describeGoogleError(err);
 }

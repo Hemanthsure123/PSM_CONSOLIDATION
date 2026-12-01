@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { databaseConfigured, describeDbError, query } from "@/lib/db/client";
 import { env } from "@/lib/env";
 import { htmlToPdf } from "@/lib/pdf";
+import { privateKeyProblem } from "@/lib/private-key";
 
 /**
  * Readiness — behind sign-in like every other route. What an operator or an agent checks
@@ -27,6 +28,8 @@ export async function GET(req: Request) {
     uptimeSec: Math.round(process.uptime()),
     integrations: {
       googleServiceAccount: has("GCP_SERVICE_ACCOUNT_CLIENT_EMAIL") && has("GCP_SERVICE_ACCOUNT_PRIVATE_KEY"),
+      // Whether the key can be read at all (never the key): "" when fine, else what is wrong with it.
+      googleServiceAccountKeyProblem: has("GCP_SERVICE_ACCOUNT_PRIVATE_KEY") ? privateKeyProblem(process.env.GCP_SERVICE_ACCOUNT_PRIVATE_KEY) : "not set",
       googleDriveFolder: has("GOOGLE_DRIVE_FOLDER_ID"),
       bigQuery: has("GCP_PROJECT_ID") && has("BIGQUERY_DATASET_ID") && has("BIGQUERY_TABLE_ID"),
       geminiKeys: env.gemini.apiKeys.length,

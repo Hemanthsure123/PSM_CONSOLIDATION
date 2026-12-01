@@ -1,3 +1,4 @@
+import { normalizePrivateKey } from "@/lib/private-key";
 /**
  * Centralized, validated access to server-side environment variables.
  *
@@ -52,14 +53,6 @@ function keyPool(poolName: string, singleName: string): string[] {
   return Array.from(new Set(keys));
 }
 
-/**
- * The GCP private key is stored single-line with literal "\n" escapes in
- * .env.local. Convert those back to real newlines for the SDK. Also strips
- * accidental wrapping quotes.
- */
-function normalizePrivateKey(raw: string): string {
-  return raw.replace(/^["']|["']$/g, "").replace(/\\n/g, "\n");
-}
 
 export const env = {
   gcp: {
