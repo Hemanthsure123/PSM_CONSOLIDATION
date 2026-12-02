@@ -13,6 +13,16 @@
 -- Idempotent. Code deployed before this migration keeps working: the server checks for the columns
 -- and reads / writes only the old ones until they exist.
 
+-- First apply only: deals read before 1.16.0 carry none of the new facts, so they are made due and the
+-- next refreshes read them again (GET only, a few per run; a requirement opened in the app or the
+-- Domain panel is read at once).
+do $$ begin
+  if not exists (select 1 from information_schema.columns
+                  where table_schema = 'app' and table_name = 'hubspot_deals' and column_name = 'mandatory_tech') then
+    update app.hubspot_deals set fetched_at = fetched_at - interval '7 days';
+  end if;
+end $$;
+
 alter table app.hubspot_deals add column if not exists shortlisting_remarks text;
 alter table app.hubspot_deals add column if not exists mandatory_tech text[] not null default '{}';
 alter table app.hubspot_deals add column if not exists optional_tech text[] not null default '{}';
