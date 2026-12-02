@@ -1,9 +1,19 @@
 openapi: 3.1.0
 info:
   title: PSM Shortlisting — mobile API
-  version: 1.15.0
+  version: 1.16.0
   description: |
     The contract between the Android app (private repo `psm-android`) and this server.
+
+    1.16.0 (server side; migration 025, which the server detects: before it, the new HubSpot facts
+    are empty and the rest keeps working):
+    - HubSpot requirement facts, read-only: each CRPs requirement's Jobs Pipeline deal is read with GET
+      only (src/lib/hubspot/client.ts, the only place the HubSpot key is read; never sent to the app or
+      the browser) for its Nurturing Team Remarks, Profiling & Shortlisting Remarks and Mandatory /
+      Optional / Other Technologies Required. Requirement.hubspot carries them in GET /pool/companies.
+    - GET /tasks/{taskId}/hubspot: the task's company's recent requirements with those facts, newest
+      CRP first, for the screening form. Using them is always the mentor's choice (the app adds them to
+      Must haves / Focus only when switched on; the server never applies them).
 
     1.15.0 (server side; no migration):
     - The interview schedule counts: an Academy candidate's interview in the EDGE drill-down makes its
@@ -427,6 +437,17 @@ paths:
                   canWrite: { type: boolean, description: Needed to deliver the shortlist tab }
                   serviceAccountEmail: { type: string, description: Shown with a copy button when access is missing }
                   sheetUrl: { type: string, format: uri }
+
+  /tasks/{taskId}/hubspot:
+    parameters:
+      - $ref: "#/components/parameters/TaskId"
+    get:
+      tags: [screening]
+      x-phase: "1.16.0"
+      summary: "What HubSpot says the task's company needs: { configured, requirements: [HubspotRequirement] } (recent CRPs requirements with a HubSpot deal, newest first, at most 5). Read-only; the key never leaves the server."
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: object, properties: { configured: { type: boolean }, requirements: { type: array, items: { $ref: "#/components/schemas/HubspotRequirement" } } } } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
 
   /tasks/{taskId}/tabs:
     parameters:
@@ -2747,6 +2768,34 @@ components:
         remarks: { type: [string, "null"], description: "HubSpot Nurturing Team Remarks, only when there is no JD link (at most 2,000 characters)" }
         hubspotUrl: { type: [string, "null"], format: uri }
         tentativeStart: { type: [object, "null"], properties: { date: { type: string, format: date }, by: { type: string }, at: { type: string, format: date-time } } }
+        hubspot: { oneOf: [{ $ref: "#/components/schemas/RequirementHubspot" }, { type: "null" }], description: "1.16.0: what the HubSpot deal says (null: no deal, or it couldn't be read)" }
+    RequirementHubspot:
+      type: object
+      description: "1.16.0. From the requirement's HubSpot Jobs Pipeline deal (read-only). Offered to the mentor; never applied by the server."
+      properties:
+        nurturingRemarks: { type: [string, "null"], description: "Nurturing Team Remarks (at most 2,000 characters here)" }
+        shortlistingRemarks: { type: [string, "null"], description: "Profiling & Shortlisting Remarks (at most 2,000 characters here)" }
+        mandatoryTech: { type: array, items: { type: string }, description: "Mandatory Technologies Required" }
+        optionalTech: { type: array, items: { type: string }, description: "Optional Technologies Required" }
+        otherTech: { type: string, description: "Other Technologies Required (free text)" }
+        fetchedAt: { type: string, format: date-time }
+    HubspotRequirement:
+      type: object
+      description: "1.16.0. GET /tasks/{taskId}/hubspot requirements[]."
+      properties:
+        key: { type: string }
+        company: { type: string }
+        role: { type: string }
+        jobId: { type: string }
+        crpMonth: { type: [string, "null"] }
+        dealUrl: { type: [string, "null"], format: uri, description: "The deal in HubSpot, for people who can open HubSpot" }
+        nurturingRemarks: { type: [string, "null"] }
+        shortlistingRemarks: { type: [string, "null"] }
+        mandatoryTech: { type: array, items: { type: string } }
+        optionalTech: { type: array, items: { type: string } }
+        otherTech: { type: string }
+        fetchedAt: { type: [string, "null"], format: date-time }
+        error: { type: [string, "null"], description: "Why the deal couldn't be read" }
     CandidateFeedbackStatus:
       type: string
       description: "draft: built, not reviewed yet; reviewed: someone marked it reviewed (it can be sent); shared: sent at least once. A rebuild sets draft again."

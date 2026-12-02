@@ -1,87 +1,105 @@
 import "server-only";
 import { query } from "@/lib/db/client";
+import { hubspotConfigured, hubspotGet } from "@/lib/hubspot/client";
 import { linkOf } from "@/lib/mobile/pool/shares";
 
 /**
- * HubSpot deals linked from the CRPs master (PSM 1.12.0): the JD link and the Nurturing Team Remarks
- * of each requirement's deal, for the Companies screen and its Excel export.
+ * HubSpot deals linked from the CRPs master (PSM 1.12.0; 1.16.0 facts): each requirement's Jobs
+ * Pipeline deal — its JD link, Nurturing Team Remarks, Profiling & Shortlisting Remarks and the
+ * Mandatory / Optional / Other Technologies Required — for Companies, its Excel export, the Domain
+ * shortlisting form and the app's screening form.
  *
- * HubSpot is owned by another team: this module only ever sends GET requests (one deal by id, the
- * properties named below), never a search, batch or write; any other method throws before a request
- * is made. Calls are paced (MAX_PER_SECOND), at most MAX_PER_RUN per sync run, and a deal is read
- * again at most once a day (a failed one after 6 hours). The token (HUBSPOT_API_KEY) is never logged.
+ * Read-only: every request goes through src/lib/hubspot/client.ts (GET only, allowed paths only; the
+ * only place the token is read). One deal by id, the properties named below; at most MAX_PER_RUN per
+ * sync run, and a deal is read again at most every FRESH_MS (a failed one after 6 hours).
  */
 
-const API = "https://api.hubapi.com";
-const PROPERTIES = ["dealname", "jd_link", "job_description_link", "jd_shortened_link", "nurturing_team_remarks"];
+export { hubspotConfigured };
+
+const PROPERTIES = [
+  "dealname",
+  "jd_link",
+  "job_description_link",
+  "jd_shortened_link",
+  "nurturing_team_remarks",
+  "profiling___shortlisting_remarks",
+  "technologies_required",
+  "optional_technologies_required",
+  "other_technologies_required",
+];
 export const HUBSPOT_MAX_PER_RUN = 150;
-const MAX_PER_SECOND = 4;
-const FRESH_MS = 24 * 3_600_000;
+const FRESH_MS = 12 * 3_600_000;
 const RETRY_FAILED_MS = 6 * 3_600_000;
 const REMARKS_MAX = 10_000;
-
-export const hubspotConfigured = () => Boolean(process.env.HUBSPOT_API_KEY?.trim());
+const TECH_MAX = 60;
 
 export interface HubspotDeal {
   dealName: string;
   jdUrl: string | null;
+  /** Nurturing Team Remarks. */
   remarks: string | null;
+  /** 1.16.0: Profiling & Shortlisting Remarks. */
+  shortlistingRemarks: string | null;
+  /** 1.16.0: Mandatory Technologies Required (HubSpot's checkbox values, in its order). */
+  mandatoryTech: string[];
+  /** 1.16.0: Optional Technologies Required. */
+  optionalTech: string[];
+  /** 1.16.0: Other Technologies Required (free text). */
+  otherTech: string;
 }
 
-/** The deal's JD link (jd_link, job_description_link, jd_shortened_link: the first real link) and remarks. Pure. */
+const cleanText = (v: string, max: number) => {
+  const t = v.normalize("NFKC").replace(/\r\n?/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  return t ? t.slice(0, max) : null;
+};
+
+/** A HubSpot multiple-checkbox value ("Python;LLM;RAG") as a clean list (no blanks, no repeats). */
+export function checkboxValues(v: string): string[] {
+  const out: string[] = [];
+  for (const x of v.split(";").map((s) => s.normalize("NFKC").replace(/\s+/g, " ").trim()).filter(Boolean)) {
+    if (!out.some((o) => o.toLowerCase() === x.toLowerCase())) out.push(x.slice(0, 80));
+  }
+  return out.slice(0, TECH_MAX);
+}
+
+/** The deal's facts from its properties. Pure. */
 export function dealFacts(props: Record<string, unknown>): HubspotDeal {
   const text = (k: string) => (typeof props[k] === "string" ? (props[k] as string) : "");
   const jdUrl = linkOf(text("jd_link")) ?? linkOf(text("job_description_link")) ?? linkOf(text("jd_shortened_link"));
-  const remarks = text("nurturing_team_remarks").normalize("NFKC").replace(/\r\n?/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
   return {
     dealName: text("dealname").slice(0, 300),
     jdUrl,
-    remarks: remarks ? remarks.slice(0, REMARKS_MAX) : null,
+    remarks: cleanText(text("nurturing_team_remarks"), REMARKS_MAX),
+    shortlistingRemarks: cleanText(text("profiling___shortlisting_remarks"), REMARKS_MAX),
+    mandatoryTech: checkboxValues(text("technologies_required")),
+    optionalTech: checkboxValues(text("optional_technologies_required")),
+    otherTech: (cleanText(text("other_technologies_required"), 1000) ?? "").replace(/\s*\n\s*/g, ", "),
   };
+}
+
+/** Migration 025's columns exist (checked once a minute). */
+const gf = globalThis as unknown as { __hubspotFacts?: { at: number; ok: boolean } };
+export async function hubspotFactsReady(): Promise<boolean> {
+  const hit = gf.__hubspotFacts;
+  if (hit && Date.now() - hit.at < 60_000) return hit.ok;
+  const rows = await query<{ n: number }>(
+    "select count(*)::int as n from information_schema.columns where table_schema = 'app' and table_name = 'hubspot_deals' and column_name in ('shortlisting_remarks', 'mandatory_tech', 'optional_tech', 'other_tech')",
+  ).catch(() => [{ n: 0 }]);
+  const ok = (rows[0]?.n ?? 0) === 4;
+  gf.__hubspotFacts = { at: Date.now(), ok };
+  return ok;
 }
 
 type Fetched = { ok: true; deal: HubspotDeal } | { ok: false; status: number; error: string };
 
-/** GET one deal. The only request this module makes. */
-async function getDeal(dealId: string): Promise<Fetched> {
+/** GET one deal (read-only client). */
+export async function getDeal(dealId: string): Promise<Fetched> {
   if (!/^\d{3,20}$/.test(dealId)) return { ok: false, status: 400, error: "Not a deal id." };
-  const method = "GET";
-  const url = `${API}/crm/v3/objects/deals/${dealId}?properties=${PROPERTIES.join(",")}&archived=false`;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    let res: Response;
-    try {
-      res = await fetch(url, {
-        method,
-        headers: { Authorization: `Bearer ${process.env.HUBSPOT_API_KEY?.trim() ?? ""}`, Accept: "application/json" },
-        signal: AbortSignal.timeout(10_000),
-        cache: "no-store",
-      });
-    } catch (err) {
-      if (attempt < 2) {
-        await sleep(1_500 * (attempt + 1));
-        continue;
-      }
-      return { ok: false, status: 0, error: `HubSpot didn't answer: ${err instanceof Error ? err.name : "error"}` };
-    }
-    if (res.status === 429 || res.status >= 500) {
-      if (attempt < 2) {
-        const after = Number(res.headers.get("retry-after"));
-        await sleep(Number.isFinite(after) && after > 0 ? Math.min(after, 10) * 1000 : 2_000 * (attempt + 1));
-        continue;
-      }
-      return { ok: false, status: res.status, error: `HubSpot is busy (${res.status}).` };
-    }
-    if (res.status === 404) return { ok: false, status: 404, error: "The deal isn't in HubSpot (deleted or merged)." };
-    if (res.status === 401 || res.status === 403) return { ok: false, status: res.status, error: "HubSpot refused the token." };
-    if (!res.ok) return { ok: false, status: res.status, error: `HubSpot answered ${res.status}.` };
-    const body = (await res.json().catch(() => null)) as { properties?: Record<string, unknown> } | null;
-    if (!body?.properties) return { ok: false, status: res.status, error: "HubSpot sent an unreadable answer." };
-    return { ok: true, deal: dealFacts(body.properties) };
-  }
-  return { ok: false, status: 0, error: "HubSpot didn't answer." };
+  const r = await hubspotGet<{ properties?: Record<string, unknown> }>(`/crm/v3/objects/deals/${dealId}?properties=${PROPERTIES.join(",")}&archived=false`);
+  if (!r.ok) return r;
+  if (!r.body?.properties) return { ok: false, status: r.status, error: "HubSpot sent an unreadable answer." };
+  return { ok: true, deal: dealFacts(r.body.properties) };
 }
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * Reads the deals that are missing, more than a day old, or failed more than 6 hours ago (at most
@@ -104,17 +122,12 @@ export async function refreshHubspotDeals(dealIds: string[]): Promise<{ read: nu
       .slice(0, HUBSPOT_MAX_PER_RUN);
     let read = 0;
     let failed = 0;
+    const facts = await hubspotFactsReady();
     for (const { id } of due) {
-      const started = Date.now();
       const r = await getDeal(id);
       if (r.ok) {
         read++;
-        await query(
-          `insert into app.hubspot_deals (deal_id, deal_name, jd_url, remarks, http_status, error, fetched_at) values ($1, $2, $3, $4, 200, null, now())
-           on conflict (deal_id) do update set deal_name = excluded.deal_name, jd_url = excluded.jd_url, remarks = excluded.remarks,
-             http_status = 200, error = null, fetched_at = now()`,
-          [id, r.deal.dealName, r.deal.jdUrl, r.deal.remarks],
-        );
+        await saveDeal(id, r.deal, facts);
       } else {
         failed++;
         // A failed read keeps what was read before (a busy HubSpot doesn't blank a JD link).
@@ -125,8 +138,6 @@ export async function refreshHubspotDeals(dealIds: string[]): Promise<{ read: nu
         );
         if (r.status === 401 || r.status === 403) break; // the token is wrong: stop for this run
       }
-      const wait = 1000 / MAX_PER_SECOND - (Date.now() - started);
-      if (wait > 0) await sleep(wait);
     }
     if (read || failed) console.log(`[hubspot] deals read: ${read}, failed: ${failed} (GET only)`);
     return { read, failed, skipped: false };
@@ -134,4 +145,25 @@ export async function refreshHubspotDeals(dealIds: string[]): Promise<{ read: nu
     console.warn("[hubspot] deal refresh failed:", err instanceof Error ? err.message.slice(0, 200) : err);
     return { read: 0, failed: 0, skipped: false };
   }
+}
+
+/** Stores one deal's facts (the 1.16.0 ones only once migration 025 exists). */
+export async function saveDeal(id: string, d: HubspotDeal, facts: boolean): Promise<void> {
+  if (facts) {
+    await query(
+      `insert into app.hubspot_deals (deal_id, deal_name, jd_url, remarks, shortlisting_remarks, mandatory_tech, optional_tech, other_tech, http_status, error, fetched_at)
+       values ($1, $2, $3, $4, $5, $6::text[], $7::text[], $8, 200, null, now())
+       on conflict (deal_id) do update set deal_name = excluded.deal_name, jd_url = excluded.jd_url, remarks = excluded.remarks,
+         shortlisting_remarks = excluded.shortlisting_remarks, mandatory_tech = excluded.mandatory_tech, optional_tech = excluded.optional_tech,
+         other_tech = excluded.other_tech, http_status = 200, error = null, fetched_at = now()`,
+      [id, d.dealName, d.jdUrl, d.remarks, d.shortlistingRemarks, d.mandatoryTech, d.optionalTech, d.otherTech],
+    );
+    return;
+  }
+  await query(
+    `insert into app.hubspot_deals (deal_id, deal_name, jd_url, remarks, http_status, error, fetched_at) values ($1, $2, $3, $4, 200, null, now())
+     on conflict (deal_id) do update set deal_name = excluded.deal_name, jd_url = excluded.jd_url, remarks = excluded.remarks,
+       http_status = 200, error = null, fetched_at = now()`,
+    [id, d.dealName, d.jdUrl, d.remarks],
+  );
 }

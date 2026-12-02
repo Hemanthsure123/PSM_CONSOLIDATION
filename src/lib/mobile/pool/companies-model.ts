@@ -70,6 +70,21 @@ export interface DealRecord {
   remarks: string | null;
   error: string | null;
   fetchedAt: Date;
+  /** 1.16.0 (migration 025): undefined before it. */
+  shortlistingRemarks?: string | null;
+  mandatoryTech?: string[];
+  optionalTech?: string[];
+  otherTech?: string;
+}
+
+/** 1.16.0: what the requirement's HubSpot deal says it needs (offered to the mentor; never applied by the server). */
+export interface RequirementHubspotDto {
+  nurturingRemarks: string | null;
+  shortlistingRemarks: string | null;
+  mandatoryTech: string[];
+  optionalTech: string[];
+  otherTech: string;
+  fetchedAt: string;
 }
 
 export interface StartRecord {
@@ -159,6 +174,8 @@ export interface RequirementDto {
   remarks: string | null;
   hubspotUrl: string | null;
   tentativeStart: TentativeStartDto | null;
+  /** 1.16.0: the HubSpot deal's remarks and technologies (null: no deal, or it couldn't be read). */
+  hubspot: RequirementHubspotDto | null;
 }
 
 export interface CompanyInterviewDto {
@@ -613,6 +630,17 @@ export function buildCompanies(input: BuildInput): CompanyFull[] {
         hubspotUrl: r.hubspotUrl,
         hubspotNote: !r.hubspotDealId ? (r.hubspotUrl ? "Not a deal link" : "") : !deal ? "Not read yet" : deal.error ? deal.error : "",
         tentativeStart: st ? { date: st.date, by: st.by, at: st.at.toISOString() } : null,
+        hubspot:
+          deal && !deal.error
+            ? {
+                nurturingRemarks: deal.remarks ? clip(deal.remarks, 2000) : null,
+                shortlistingRemarks: deal.shortlistingRemarks ? clip(deal.shortlistingRemarks, 2000) : null,
+                mandatoryTech: deal.mandatoryTech ?? [],
+                optionalTech: deal.optionalTech ?? [],
+                otherTech: deal.otherTech ?? "",
+                fetchedAt: deal.fetchedAt.toISOString(),
+              }
+            : null,
       };
     });
     const candidates = candidateRows(rows, input.people, today);

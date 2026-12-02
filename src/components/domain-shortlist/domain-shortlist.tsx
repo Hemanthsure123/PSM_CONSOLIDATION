@@ -88,6 +88,7 @@ import { listSubsheets, readSubsheet } from "@/actions/sheets";
 import { checkGithubForDomain, buildDomainReport } from "@/actions/domain";
 import { runQueue } from "@/lib/parallel-queue";
 import { BRIEF_MAX, MANDATORY_MAX } from "@/lib/domain-autofill-rules";
+import { HubspotRequirement } from "@/components/domain-shortlist/hubspot-requirement";
 import { JdAutofill } from "@/components/domain-shortlist/jd-autofill";
 import { detectDomainColumns, type DomainColumnKey } from "@/lib/domain-columns";
 import type { GithubInspectResult } from "@/lib/domain-screen";
@@ -1201,6 +1202,16 @@ export function DomainShortlist(_props: DomainShortlistProps) {
             <Panel title="Domain" description="What to shortlist for." icon={<Target />}>
               <div className="space-y-4">
                 <JdAutofill
+                  current={{ domainName: domain, definesIt: domainDetails, mandatory }}
+                  disabled={running}
+                  onApply={(v) => {
+                    setDomain(v.domainName);
+                    setDomainDetails(v.definesIt);
+                    setMandatory(v.mandatory);
+                  }}
+                />
+                {/* 1.16.0: the requirement's technologies and remarks from HubSpot (read-only), used only when ticked. */}
+                <HubspotRequirement
                   current={{ domainName: domain, definesIt: domainDetails, mandatory }}
                   disabled={running}
                   onApply={(v) => {

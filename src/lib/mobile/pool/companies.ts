@@ -28,6 +28,7 @@ import { ownStatusOf } from "@/lib/mobile/pool/shares";
 import { lastSharesSync } from "@/lib/mobile/pool/shares-store";
 import { listRoster, matchMentor, type RosterUser } from "@/lib/mobile/roster";
 import { audit } from "@/lib/mobile/tasks";
+import { hubspotFactsReady } from "@/lib/hubspot/deals";
 
 /**
  * Companies (PSM 1.12.0): what GET /pool/companies, the Excel export and the Calendar's tentative
@@ -83,8 +84,19 @@ async function loadAll(): Promise<{ list: CompanyFull[]; meta: CompaniesMeta }> 
          from app.company_shares where removed_at is null`,
     ),
     query<{ uid: string; name: string; mentor_name: string; phone: string | null }>("select uid, name, mentor_name, phone from app.pool_candidates where removed_at is null"),
-    query<{ deal_id: string; deal_name: string; jd_url: string | null; remarks: string | null; error: string | null; fetched_at: Date }>(
-      "select deal_id, deal_name, jd_url, remarks, error, fetched_at from app.hubspot_deals",
+    hubspotFactsReady().then((facts) =>
+      query<{
+        deal_id: string;
+        deal_name: string;
+        jd_url: string | null;
+        remarks: string | null;
+        error: string | null;
+        fetched_at: Date;
+        shortlisting_remarks?: string | null;
+        mandatory_tech?: string[];
+        optional_tech?: string[];
+        other_tech?: string;
+      }>(`select deal_id, deal_name, jd_url, remarks, error, fetched_at${facts ? ", shortlisting_remarks, mandatory_tech, optional_tech, other_tech" : ""} from app.hubspot_deals`),
     ),
     loadStarts(roster),
     lastSharesSync(),
@@ -104,7 +116,21 @@ async function loadAll(): Promise<{ list: CompanyFull[]; meta: CompaniesMeta }> 
     }),
   );
   const deals = new Map<string, DealRecord>(
-    dealRows.map((d) => [d.deal_id, { dealId: d.deal_id, dealName: d.deal_name, jdUrl: d.jd_url, remarks: d.remarks, error: d.error, fetchedAt: d.fetched_at }]),
+    dealRows.map((d) => [
+      d.deal_id,
+      {
+        dealId: d.deal_id,
+        dealName: d.deal_name,
+        jdUrl: d.jd_url,
+        remarks: d.remarks,
+        error: d.error,
+        fetchedAt: d.fetched_at,
+        shortlistingRemarks: d.shortlisting_remarks,
+        mandatoryTech: d.mandatory_tech,
+        optionalTech: d.optional_tech,
+        otherTech: d.other_tech,
+      },
+    ]),
   );
   const interviews = await interviewFacts(people);
   const list = buildCompanies({ requirements, shares, people: persons, deals, starts, interviews });
