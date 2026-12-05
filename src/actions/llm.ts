@@ -162,7 +162,7 @@ const HIGHLIGHTS_TASK: LlmTask = {
  * fails over to Groq / Mistral.
  */
 async function geminiAnalyze(resume: ResumeBytes, instruction: string, task: LlmTask): Promise<string> {
-  const opts = { systemInstruction: task.system, schema: task.schema, temperature: task.temperature };
+  const opts = { systemInstruction: task.system, schema: task.schema, temperature: task.temperature, feature: "resume_analysis" };
   const parts: string | Array<string | Part> = resume.mimeType.startsWith("text/")
     ? `${instruction}\n\nResume text:\n\n${resume.data.toString("utf8").slice(0, 20000)}`
     : [
@@ -195,6 +195,7 @@ async function pooledProviderJson(
     user: `${instruction}\n\nResume text:\n\n${resumeText.slice(0, 20000)}`,
     temperature: task.temperature,
     timeoutMs: 90_000,
+    feature: "resume_analysis",
   });
   return text;
 }
@@ -774,6 +775,7 @@ export async function analyzeCandidateForDomain(
             schema: DOMAIN_TASK.schema,
             temperature: DOMAIN_TASK.temperature,
             timeoutMs: DOMAIN_GEMINI_TIMEOUT_MS,
+            feature: "domain_screening",
           });
           return res.ok ? judge(res.text) : { ok: false, kind: res.kind, detail: res.detail };
         },
@@ -798,6 +800,7 @@ export async function analyzeCandidateForDomain(
               user,
               temperature: DOMAIN_TASK.temperature,
               timeoutMs: 90_000,
+              feature: "domain_screening",
             });
             return judge(text);
           } catch (err) {
@@ -896,6 +899,7 @@ async function openaiDomainJudge(
       reasoningEffort: env.openai.reasoningEffort,
       temperature: DOMAIN_TASK.temperature,
       timeoutMs: 120_000,
+      feature: "domain_screening",
       // Every key rate-limited for a moment (a per-minute burst) → wait up to 5 s and try
       // OpenAI again; a longer limit goes straight to Mistral.
       maxWaitMs: 5_000,

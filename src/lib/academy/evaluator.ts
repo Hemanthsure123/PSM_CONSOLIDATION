@@ -188,6 +188,7 @@ function verifyItems(v: unknown, ctx: TextCtx, checks: string[]): AcResumeItem[]
 function read(c: AcEvalRequest, text: string, inline: { mimeType: string; data: string } | undefined): Promise<ChainResult> {
   const textPrompt = `${INSTRUCTION}\n\nResume text:\n${text.slice(0, MAX_TEXT)}`;
   return runLlmChain({
+    feature: "academy_evaluation",
     label: `academy:${c.id.slice(0, 12)}`,
     chain: chain(),
     system: SYSTEM,

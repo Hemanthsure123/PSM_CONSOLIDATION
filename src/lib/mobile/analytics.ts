@@ -10,6 +10,7 @@ import { readPrepSnapshot } from "@/lib/mobile/preps/sheet";
 import { mentorsOf } from "@/lib/mobile/preps/track";
 import { listRoster, matchMentor, type RosterUser } from "@/lib/mobile/roster";
 import { doneAtFor, loadAssignments } from "@/lib/mobile/tasks";
+import { recordingCoverage } from "@/lib/team/recording-requests";
 
 /**
  * GET /analytics: what happened to the control sheet's rows in a date range, from the real sheet
@@ -180,6 +181,7 @@ export async function analyticsFor(user: RosterUser, scope: "mine" | "team", ran
     .sort((a, b) => String(b.assignedAt ?? b.deadline).localeCompare(String(a.assignedAt ?? a.deadline)));
   const members = scope === "team" ? roster.filter((u) => u.active) : [roster.find((u) => u.email === user.email) ?? user];
   const activity = await activityFor(members, snapshot.tasks, roster, range, now, (tasks) => latestJobsFor(snapshot.spreadsheetId, snapshot.tab, tasks));
+  const recordings = await recordingsFor(members, roster, range).catch(() => null);
   return {
     from: range.from.toISOString(),
     to: range.to.toISOString(),
@@ -187,8 +189,24 @@ export async function analyticsFor(user: RosterUser, scope: "mine" | "team", ran
     ...summarize(rows, now),
     rows,
     activity,
+    ...(recordings ? { recordings } : {}),
     syncedAt: snapshot.readAt.toISOString(),
   };
+}
+
+/**
+ * 1.17.0 Analytics.recordings: the preps given in the range (as prepsGiven counts them: by interview
+ * day) and how many have their recording (a phone call, a recorded Meet or a link in the row), per mentor.
+ */
+async function recordingsFor(members: RosterUser[], roster: RosterUser[], range: Range) {
+  const emails = new Set(members.map((m) => m.email));
+  const { first, last } = istDays(range);
+  const preps = (await readPrepSnapshot()).preps;
+  const given = preps
+    .filter((p) => p.prepStatus === "done" && p.interviewDay && p.interviewDay >= first && p.interviewDay <= last)
+    .map((p) => ({ key: p.key, mentorEmails: mentorsOf(p, roster).map((m) => m.email).filter((e) => emails.has(e)), hasLink: Boolean(p.recordingUrl) }))
+    .filter((g) => g.mentorEmails.length);
+  return recordingCoverage(given, roster);
 }
 
 // ── What each member did (GET /analytics → activity) ─────────────────────────

@@ -46,6 +46,7 @@ const list = (v: unknown, max: number) => (Array.isArray(v) ? v.map((x) => Strin
 
 export async function summariseCall(transcript: string, context: { company: string; round: string }): Promise<CallSummary> {
   const res = await runLlmChain({
+    feature: "call_summary",
     system: SYSTEM,
     schema: SCHEMA,
     shapeHint: 'Return ONLY JSON: {"overview","keyPoints":[..],"candidatePerformance","improvements":[..],"guidance":[..],"nextActions":[..]}',

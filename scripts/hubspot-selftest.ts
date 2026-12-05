@@ -25,6 +25,9 @@ test("only GETs of allowed read paths on api.hubapi.com are let through", () => 
   const refused = (u: string) => assert.throws(() => ok(u), HubspotRequestRefused, u);
   ok("https://api.hubapi.com/crm/v3/objects/deals/68721658723?properties=dealname,technologies_required&archived=false");
   ok("https://api.hubapi.com/crm/v4/objects/deals/68721658723/associations/deals?limit=500&after=abc");
+  ok("https://api.hubapi.com/crm/v3/pipelines/deals/95211776");
+  refused("https://api.hubapi.com/crm/v3/pipelines/deals/95211776/stages/123");
+  refused("https://api.hubapi.com/crm/v3/pipelines/deals");
   refused("http://api.hubapi.com/crm/v3/objects/deals/68721658723");
   refused("https://evil.example.com/crm/v3/objects/deals/68721658723");
   refused("https://api.hubapi.com/crm/v3/objects/deals/search");

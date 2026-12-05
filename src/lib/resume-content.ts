@@ -181,6 +181,7 @@ export async function transcribeDocument(
 ): Promise<Transcript> {
   if (!opts.chain) return { ok: false, error: "Image / scanned resumes need a Gemini or OpenAI model in the LLM chain." };
   const res = await runLlmChain({
+    feature: "resume_reading",
     label: opts.label,
     chain: opts.chain,
     system: DOC_SYSTEM,

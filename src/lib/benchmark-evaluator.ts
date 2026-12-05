@@ -105,6 +105,7 @@ export async function buildDomainProfile(input: string, focus: string): Promise<
   if (!domainText) return { ok: false, error: "Type the domain to screen for." };
   const prompt = `Domain the user typed: ${domainText}${focusText ? `\nFocus notes from the user: ${focusText}` : ""}\n\nDefine this domain.`;
   const res = await runLlmChain({
+    feature: "benchmark_screening",
     label: `bench-profile:${domainText.slice(0, 40)}`,
     chain: chain(),
     system: PROFILE_SYSTEM,
@@ -300,6 +301,7 @@ async function readWithModel(c: BenchmarkCandidateInput, content: ResumeContent,
   const instruction = `Screen this resume and return only its ${p.domain} projects that meet the 15+ LPA bar (an empty list if none do).`;
   const textPrompt = `${instruction}\n\nResume text:\n${content.text.slice(0, MAX_TEXT)}`;
   return runLlmChain({
+    feature: "benchmark_screening",
     label: `bench:${c.label || c.id}`,
     chain: chain(),
     system: screeningSystem(p),

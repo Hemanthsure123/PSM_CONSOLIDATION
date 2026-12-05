@@ -142,6 +142,7 @@ export async function buildPersonalSection(input: {
   const expectations = expectationsOf(input.doc, { techStack: input.techStack, jd });
   const text = resume.text.slice(0, 14_000);
   const res = await runLlmChain({
+    feature: "prep_document",
     system: PERSONAL_SYSTEM,
     schema: PERSONAL_SCHEMA,
     shapeHint: PERSONAL_SHAPE_HINT,

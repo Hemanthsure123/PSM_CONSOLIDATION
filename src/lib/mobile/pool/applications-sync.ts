@@ -5,6 +5,7 @@ import { buildApplications, type BuiltApplications, findApplicationColumns, inte
 import { type MasterRequirement, pickTabs, type SheetTab, type TabInfo } from "@/lib/mobile/pool/shares";
 import { getSheets, withSheetsRetry } from "@/lib/sheets";
 import { teamStatus, withTeam } from "@/lib/team/google";
+import { type AppliedEvent, notifyApplied } from "@/lib/mobile/pool/applied-alerts";
 
 /**
  * The applications part of the hourly company-sheet run (PSM 1.13.0). Read-only on every sheet.
@@ -143,10 +144,19 @@ export interface ApplicationsSyncResult {
 }
 
 /** Writes one internal sheet's read in one transaction. Exported for tests. */
-export async function writeApplications(sheetId: string, built: BuiltApplications, modifiedAt: Date | null, via: "service_account" | "team" = "service_account"): Promise<number> {
+export async function writeApplications(
+  sheetId: string,
+  built: BuiltApplications,
+  modifiedAt: Date | null,
+  via: "service_account" | "team" = "service_account",
+  /** 1.17.0: the applications this read added (not on a sheet's first read), for the applied alerts. */
+  onNew?: (rows: { uid: string; jobId: string; appliedAt: Date | null }[]) => void,
+): Promise<number> {
   return transaction(async (tx) => {
     const apps = built.applications;
     let written = 0;
+    const firstRead = !(await tx.query<{ at: Date | null }>("select last_read_at as at from app.internal_sheets where sheet_id = $1", [sheetId])).rows[0]?.at;
+    const added: { uid: string; jobId: string; appliedAt: Date | null }[] = [];
     for (let i = 0; i < apps.length; i += 400) {
       const c = apps.slice(i, i + 400);
       const res = await tx.query(
@@ -157,7 +167,8 @@ export async function writeApplications(sheetId: string, built: BuiltApplication
           where exists (select 1 from app.pool_candidates p where p.uid = x.u)
          on conflict (sheet_id, uid, job_id) do update set
            tab = excluded.tab, tab_gid = excluded.tab_gid, phone = excluded.phone, source = excluded.source,
-           applied_at = excluded.applied_at, resume_url = excluded.resume_url, last_seen_at = now(), removed_at = null`,
+           applied_at = excluded.applied_at, resume_url = excluded.resume_url, last_seen_at = now(), removed_at = null
+         returning (xmax = 0) as inserted, uid, job_id, applied_at`,
         [
           sheetId,
           c.map((a) => a.tab),
@@ -171,7 +182,11 @@ export async function writeApplications(sheetId: string, built: BuiltApplication
         ],
       );
       written += res.rowCount ?? 0;
+      for (const r of res.rows as { inserted: boolean; uid: string; job_id: string; applied_at: Date | null }[]) {
+        if (r.inserted) added.push({ uid: r.uid, jobId: r.job_id, appliedAt: r.applied_at });
+      }
     }
+    if (!firstRead && added.length) onNew?.(added);
     // Applications no longer in the sheet are kept as removed (an export replaced by a smaller one),
     // unless the read looks broken: fewer than half of the stored rows (a renamed header, a tab moved).
     const [{ n }] = (await tx.query<{ n: number }>("select count(*)::int as n from app.job_applications where sheet_id = $1 and removed_at is null", [sheetId])).rows;
@@ -274,6 +289,7 @@ export async function syncApplications(input: {
       );
     }
     plan.sort((a, b) => a.priority - b.priority || a.tried - b.tried);
+    const fresh: AppliedEvent[] = [];
     for (const { sheet, modifiedAt, via } of plan.slice(0, MAX_INTERNAL_PER_RUN)) {
       try {
         const tabs =
@@ -281,7 +297,12 @@ export async function syncApplications(input: {
             ? await withTeam((auth) => readInternalSheet(sheet.sheetId, input.pace, google.sheets({ version: "v4", auth })))
             : await readInternalSheet(sheet.sheetId, input.pace);
         const built = buildApplications(sheet, tabs, input.pool);
-        await writeApplications(sheet.sheetId, built, modifiedAt, via);
+        await writeApplications(sheet.sheetId, built, modifiedAt, via, (rows) => {
+          for (const r of rows) {
+            const job = sheet.jobs.find((j) => j.jobId === r.jobId);
+            fresh.push({ uid: r.uid, jobId: r.jobId, company: sheet.company, role: job?.role ?? "", appliedAt: r.appliedAt, source: "sheet" });
+          }
+        });
         out.sheetsRead++;
         out.rowsMatched += built.academyRows;
       } catch (err) {
@@ -290,6 +311,8 @@ export async function syncApplications(input: {
         await query("update app.internal_sheets set read_error = $2, last_tried_at = now() where sheet_id = $1", [sheet.sheetId, message.slice(0, 500)]).catch(() => undefined);
       }
     }
+    // 1.17.0: the candidates' mentors hear about the new ones (recent only; never throws).
+    if (fresh.length) await notifyApplied(fresh, `sheets:${new Date().toISOString().slice(0, 13)}`);
     if (out.sheetsRead || out.errors) console.log(`[applications] ${out.sheetsChecked} internal sheets checked, ${out.sheetsRead} read, ${out.rowsMatched} Academy rows, ${out.errors} unreadable`);
     return out;
   } catch (err) {

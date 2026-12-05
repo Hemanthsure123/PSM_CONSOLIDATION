@@ -148,6 +148,7 @@ export async function autofillProfile(input: JdSourceInput): Promise<ProfileAuto
   if (!chain) return { ok: false, error: "Reading a scanned PDF or an image needs a Gemini or OpenAI key.", status: 503 };
 
   const res = await runLlmChain({
+    feature: "sample_profiles",
     label: "showcase-autofill",
     chain,
     system: SYSTEM,

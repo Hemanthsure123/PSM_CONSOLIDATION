@@ -45,7 +45,11 @@ export type PushKind =
   | "feedback_doc_ready"
   | "prep_short"
   | "day_summary"
-  | "applying_nudge";
+  | "applying_nudge"
+  | "pool_applied"
+  | "pool_suggestion"
+  | "recording_missing"
+  | "ai_budget";
 
 const g = globalThis as unknown as { __fcmAuth?: JWT };
 
@@ -128,6 +132,10 @@ export function inboxText(kind: PushKind, d: Record<string, string>): { title: s
     prep_short: [`Prep under 10 minutes · ${who || company}`, "Plan a follow-up call."],
     day_summary: ["Your day in numbers", ""],
     applying_nudge: ["Candidates not actively applying", "Tap to see who."],
+    pool_applied: [`${d.name || "Your candidate"} applied · ${company}`, d.role || "Tap to see the candidate."],
+    pool_suggestion: ["Suggestions for your candidates", "Tap to see who fits which opening."],
+    recording_missing: [`Submit the call recording · ${who || company}`, "Submit the call or say why it wasn't recorded."],
+    ai_budget: ["Paid Gemini budget", d.percent ? `${d.percent}% of today's budget used.` : ""],
   };
   const [title, body] = t[kind] ?? ["Notification", ""];
   return { title: clip(title, 200), body: clip(body, 1000) };

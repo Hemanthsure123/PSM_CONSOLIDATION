@@ -360,3 +360,10 @@ export async function importStarts(user: RosterUser, bytes: Buffer): Promise<Imp
   out.invalid = out.invalid.slice(0, 200);
   return out;
 }
+
+/** 1.17.0: one drive by its id (the company's WhatsApp group screen); 503 before 022, null when unknown. */
+export async function companyById(id: string): Promise<CompanyFull | null> {
+  await ready();
+  const { list } = await loadAll();
+  return list.find((c) => c.id === id) ?? null;
+}

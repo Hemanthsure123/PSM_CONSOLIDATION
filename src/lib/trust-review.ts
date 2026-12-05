@@ -98,6 +98,7 @@ export async function runTrustReview(r: TrustReviewRequest): Promise<{ review: A
       const today = new Date().toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
       const prompt = `TODAY is ${today} — every date up to today is in the past.\n\nReview whether this candidate's profile can be trusted.\n\n${fence("EVIDENCE", r.dossier)}\n\n${fence("RESUME", r.resumeText.slice(0, MAX_RESUME))}`;
       const res = await runLlmChain({
+        feature: "trust_review",
         label: r.label,
         chain: r.chain,
         system: `${r.intro}\n\n${RULES}\nTODAY is ${today}.`,

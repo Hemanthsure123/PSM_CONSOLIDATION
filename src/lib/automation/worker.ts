@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { databaseConfigured } from "@/lib/db/client";
 import { runJob } from "@/lib/automation/orchestrator";
 import { claimJob, pruneOldCheckpoints, releaseOwnInstanceLeases } from "@/lib/automation/store";
+import { asAutomation } from "@/lib/llm/context";
 
 /**
  * The background worker, inside the web server process (one instance). It takes jobs from the
@@ -51,7 +52,8 @@ async function tick(): Promise<void> {
       if (!job) break;
       keepAwake(true);
       console.log(`[automation] job ${job.id}: claimed (attempt ${job.attempts}, step ${job.step}).`);
-      await runJob(job, w.owner);
+      // 1.17.0: a screening job is unattended automation: the paid Gemini key goes first (capped).
+      await asAutomation("screening_job", () => runJob(job, w.owner));
     }
   } catch (err) {
     console.warn("[automation] worker tick failed:", err instanceof Error ? err.message : err);

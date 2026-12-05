@@ -5,6 +5,7 @@ import { runLlmChain } from "@/lib/llm-router";
 import { Evidence, fitToBudget, normalizePrepDoc, PAGE_BUDGET, PREP_DOC_SCHEMA, PREP_DOC_SHAPE_HINT, richness, type PrepDoc } from "@/lib/prepdocs/model";
 import { PREP_DOC_SYSTEM } from "@/lib/prepdocs/prompt";
 import type { SourceText } from "@/lib/prepdocs/sources";
+import { geminiUsage, recordLlmCall } from "@/lib/llm/usage";
 
 /**
  * Writes a prep document from the evidence with the team's master prompt, through the shared
@@ -79,10 +80,15 @@ export async function research(plan: ResearchPlan): Promise<ResearchNotes | null
           body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: prompt }] }], tools: [{ google_search: {} }], generationConfig: { temperature: 0.2 } }),
           signal: AbortSignal.timeout(60_000),
         });
-        if (!res.ok) continue;
+        if (!res.ok) {
+          recordLlmCall({ provider: "gemini", model, tier: "free", feature: "prep_research", ok: false });
+          continue;
+        }
         const json = (await res.json()) as {
+          usageMetadata?: unknown;
           candidates?: { content?: { parts?: { text?: string }[] }; groundingMetadata?: { groundingChunks?: { web?: { uri?: string; title?: string } }[]; webSearchQueries?: string[] } }[];
         };
+        recordLlmCall({ provider: "gemini", model, tier: "free", feature: "prep_research", ok: true, usage: geminiUsage(json.usageMetadata) });
         const c = json.candidates?.[0];
         const text = c?.content?.parts?.map((p) => p.text ?? "").join("").trim();
         if (!text) continue;
@@ -170,6 +176,7 @@ export async function generatePrepDoc(input: GenerateInput): Promise<{ doc: Prep
   const companyDetailsAllowed = material.some((s) => s.kind === "website") || Boolean(input.research?.sources.length) || Boolean(input.existingText);
   const opts = { evidence: ev, companyDetailsAllowed };
   const res = await runLlmChain({
+    feature: "prep_document",
     system: PREP_DOC_SYSTEM,
     schema: PREP_DOC_SCHEMA,
     shapeHint: PREP_DOC_SHAPE_HINT,

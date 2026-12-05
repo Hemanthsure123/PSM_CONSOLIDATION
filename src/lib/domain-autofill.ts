@@ -129,6 +129,7 @@ export async function autofillDomain(input: AutofillInput): Promise<AutofillResu
   if (!chain) return { ok: false, error: "Reading a scanned PDF or an image needs a Gemini or OpenAI key.", status: 503 };
 
   const res = await runLlmChain({
+    feature: "jd_autofill",
     label: "domain-autofill",
     chain,
     system: SYSTEM,

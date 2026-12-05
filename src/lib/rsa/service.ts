@@ -480,6 +480,7 @@ async function runRsa(id: string, user: RosterUser, key: string, request: RunReq
     const existingText = existing ? ((await readGoogleDocText(existing.external_id).catch(() => "")).trim() || (existing.content ? rsaText(existing.content) : "")) || null : null;
     const evidence = [transcript.text, dd.text, request.remarks, existingText ?? ""];
     const res = await runLlmChain({
+      feature: "rsa_document",
       label: `rsa:${key.slice(0, 8)}`,
       chain: chain(),
       system: RSA_SYSTEM,

@@ -41,6 +41,7 @@ export async function callAgent<T>(opts: {
   thinking?: "low" | "high";
 }): Promise<AgentCall<T>> {
   const res = await runLlmChain({
+    feature: "bucketing",
     label: opts.label,
     chain: opts.chain,
     system: `${opts.system}\n\n${UNTRUSTED}`,

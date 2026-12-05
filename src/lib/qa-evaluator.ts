@@ -323,6 +323,7 @@ async function readWithModel(c: QaCandidateInput, content: ResumeContent, instru
   const chain = env.qa.llmChain || DEFAULT_CHAIN;
   const textPrompt = `${instruction}\n\nResume text:\n${content.text.slice(0, MAX_TEXT)}`;
   return runLlmChain({
+    feature: "qa_screening",
     label: `qa:${c.mobile || c.id}`,
     chain,
     system: SYSTEM,

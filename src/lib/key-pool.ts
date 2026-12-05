@@ -2,6 +2,8 @@ import "server-only";
 import { ensureAdminKeys } from "@/lib/admin/api-keys";
 import type { Schema } from "@google/generative-ai";
 import { env } from "@/lib/env";
+import { llmFeature } from "@/lib/llm/context";
+import { chatUsage, recordLlmCall } from "@/lib/llm/usage";
 
 /**
  * Round-robin API-key pools for the OpenAI-compatible fallback providers
@@ -137,6 +139,8 @@ export interface ChatRequest {
    * Longer limits end the call at once, so the caller can move to another provider.
    */
   maxWaitMs?: number;
+  /** 1.17.0: what the call is for, in the usage meter (a surrounding llm context wins). */
+  feature?: string;
 }
 
 function parseRetryAfter(value: string | null): number {
@@ -232,7 +236,9 @@ async function callOnce(provider: ChatProvider, apiKey: string, model: string, r
     const body = await res.text().catch(() => "");
     throw new HttpError(res.status, body, parseRetryAfter(res.headers.get("retry-after")) || bodyRetryMs(body), zeroLimit);
   }
-  const data = (await res.json()) as { choices?: { message?: { content?: unknown; refusal?: unknown } }[] };
+  const data = (await res.json()) as { choices?: { message?: { content?: unknown; refusal?: unknown } }[]; usage?: unknown };
+  // 1.17.0: tokens into the usage meter (these keys are not the paid Gemini key: tier free).
+  recordLlmCall({ provider, model, tier: "free", feature: llmFeature(req.feature), ok: true, usage: chatUsage(data.usage) });
   return contentText(data.choices?.[0]?.message?.content);
 }
 

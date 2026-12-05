@@ -4,6 +4,7 @@ import * as React from "react";
 import {
   Award,
   BarChart3,
+  Bot,
   Briefcase,
   Building2,
   ChevronDown,
@@ -42,8 +43,9 @@ import { AcademyBucketing } from "@/components/academy/academy-bucketing";
 import { SampleProfiles } from "@/components/showcase/sample-profiles";
 import { EligiblePool } from "@/components/pool/eligible-pool";
 import { StandingLookup } from "@/components/pool/standing-lookup";
+import { AiUsage } from "@/components/ai-usage/ai-usage";
 
-type View = "home" | "pool" | "lookup" | "wizard" | "analyze" | "showcase" | "dsa" | "projects" | "domain" | "assignment" | "experience" | "qa" | "benchmarks" | "bucketing" | "zaggle" | "academy";
+type View = "home" | "pool" | "lookup" | "wizard" | "analyze" | "showcase" | "dsa" | "projects" | "domain" | "assignment" | "experience" | "qa" | "benchmarks" | "bucketing" | "zaggle" | "academy" | "ai";
 
 interface ViewMeta {
   label: string;
@@ -118,6 +120,11 @@ const VIEWS: Record<View, ViewMeta> = {
     icon: Code2,
   },
   projects: { label: "Projects consolidation", description: "The strongest real-world projects across all resumes.", icon: FolderKanban },
+  ai: {
+    label: "AI usage",
+    description: "Calls, tokens and cost per feature and day; the paid Gemini key's spend against its daily budget.",
+    icon: Bot,
+  },
   benchmarks: {
     label: "Benchmark projects",
     description: "Projects that set the bar for a domain, collected from pasted resumes and exported for Notion.",
@@ -150,7 +157,7 @@ const NAV: NavSection[] = [
   {
     group: "Reference",
     icon: Award,
-    views: ["benchmarks"],
+    views: ["benchmarks", "ai"],
     collapsible: false,
   },
 ];
@@ -442,6 +449,8 @@ export function AppShell() {
               <EligiblePool />
             ) : view === "lookup" ? (
               <StandingLookup />
+            ) : view === "ai" ? (
+              <AiUsage />
             ) : view === "analyze" ? (
               <SheetAnalyzer onDone={goHome} />
             ) : view === "projects" ? (

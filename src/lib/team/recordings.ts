@@ -11,6 +11,7 @@ import { prepCallTotals, SHORT_PREP_SEC } from "@/lib/team/prep-calls";
 import { callSummaries, recordCallInSheet } from "@/lib/team/sheetlog";
 import { transcribe } from "@/lib/team/stt";
 import { durationText, summariseCall } from "@/lib/team/summary";
+import { recordingSubmitted } from "@/lib/team/recording-requests";
 
 /**
  * Prep calls recorded by the mentors' phones, submitted from the app: the audio is saved to the
@@ -82,6 +83,8 @@ export async function uploadPhoneRecording(
     [key, user.email, meta.deviceKey, meta.callAt, Math.round(meta.durationSec), file.name.slice(0, 200), audio.id, audio.url],
   );
   await audit(user.email, "call_recording_submitted", key, { durationSec: meta.durationSec, callAt: meta.callAt.toISOString() });
+  // 1.17.0: the prep's recording request (if any) is answered.
+  await recordingSubmitted(key);
   void processRecording(rows[0].id, file).catch((err) => console.error("[recordings] crashed:", err instanceof Error ? err.message : err));
   return submitted(rows[0]);
 }

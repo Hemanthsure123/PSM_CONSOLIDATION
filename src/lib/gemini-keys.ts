@@ -3,6 +3,9 @@ import { ensureAdminKeys } from "@/lib/admin/api-keys";
 import type { GenerationConfig, Schema, Part } from "@google/generative-ai";
 import { getGeminiForKey } from "@/lib/gemini";
 import { env } from "@/lib/env";
+import { llmContext, llmFeature } from "@/lib/llm/context";
+import { isProModel } from "@/lib/llm/pricing";
+import { geminiUsage, paidBudgetLeft, recordLlmCall } from "@/lib/llm/usage";
 
 /**
  * Round-robin Gemini key rotation — powers ALL Gemini analysis (resume
@@ -34,6 +37,8 @@ interface KeyState {
   modelCooldown: Record<string, number>;
   /** Why each model is parked on this key — lets callers tell "rate limited" from "not served". */
   modelParkReason?: Record<string, GeminiFailureKind>;
+  /** 1.17.0: a billing-enabled key (GEMINI_PAID_API_KEYS): metered against the daily budget. */
+  paid?: boolean;
 }
 
 interface KeyPool {
@@ -56,16 +61,18 @@ const FALLBACK_MODELS = ["gemini-2.5-flash", "gemini-flash-lite-latest", "gemini
 const globalForKeys = globalThis as unknown as { __geminiKeyPool?: KeyPool };
 
 function getPool(): KeyPool {
-  const keys = env.gemini.apiKeys;
-  const signature = keys.join("|");
+  const free = env.gemini.apiKeys;
+  const paid = env.gemini.paidKeys;
+  const keys = [...free, ...paid];
+  const signature = `${free.join("|")}#${paid.join("|")}`;
   const existing = globalForKeys.__geminiKeyPool;
   // Rebuild if the configured keys changed (e.g. env reloaded in dev).
   if (!existing || existing.signature !== signature) {
     // Keys that stay keep their cooldowns (an admin adding a key must not wake parked ones).
     const kept = new Map((existing?.keys ?? []).map((k) => [k.key, k]));
     globalForKeys.__geminiKeyPool = {
-      keys: keys.map((key) => kept.get(key) ?? { key, cooldownUntil: 0, modelCooldown: {} }),
-      cursor: keys.length ? (existing?.cursor ?? 0) % keys.length : 0,
+      keys: keys.map((key) => ({ ...(kept.get(key) ?? { key, cooldownUntil: 0, modelCooldown: {} }), paid: paid.includes(key) })),
+      cursor: free.length ? (existing?.cursor ?? 0) % free.length : 0,
       signature,
     };
   }
@@ -78,6 +85,37 @@ function modelChain(): string[] {
     .map((s) => s.trim())
     .filter(Boolean);
   return Array.from(new Set([...configured, ...FALLBACK_MODELS]));
+}
+
+/**
+ * 1.17.0: the order keys are tried in for one call. The free keys rotate round-robin (the cursor moves
+ * one key per call); the paid keys go first for unattended automation and last for everything else
+ * (the user's rule, 2026-12-05: "automation first, capped").
+ */
+function visitOrder(pool: KeyPool, feature?: string): KeyState[] {
+  const free = pool.keys.filter((k) => !k.paid);
+  const paid = pool.keys.filter((k) => k.paid);
+  const n = free.length;
+  const start = n ? pool.cursor % n : 0;
+  if (n) pool.cursor = (start + 1) % n;
+  const rotated = free.map((_, i) => free[(start + i) % n]);
+  const automation = llmContext()?.automation || AUTOMATION_FEATURES.has(feature ?? "");
+  return automation ? [...paid, ...rotated] : [...rotated, ...paid];
+}
+
+/** Features that always run unattended in the background (documents, call summaries, suggestions). */
+const AUTOMATION_FEATURES = new Set(["prep_document", "rsa_document", "feedback_document", "call_summary", "suggestions", "screening_job"]);
+
+/**
+ * A paid key is used only within today's budget, and only for the cheaper Flash models: never Pro-class
+ * models (unless a feature asks), and not gemini-3.5-flash ($1.50 / $9.00 per 1M, twice 3.8 Flash), so a
+ * chain that starts with it moves to a cheaper model on the paid key (the free keys still serve it).
+ */
+function paidAllowed(state: KeyState, model: string): boolean {
+  if (!state.paid) return true;
+  if (paidBudgetLeft() <= 0) return false;
+  if (/^gemini-3\.5-flash(?!-lite)/i.test(model)) return false;
+  return !isProModel(model) || Boolean(llmContext()?.allowPaidPro);
 }
 
 function msgOf(err: unknown): string {
@@ -143,6 +181,8 @@ export interface GeminiGenOptions {
    * Gemini 3 takes a thinking level; Gemini 2.5 gets an equivalent token budget.
    */
   thinking?: "low" | "high";
+  /** 1.17.0: what the call is for, in the usage meter (a surrounding llm context wins). */
+  feature?: string;
 }
 
 /** thinkingConfig for the model family (the SDK passes generationConfig through as-is). */
@@ -161,7 +201,10 @@ async function generateOnce(
   parts: Parts,
   opts: GeminiGenOptions,
   attempts = 2,
+  paid = false,
 ): Promise<string> {
+  const tier = paid ? "paid" : "free";
+  const feature = llmFeature(opts.feature);
   const model = getGeminiForKey(apiKey).getGenerativeModel(
     {
       model: modelName,
@@ -183,10 +226,15 @@ async function generateOnce(
   for (let i = 0; i < attempts; i++) {
     try {
       const res = await model.generateContent(parts);
+      // Tokens are billed even when the answer is then blocked: meter before reading the text.
+      recordLlmCall({ provider: "gemini", model: modelName, tier, feature, ok: true, usage: geminiUsage(res.response.usageMetadata) });
       return res.response.text();
     } catch (err) {
       lastErr = err;
-      if (!isRetryable(err) || i === attempts - 1) throw err;
+      if (!isRetryable(err) || i === attempts - 1) {
+        recordLlmCall({ provider: "gemini", model: modelName, tier, feature, ok: false });
+        throw err;
+      }
       await new Promise((r) => setTimeout(r, retryDelayMs(err)));
     }
   }
@@ -204,22 +252,18 @@ export async function geminiGenerateJson(parts: Parts, opts: GeminiGenOptions = 
 
   const models = opts.models?.length ? opts.models : modelChain();
   const now = Date.now();
-  const n = pool.keys.length;
 
-  // Visit each key once, starting at the rotating cursor; advance the cursor so
-  // the next call starts on the next key (true round-robin).
-  const start = pool.cursor;
-  pool.cursor = (pool.cursor + 1) % n;
-
-  for (let step = 0; step < n; step++) {
-    const state = pool.keys[(start + step) % n];
+  // Visit each key once: the free keys from the rotating cursor (true round-robin), the paid keys
+  // first for automation and last otherwise (visitOrder).
+  for (const state of visitOrder(pool, opts.feature)) {
     if (state.cooldownUntil > now) continue; // parked (dead key) — skip
     state.modelCooldown ??= {}; // pools built before per-model parking existed (dev hot reload)
 
     for (const modelName of models) {
       if ((state.modelCooldown[modelName] ?? 0) > now) continue; // this model's quota is spent on this key
+      if (!paidAllowed(state, modelName)) continue; // paid key: over today's budget, or a Pro model
       try {
-        return await generateOnce(state.key, modelName, parts, opts);
+        return await generateOnce(state.key, modelName, parts, opts, 2, state.paid);
       } catch (err) {
         opts.onError?.({ model: modelName, key: `…${state.key.slice(-4)}`, message: msgOf(err).slice(0, 300) });
         if (isKeyDeadError(err)) {
@@ -289,16 +333,17 @@ export async function geminiJsonForModel(parts: Parts, model: string, opts: Gemi
   const n = pool.keys.length;
   if (n === 0) return { ok: false, kind: "unavailable", detail: "no Gemini API key configured" };
 
-  const start = pool.cursor;
-  pool.cursor = (pool.cursor + 1) % n;
   const seen = new Set<GeminiFailureKind>();
   const details: string[] = [];
   let attempted = 0;
 
-  for (let step = 0; step < n; step++) {
-    const state = pool.keys[(start + step) % n];
+  for (const state of visitOrder(pool, opts.feature)) {
     const now = Date.now();
     if (state.cooldownUntil > now) continue;
+    if (!paidAllowed(state, model)) {
+      seen.add("quota"); // the paid key is over today's budget (or not for Pro): like a spent quota
+      continue;
+    }
     state.modelCooldown ??= {};
     state.modelParkReason ??= {};
     if ((state.modelCooldown[model] ?? 0) > now) {
@@ -308,7 +353,7 @@ export async function geminiJsonForModel(parts: Parts, model: string, opts: Gemi
     attempted++;
     const label = `…${state.key.slice(-4)}`;
     try {
-      const text = await generateOnce(state.key, model, parts, opts, 1);
+      const text = await generateOnce(state.key, model, parts, opts, 1, state.paid);
       return { ok: true, text, key: label };
     } catch (err) {
       const msg = msgOf(err)

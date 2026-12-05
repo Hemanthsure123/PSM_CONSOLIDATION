@@ -412,6 +412,7 @@ export async function evaluateCandidate(
 
     let lastDossier = buildDossier(repo, 1_000); // paths only; replaced per tier below
     const result = await runLlmChain({
+      feature: "assignment_evaluation",
       label: c.id,
       system: EVAL_SYSTEM(bandLabel(config.ctcBand), config.company),
       schema: EVAL_SCHEMA,

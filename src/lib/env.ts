@@ -102,13 +102,30 @@ export const env = {
      * gracefully.
      */
     get apiKeys(): string[] {
+      // 1.17.0: billing-enabled keys live in GEMINI_PAID_API_KEYS and are never part of the free pool.
+      const paid = new Set(this.paidKeys);
       const pool = (process.env.GEMINI_API_KEYS ?? "")
         .split(",")
         .map((k) => k.trim())
-        .filter(Boolean);
+        .filter((k) => k && !paid.has(k));
       if (pool.length > 0) return withAdminKeys("gemini", Array.from(new Set(pool)));
       const single = (process.env.GEMINI_API_KEY ?? "").trim();
-      return withAdminKeys("gemini", single ? [single] : []);
+      return withAdminKeys("gemini", single && !paid.has(single) ? [single] : []);
+    },
+    /**
+     * 1.17.0: billing-enabled Gemini keys (GEMINI_PAID_API_KEYS, comma-separated). They cost money, so
+     * the pool tries them first only for unattended automation and otherwise only after the free keys,
+     * within GEMINI_PAID_DAILY_USD a day (src/lib/llm/usage.ts).
+     */
+    get paidKeys(): string[] {
+      return Array.from(
+        new Set(
+          (process.env.GEMINI_PAID_API_KEYS ?? "")
+            .split(",")
+            .map((k) => k.trim())
+            .filter(Boolean),
+        ),
+      );
     },
   },
   /** Optional fallback LLM providers (used when Gemini's daily quota is hit). */

@@ -338,6 +338,7 @@ const INSTRUCTION = "Screen this candidate's resume for Zaggle (ZagMoney) — SD
 function read(c: ZgCandidateInput, content: ResumeContent): Promise<ChainResult> {
   const textPrompt = `${INSTRUCTION}\n\nResume text:\n${content.text.slice(0, MAX_TEXT)}`;
   return runLlmChain({
+    feature: "zaggle_screening",
     label: `zaggle:${c.mobile || c.id}`,
     chain: chain(),
     system: SYSTEM,

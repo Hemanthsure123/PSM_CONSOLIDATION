@@ -1,9 +1,34 @@
 openapi: 3.1.0
 info:
   title: PSM Shortlisting — mobile API
-  version: 1.16.0
+  version: 1.17.0
   description: |
     The contract between the Android app (private repo `psm-android`) and this server.
+
+    1.17.0 (server side; migration 026, which the server detects: before it, suggestions, WhatsApp
+    groups and recording requests answer 503 not_ready and nothing else changes):
+    - Suggestions: every day at 09:30 IST the server matches the open requirements (CRPs master, listed
+      in the last 45 days, not closed) with the assessed Academy pool. A candidate is suggested only
+      when they are in the active pool and eligible, above the pool's average internal score, inside
+      the requirement's pass-out years, have not applied, been shared or been placed, and match at
+      least 60% of what the requirement needs (mandatory technologies, track, competencies; then a
+      Gemini read of their resume against the requirement when a resume is available). GET
+      /suggestions, POST /suggestions/{suggestionId}/action. Push `pool_suggestion` to the
+      candidate's mentor (unassigned candidates: admins).
+    - Applied alerts: push `pool_applied` to the candidate's mentor when one of their candidates
+      applies, from the internal sheets (hourly) and from HubSpot's application records (read with GET
+      only). An application first seen more than 72 h after it was made never alerts (backfills).
+      One alert per candidate and job whichever source sees it first.
+    - Call recordings: PrepItem.recording says whether a given prep has its recording. 30 minutes
+      after a prep is marked given without a phone recording or a recorded Meet, its mentors get
+      `recording_missing` (then 10:00 IST the next day and the day after; at most 3). A Meet that was
+      to be recorded and has no recording 2 hours after it ended gets the same push (medium "meet").
+      POST /preps/{prepId}/recording-status records "not recorded" with a reason and stops the
+      reminders. Analytics.recordings has the coverage per member.
+    - WhatsApp groups per company (invite link): GET / PUT /pool/companies/{companyId}/whatsapp-group,
+      POST /pool/companies/{companyId}/whatsapp-group/invites. The group is created in the mentor's own
+      WhatsApp; the server keeps its name, invite link and who was invited by whom.
+    - `ai_budget` push to admins when the paid Gemini key reaches 80% and 100% of its daily budget.
 
     1.16.0 (server side; migration 025, which the server detects: before it, the new HubSpot facts
     are empty and the rest keeps working):
@@ -1944,6 +1969,102 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { description: "not_reviewed / version_changed" }
 
+  /suggestions:
+    get:
+      tags: [pool]
+      x-phase: "1.17.0"
+      summary: "Candidates suggested for open requirements they haven't applied to (≥ 60% match, above the pool average). scope=mine: the caller's candidates (default); all: everyone's."
+      parameters:
+        - { name: scope, in: query, schema: { type: string, enum: [mine, all], default: mine } }
+        - { name: status, in: query, schema: { type: string, enum: [open, all], default: open, description: "open: new and asked" } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/SuggestionList" } } } }
+        "503": { description: "not_ready (migration 026 not applied)" }
+  /suggestions/{suggestionId}/action:
+    post:
+      tags: [pool]
+      x-phase: "1.17.0"
+      summary: "asked: the mentor asked the candidate to apply; dismissed (with a reason): don't suggest this pair again; reopen: back to new."
+      parameters: [{ name: suggestionId, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action: { type: string, enum: [asked, dismissed, reopen] }
+                reason: { type: string, enum: [not_interested, not_eligible, already_placed, weak_match, other], description: "Required for dismissed" }
+                note: { type: string, maxLength: 300 }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Suggestion" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /pool/companies/{companyId}/whatsapp-group:
+    parameters: [{ name: companyId, in: path, required: true, schema: { type: string } }]
+    get:
+      tags: [pool]
+      x-phase: "1.17.0"
+      summary: "The company's WhatsApp group (null until someone saves its invite link) and the candidates to invite: applied first (pre-selected), then shared, then suggested."
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/WhatsappGroupView" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+    put:
+      tags: [pool]
+      x-phase: "1.17.0"
+      summary: "Save the group's name and invite link (https://chat.whatsapp.com/<code>). Replacing the link keeps who was invited."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, inviteLink]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 100 }
+                inviteLink: { type: string, pattern: "^https://chat\\.whatsapp\\.com/[A-Za-z0-9]{10,40}$" }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/WhatsappGroupView" } } } }
+        "400": { description: "invalid_link" }
+  /pool/companies/{companyId}/whatsapp-group/invites:
+    parameters: [{ name: companyId, in: path, required: true, schema: { type: string } }]
+    post:
+      tags: [pool]
+      x-phase: "1.17.0"
+      summary: "Record what happened for these candidates: invited (the app opened WhatsApp with the invite for them), joined (the mentor saw them join) or removed (taken off the list)."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [uids, state]
+              properties:
+                uids: { type: array, minItems: 1, maxItems: 300, items: { type: string } }
+                state: { type: string, enum: [invited, joined, removed] }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/WhatsappGroupView" } } } }
+        "409": { description: "no_group (save the invite link first)" }
+  /preps/{prepId}/recording-status:
+    post:
+      tags: [call-recordings]
+      x-phase: "1.17.0"
+      summary: "Say the prep's call was not recorded (with a reason), which stops the reminders, or undo it (missing). A submitted recording always wins."
+      parameters: [{ $ref: "#/components/parameters/PrepId" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [state]
+              properties:
+                state: { type: string, enum: [not_recorded, missing] }
+                reason: { type: string, enum: [call_dropped, candidate_declined, in_person, recorder_failed, forgot, other], description: "Required for not_recorded" }
+                note: { type: string, maxLength: 300 }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/PrepRecording" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
   /me/notifications:
     get:
       tags: [me]
@@ -2339,6 +2460,26 @@ components:
               rsas: { type: integer, minimum: 0 }
               guidanceMeets: { type: integer, minimum: 0 }
               mockInterviews: { type: integer, minimum: 0 }
+        recordings:
+          type: object
+          description: "1.17.0. Preps given in the range (by interview day, like prepsGiven) and how many have their recording. byMember: the same per mentor (scope=team: everyone with a prep given; mine: the caller)."
+          properties:
+            given: { type: integer }
+            recorded: { type: integer, description: "A phone recording or a recorded Meet" }
+            notRecorded: { type: integer, description: "Marked not recorded, with a reason" }
+            missing: { type: integer }
+            coveragePercent: { type: [integer, "null"], description: "recorded / given; null when nothing was given" }
+            byMember:
+              type: array
+              items:
+                type: object
+                properties:
+                  email: { type: string }
+                  name: { type: string }
+                  given: { type: integer }
+                  recorded: { type: integer }
+                  notRecorded: { type: integer }
+                  missing: { type: integer }
 
     PrepStatus:
       type: string
@@ -2394,6 +2535,21 @@ components:
             count: { type: integer }
             totalSec: { type: integer }
             short: { type: boolean }
+        recording: { $ref: "#/components/schemas/PrepRecording" }
+    PrepRecording:
+      type: object
+      description: |
+        1.17.0. none: nothing is asked yet (the prep isn't given); missing: given (or its Meet ended) and
+        no recording yet; submitted: a phone recording or a recorded Meet exists; not_recorded: a mentor
+        said it wasn't recorded (reason). Older servers send nothing (read as none).
+      properties:
+        state: { type: string, enum: [none, missing, submitted, not_recorded] }
+        medium: { type: [string, "null"], enum: [call, meet, null], description: "What is missing: the phone call or the Meet's recording" }
+        since: { type: [string, "null"], format: date-time, description: "When it became missing" }
+        reminders: { type: integer, description: "Reminders sent so far (at most 3)" }
+        reason: { type: [string, "null"], enum: [call_dropped, candidate_declined, in_person, recorder_failed, forgot, other, null] }
+        note: { type: [string, "null"] }
+        by: { type: [string, "null"], description: "Who said not recorded" }
     CallItem:
       type: object
       description: "1.15.0. One prep call (GET /analytics/calls items)."
@@ -2796,6 +2952,83 @@ components:
         otherTech: { type: string }
         fetchedAt: { type: [string, "null"], format: date-time }
         error: { type: [string, "null"], description: "Why the deal couldn't be read" }
+    Suggestion:
+      type: object
+      description: "1.17.0. One candidate suggested for one requirement."
+      required: [id, uid, name, company, role, matchPct, status]
+      properties:
+        id: { type: string, format: uuid }
+        uid: { type: string }
+        name: { type: string }
+        mentor: { type: [string, "null"], description: "Mentor name (Academy sheet)" }
+        mentorEmail: { type: [string, "null"] }
+        mine: { type: boolean, description: "The caller is the candidate's mentor" }
+        company: { type: string }
+        companyId: { type: [string, "null"], description: "The drive in Pool → Companies, when it is listed" }
+        role: { type: string }
+        jobId: { type: string }
+        requirementKey: { type: string }
+        crpMonth: { type: [string, "null"] }
+        ctc: { type: string }
+        jdUrl: { type: [string, "null"], format: uri }
+        matchPct: { type: integer, minimum: 60, maximum: 100 }
+        method: { type: string, enum: [ai, rules], description: "ai: the resume was read against the requirement; rules: from the pool data only" }
+        matched: { type: array, items: { type: string }, description: "Requirements the candidate meets (with the evidence), at most 8" }
+        missing: { type: array, items: { type: string }, description: "Requirements not shown, at most 5" }
+        reasons: { type: string, description: "One or two sentences, at most 400 characters" }
+        internalScore: { type: [number, "null"] }
+        poolAverage: { type: [number, "null"] }
+        track: { type: [string, "null"] }
+        yog: { type: [integer, "null"] }
+        status: { type: string, enum: [new, asked, applied, dismissed, expired] }
+        dismissedReason: { type: [string, "null"] }
+        createdAt: { type: string, format: date-time }
+        actedAt: { type: [string, "null"], format: date-time }
+        actedBy: { type: [string, "null"] }
+        appliedAt: { type: [string, "null"], format: date-time, description: "When an application for this job appeared after the suggestion" }
+    SuggestionList:
+      type: object
+      properties:
+        generatedAt: { type: [string, "null"], format: date-time, description: "The last daily run" }
+        poolAverage: { type: [number, "null"] }
+        counts: { type: object, properties: { new: { type: integer }, asked: { type: integer }, applied: { type: integer }, dismissed: { type: integer } } }
+        items: { type: array, items: { $ref: "#/components/schemas/Suggestion" } }
+    WhatsappGroup:
+      type: object
+      properties:
+        companyId: { type: string }
+        company: { type: string }
+        name: { type: string }
+        inviteLink: { type: string }
+        createdBy: { type: string }
+        updatedBy: { type: string }
+        updatedAt: { type: string, format: date-time }
+    WhatsappGroupCandidate:
+      type: object
+      required: [uid, name, phone, selected]
+      properties:
+        uid: { type: string }
+        name: { type: string }
+        phone: { type: string, description: "10 digits, or empty (can't be invited)" }
+        mentor: { type: [string, "null"] }
+        mine: { type: boolean }
+        applied: { type: boolean }
+        appliedAt: { type: [string, "null"], format: date-time }
+        shared: { type: boolean }
+        stage: { type: [string, "null"], description: "Latest status with the company" }
+        suggested: { type: boolean }
+        selected: { type: boolean, description: "Pre-ticked: applied and not invited yet" }
+        invite: { type: [object, "null"], properties: { state: { type: string, enum: [invited, joined] }, by: { type: string }, at: { type: string, format: date-time } } }
+    WhatsappGroupView:
+      type: object
+      properties:
+        companyId: { type: string }
+        company: { type: string }
+        group: { oneOf: [{ $ref: "#/components/schemas/WhatsappGroup" }, { type: "null" }] }
+        suggestedName: { type: string, description: "e.g. \"Acme Labs · Academy applicants\" (at most 100 characters)" }
+        inviteText: { type: string, description: "The message sent to each candidate; {name} is replaced with their first name and {link} with the invite link" }
+        counts: { type: object, properties: { candidates: { type: integer }, applied: { type: integer }, invited: { type: integer }, joined: { type: integer } } }
+        candidates: { type: array, items: { $ref: "#/components/schemas/WhatsappGroupCandidate" } }
     CandidateFeedbackStatus:
       type: string
       description: "draft: built, not reviewed yet; reviewed: someone marked it reviewed (it can be sent); shared: sent at least once. A rebuild sets draft again."
@@ -2990,6 +3223,23 @@ components:
         FCM **data** message (not a notification message), so the app always builds the notification
         itself: sticky assignment with countdown, re-post on swipe. High priority for assignment,
         reminder and overdue; normal for job updates.
+
+        1.17.0 (also in the inbox; older apps keep them in the inbox only):
+        - `pool_applied` → the candidate's mentor (unassigned: admins) when one of their candidates
+          applies. Channel "Academy candidates". Data: uid, name, company, role, jobId, companyId,
+          source (sheet|hubspot), title "<name> applied · <company>", body "<role> · applied <time>".
+          More than 5 for one mentor in a run come as one push with summary "true", count, no uid
+          ("6 of your candidates applied"). Tapping opens the candidate (or the Pool tab). Dedupe
+          `applied:<uid>:<jobId>:<email>`.
+        - `pool_suggestion` → each mentor with new suggestions, 09:30 IST (once a day). Data: count,
+          title "3 suggestions for your candidates", body "Asha → Acme Labs Backend Intern (82%) …".
+          Tapping opens Suggestions. Dedupe `suggest:<day>:<email>`.
+        - `recording_missing` → the prep's mentors. Data: prepId, candidate, company, round, medium
+          (call|meet), reminder (1-3), title "Submit the call recording · Asha · Acme" (meet: "No
+          recording for the Meet · …"), body. Tapping opens the prep (its Submit call / Not recorded
+          actions). Dedupe `rec:<prepId>:<reminder>:<email>`.
+        - `ai_budget` → admins, when the paid Gemini key reaches 80% and 100% of the day's budget. Data:
+          spentUsd, budgetUsd, percent, title, body. Tapping opens nothing special (inbox).
 
         1.15.0 (also in the inbox; older apps keep them in the inbox only):
         - `prep_short` → the mentor whose call was just processed, when the prep's finished calls add up

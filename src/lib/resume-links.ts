@@ -252,6 +252,7 @@ async function llmExtract(text: string): Promise<{ leetcode: string; codeforces:
   let timer: ReturnType<typeof setTimeout> | undefined;
   const res = await Promise.race([
     runLlmChain({
+      feature: "resume_links",
       label: "resume-links",
       chain: env.links.llmChain || LINKS_CHAIN,
       system: LINK_SYSTEM,

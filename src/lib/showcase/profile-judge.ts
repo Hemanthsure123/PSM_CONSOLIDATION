@@ -185,6 +185,7 @@ export async function judgeCandidate(r: JudgeRequest): Promise<SpJudge> {
     const out = await coalesce(key, async () => {
       const prompt = `Judge this candidate against every profile below.\n\n${fence("PROFILES", r.profiles.map(profileBlock).join("\n\n"))}\n\n${fence("READ", block)}\n\n${fence("RESUME EVIDENCE TEXT", evidence)}`;
       const res = await runLlmChain({
+        feature: "sample_profiles",
         label: `showcase-judge:${r.id.slice(0, 16)}`,
         chain: readerChain(),
         system: SYSTEM,

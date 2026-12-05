@@ -189,6 +189,7 @@ export async function analyzeExperience(c: ExperienceCandidateInput): Promise<Ex
     const instruction = "List this candidate's internship and work experience.";
 
     const res = await runLlmChain({
+      feature: "experience_screening",
       label: `experience:${c.mobile || c.id}`,
       chain,
       system: SYSTEM,

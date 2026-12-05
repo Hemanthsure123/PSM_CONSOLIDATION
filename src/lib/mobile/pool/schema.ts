@@ -83,3 +83,23 @@ export async function markRun(name: string): Promise<void> {
 
 const gm = globalThis as unknown as { __syncMarks?: Set<string> };
 const ran = (gm.__syncMarks ??= new Set<string>());
+
+const g17 = globalThis as unknown as { __release117Schema?: { at: number; ok: boolean } };
+
+/**
+ * Whether migration 026 (AI usage, HubSpot applications, suggestions, recording requests, company
+ * WhatsApp groups) is applied. Until it is, those features answer 503 not_ready and their jobs skip.
+ */
+export async function release117SchemaReady(): Promise<boolean> {
+  const hit = g17.__release117Schema;
+  if (hit && (hit.ok || Date.now() - hit.at < RECHECK_MS)) return hit.ok;
+  const rows = await query<{ ok: boolean }>(
+    `select (to_regclass('app.llm_usage') is not null and to_regclass('app.hubspot_job_scans') is not null
+             and to_regclass('app.hubspot_applications') is not null and to_regclass('app.suggestions') is not null
+             and to_regclass('app.suggestion_checks') is not null and to_regclass('app.recording_requests') is not null
+             and to_regclass('app.company_groups') is not null and to_regclass('app.company_group_members') is not null) as ok`,
+  ).catch(() => [{ ok: false }]);
+  const ok = Boolean(rows[0]?.ok);
+  g17.__release117Schema = { at: Date.now(), ok };
+  return ok;
+}

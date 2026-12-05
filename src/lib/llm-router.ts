@@ -104,6 +104,8 @@ export interface ChainRequest {
   fast?: boolean;
   /** Label for server logs. */
   label?: string;
+  /** 1.17.0: what the call is for, in the usage meter (a surrounding llm context wins). */
+  feature?: string;
 }
 
 export type ChainResult =
@@ -166,6 +168,7 @@ export async function runLlmChain(req: ChainRequest): Promise<ChainResult> {
         timeoutMs: req.timeoutMs ?? (/pro/i.test(tier.model) ? 240_000 : 150_000),
         maxOutputTokens: req.maxOutputTokens,
         thinking: req.thinking,
+        feature: req.feature,
       });
       if (res.ok) {
         const json = acceptJson(res.text, req);
@@ -215,6 +218,7 @@ export async function runLlmChain(req: ChainRequest): Promise<ChainResult> {
           temperature: req.temperature,
           timeoutMs: req.timeoutMs ?? 240_000,
           singleRound: req.fast,
+          feature: req.feature,
         });
         const json = acceptJson(text, req);
         if (json === undefined) throw new Error("response JSON was invalid or incomplete");

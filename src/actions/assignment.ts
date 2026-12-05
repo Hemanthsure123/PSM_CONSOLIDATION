@@ -188,6 +188,7 @@ export async function deriveAssignmentCriteria(
       `Build the rubric for the assignment below. Remember: requirement criteria must quote the document verbatim.`;
 
     const result = await runLlmChain({
+      feature: "assignment_evaluation",
       label: "criteria",
       system: CRITERIA_SYSTEM(bandText),
       schema: CRITERIA_SCHEMA,

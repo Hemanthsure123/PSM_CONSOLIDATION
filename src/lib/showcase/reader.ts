@@ -259,6 +259,7 @@ function read(id: string, text: string, urls: string[], inline: { mimeType: stri
   const urlBlock = urls.length ? urls.map((u) => `- ${u}`).join("\n") : "(none)";
   const textPrompt = `${INSTRUCTION}\n\nURL LIST (the only links you may return):\n${urlBlock}\n\nResume text:\n${text.slice(0, MAX_TEXT)}`;
   return runLlmChain({
+    feature: "sample_profiles",
     label: `showcase:${id.slice(0, 16)}`,
     chain: readerChain(),
     system: SYSTEM,

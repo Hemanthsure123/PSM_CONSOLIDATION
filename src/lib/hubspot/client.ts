@@ -5,7 +5,7 @@ import "server-only";
  * so this is strictly read-only by construction:
  *  - one function, [hubspotGet], and it can only send GET (there is no method parameter);
  *  - only to https://api.hubapi.com, and only to the read paths in ALLOWED (a deal by id, a deal's
- *    associated deals); anything else throws before a request is made;
+ *    associated deals, a deal pipeline's stages); anything else throws before a request is made;
  *  - the token is sent only in the Authorization header of those requests. It is never logged,
  *    never returned, never put in an error message (any echo of it is masked), and never reaches
  *    the browser or the app: this file is server-only, the variable has no NEXT_PUBLIC_ prefix, and
@@ -22,6 +22,8 @@ const TIMEOUT_MS = 10_000;
 const ALLOWED: RegExp[] = [
   /^\/crm\/v3\/objects\/deals\/\d{3,20}$/,
   /^\/crm\/v4\/objects\/deals\/\d{3,20}\/associations\/deals$/,
+  // 1.17.0: one deal pipeline (its stage names), so an application's stage reads as words.
+  /^\/crm\/v3\/pipelines\/deals\/\d{3,20}$/,
 ];
 /** Query parameters a read may carry. */
 const ALLOWED_QUERY = new Set(["properties", "archived", "limit", "after", "associations"]);

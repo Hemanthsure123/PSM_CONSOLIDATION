@@ -170,6 +170,7 @@ async function reviewRepo(repo: ProjectReviewInput["repos"][number], domain: str
     (repo.techs.length ? `Technologies a static scan found in this repository's manifests / imports: ${repo.techs.join(", ")}\n\n` : "") +
     `Repository: ${r.owner}/${r.repo}${r.subPath ? ` (folder ${r.subPath})` : ""} · ${r.files.length} files · primary language ${r.language || "unknown"}${r.forkOf ? ` · fork of ${r.forkOf}` : ""}`;
   const res = await runLlmChain({
+    feature: "project_review",
     label: `domain-review:${label}`,
     chain: chainSpec(),
     system: SYSTEM,

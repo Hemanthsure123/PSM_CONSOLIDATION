@@ -10,6 +10,9 @@ import { SYNC_EVERY_MS, syncPoolIfStale } from "@/lib/mobile/pool/sync";
 import { syncPrepNotifications } from "@/lib/mobile/preps/notify";
 import { syncMeetings } from "@/lib/team/meetings";
 import { resumeRecordings } from "@/lib/team/recordings";
+import { syncRecordingRequests } from "@/lib/team/recording-requests";
+import { hubspotApplicationsTick } from "@/lib/hubspot/applications";
+import { suggestionsTick } from "@/lib/mobile/pool/suggestions";
 
 /**
  * Once a minute: new Mentor assignments, reminders, escalations and job news become pushes (1.11.0:
@@ -23,7 +26,7 @@ import { resumeRecordings } from "@/lib/team/recordings";
  * A sleeping free Render instance doesn't tick; POST /api/automation/tick (the sheet's 5-minute
  * sweep or any cron) wakes it and runs one pass.
  */
-const g = globalThis as unknown as { __mobileTicker?: NodeJS.Timeout };
+const g = globalThis as unknown as { __mobileTicker?: NodeJS.Timeout; __recReqAt?: number };
 const EVERY_MS = 60_000;
 
 const short = (err: unknown) => (err instanceof Error ? err.message.slice(0, 200) : String(err));
@@ -86,6 +89,9 @@ async function academyTick(): Promise<void> {
   } catch (err) {
     if (!isMissingSchema(err)) console.warn("[mobile] Academy digest:", short(err));
   }
+  // 1.17.0: HubSpot's applications (hourly, GET only, in the background) and the 09:30 suggestions.
+  await hubspotApplicationsTick().catch((err) => console.warn("[mobile] HubSpot applications:", short(err)));
+  await suggestionsTick().catch((err) => console.warn("[mobile] suggestions:", short(err)));
 }
 
 /** Meetings (due emails, reminders, Meet recordings) and interrupted call recordings. Skipped until migration 010 exists. */
@@ -93,6 +99,11 @@ async function prepWorkTick(): Promise<void> {
   try {
     await syncMeetings();
     await resumeRecordings();
+    // 1.17.0: given preps / ended Meets without a recording → requests and reminders (every 5 min).
+    if (Date.now() - (g.__recReqAt ?? 0) >= 5 * 60_000) {
+      g.__recReqAt = Date.now();
+      await syncRecordingRequests();
+    }
   } catch (err) {
     if (/relation "app.(meetings|call_recordings)" does not exist/.test(short(err))) return;
     throw err;

@@ -433,6 +433,7 @@ export async function reviewResume(resume: LoadedResume, label: string, jobs: Jo
       .map(([id, j]) => `[${id}] ${j.company} · ${j.role}\nTech stack: ${j.techStack || "(not given)"}\nJob description: ${jds.get(j.key) ?? "(not available)"}`)
       .join("\n\n");
     const res = await runLlmChain({
+      feature: "feedback_document",
       label: "feedback-review",
       chain: feedbackChain(),
       system: SYSTEM,
