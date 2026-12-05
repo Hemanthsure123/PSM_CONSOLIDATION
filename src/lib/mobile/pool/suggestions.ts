@@ -63,7 +63,7 @@ const short = (err: unknown) => (err instanceof Error ? err.message.slice(0, 200
 const sha = (s: string) => createHash("sha1").update(s).digest("hex").slice(0, 32);
 
 const g = globalThis as unknown as {
-  __suggest?: { running: boolean; day: string };
+  __suggest?: { running: boolean; day: string; retryAt?: number };
   __resumeText?: Map<string, { at: number; text: string }>;
 };
 
@@ -387,7 +387,7 @@ async function aiCheck(
 export async function suggestionsTick(now = Date.now()): Promise<void> {
   const s = (g.__suggest ??= { running: false, day: "" });
   const day = istDay(now);
-  if (s.running || s.day === day || istMinutes(now) < RUN_AT_MIN) return;
+  if (s.running || s.day === day || istMinutes(now) < RUN_AT_MIN || now < (s.retryAt ?? 0)) return;
   if (!(await release117SchemaReady().catch(() => false))) return;
   if ((await query("select 1 from app.sync_marks where name = $1", [`suggestions:${day}`])).length) {
     s.day = day;
@@ -396,6 +396,13 @@ export async function suggestionsTick(now = Date.now()): Promise<void> {
   s.running = true;
   void asAutomation("suggestions", () => runSuggestions(day))
     .then(async (r) => {
+      // Every AI check failed (Gemini down, or every key refused): try again in an hour instead of
+      // closing the day on the pool data alone.
+      if (r.aiChecks >= 5 && r.aiOk === 0) {
+        s.retryAt = Date.now() + 60 * 60_000;
+        console.warn(`[suggestions] ${day}: all ${r.aiChecks} AI checks failed; trying again in an hour`);
+        return;
+      }
       s.day = day;
       await query("insert into app.sync_marks (name) values ($1) on conflict (name) do nothing", [`suggestions:${day}`]);
       console.log(
@@ -412,6 +419,8 @@ export interface RunResult {
   requirements: number;
   candidates: number;
   aiChecks: number;
+  /** AI checks that answered. */
+  aiOk: number;
   created: number;
   expired: number;
   pushed: number;
@@ -423,6 +432,7 @@ export async function runSuggestions(day = istDay(), opts: { notify?: boolean } 
     requirements: 0,
     candidates: 0,
     aiChecks: 0,
+    aiOk: 0,
     created: 0,
     expired: 0,
     pushed: 0,
@@ -536,6 +546,7 @@ export async function runSuggestions(day = istDay(), opts: { notify?: boolean } 
       } else if (p.cand.resumeText.length >= 400 && out.aiChecks < MAX_AI_CHECKS) {
         out.aiChecks++;
         const ai = await aiCheck(p.req, p.cand).catch(() => null);
+        if (ai) out.aiOk++;
         if (ai)
           r = {
             pct: ai.pct,
@@ -667,6 +678,7 @@ async function notifySuggestions(
       email,
       kind: "pool_suggestion",
       data: {
+        day,
         count: String(list.length),
         title: list.length === 1 ? "1 suggestion for your candidates" : `${list.length} suggestions for your candidates`,
         body: clip(`${lines.join(" · ")}${list.length > MAX_PUSH_LINES ? ` · +${list.length - MAX_PUSH_LINES} more` : ""}`, 1000),

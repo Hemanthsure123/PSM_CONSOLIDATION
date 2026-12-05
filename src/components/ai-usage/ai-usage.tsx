@@ -132,6 +132,12 @@ export function AiUsage() {
       </div>
       {error ? <Notice tone="danger">{error}</Notice> : null}
       {data && !data.ready ? <Notice tone="warning">Usage is recorded once migration 026 is applied. Today&apos;s paid spend is still tracked.</Notice> : null}
+      {data?.locationProblem ? (
+        <Notice tone="warning">
+          Google refuses Gemini key {data.locationProblem.key} from this server&apos;s location (&quot;User location is not supported&quot;). It is parked and the free keys are
+          used instead. Google&apos;s forum reports this for paid keys called from Singapore servers.
+        </Notice>
+      ) : null}
       {data ? (
         <StatGrid cols={4}>
           <Stat

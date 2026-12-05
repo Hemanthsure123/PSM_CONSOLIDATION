@@ -293,6 +293,7 @@ async function budgetAlerts(spent: number): Promise<void> {
         email: a.email,
         kind: "ai_budget",
         data: {
+          day,
           spentUsd: spent.toFixed(2),
           budgetUsd: budget.toFixed(2),
           percent: String(Math.round(pct)),
@@ -326,6 +327,8 @@ export interface UsageRow {
 
 export interface UsageReport {
   ready: boolean;
+  /** A Gemini key Google refuses from this server's location (last 6 h), e.g. the paid key on Render Singapore. */
+  locationProblem: { key: string; at: string } | null;
   days: number;
   budgetUsd: number;
   paidSpentToday: number;
@@ -336,10 +339,13 @@ export interface UsageReport {
 export async function llmUsageReport(days = 14): Promise<UsageReport> {
   const span = Math.min(90, Math.max(1, Math.round(days)));
   await flushLlmUsage();
+  // Set by the key pool (gemini-keys.ts) when Google refuses a key from this server's location.
+  const loc = (globalThis as unknown as { __geminiLocationProblem?: { key: string; at: number } }).__geminiLocationProblem;
   const base = {
     days: span,
     budgetUsd: paidBudgetUsd(),
     paidSpentToday: paidSpentToday(),
+    locationProblem: loc && Date.now() - loc.at < 6 * 3_600_000 ? { key: loc.key, at: new Date(loc.at).toISOString() } : null,
   };
   if (!databaseConfigured() || !(await release117SchemaReady())) return { ...base, ready: false, rows: [] };
   const from = istDay(Date.now() - (span - 1) * 86_400_000);

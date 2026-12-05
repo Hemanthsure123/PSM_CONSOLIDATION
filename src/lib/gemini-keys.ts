@@ -147,10 +147,38 @@ function isModelUnavailableError(err: unknown): boolean {
  */
 function isKeyDeadError(err: unknown): boolean {
   const m = msgOf(err);
+  if (isLocationError(err)) return true;
   if (/quota/i.test(m)) return false;
   return /API_KEY_INVALID|api key not valid|api key expired|invalid api key|PERMISSION_DENIED|API keys are not supported|CONSUMER_INVALID|invalid authentication credentials|UNAUTHENTICATED|\[401|billing/i.test(
     m,
   );
+}
+
+/**
+ * 1.17.0: "User location is not supported for the API use" — Google refuses this key from this server's
+ * location (seen for the paid key from Render Singapore on 2026-12-05 while the free keys work). The key
+ * is parked like a dead key, so the chain moves on to the next key instead of failing the call.
+ */
+function isLocationError(err: unknown): boolean {
+  return /location is not supported/i.test(msgOf(err));
+}
+
+const gLoc = globalThis as unknown as { __geminiLocationProblem?: { key: string; at: number } };
+
+/** Remembers (and logs once) that a key can't be used from here. */
+function noteLocation(state: KeyState, err: unknown): void {
+  if (!isLocationError(err)) return;
+  const label = `…${state.key.slice(-4)}`;
+  if (gLoc.__geminiLocationProblem?.key !== label) {
+    console.warn(`[gemini] key ${label}${state.paid ? " (paid)" : ""} is refused from this server's location ("User location is not supported"); parked for 6 h, other keys used.`);
+  }
+  gLoc.__geminiLocationProblem = { key: label, at: Date.now() };
+}
+
+/** For the AI usage screen: a key Google refuses from this server's location in the last 6 hours. */
+export function geminiLocationProblem(): { key: string; at: string } | null {
+  const p = gLoc.__geminiLocationProblem;
+  return p && Date.now() - p.at < DAILY_COOLDOWN_MS ? { key: p.key, at: new Date(p.at).toISOString() } : null;
 }
 
 function isRetryable(err: unknown): boolean {
@@ -267,6 +295,7 @@ export async function geminiGenerateJson(parts: Parts, opts: GeminiGenOptions = 
       } catch (err) {
         opts.onError?.({ model: modelName, key: `…${state.key.slice(-4)}`, message: msgOf(err).slice(0, 300) });
         if (isKeyDeadError(err)) {
+          noteLocation(state, err);
           state.cooldownUntil = Date.now() + DAILY_COOLDOWN_MS;
           break; // this key is unusable — move to the next key
         }
@@ -364,6 +393,7 @@ export async function geminiJsonForModel(parts: Parts, model: string, opts: Gemi
       details.push(`${label}: ${msg}`);
       opts.onError?.({ model, key: label, message: msg });
       if (isKeyDeadError(err)) {
+        noteLocation(state, err);
         state.cooldownUntil = Date.now() + DAILY_COOLDOWN_MS;
         continue;
       }
