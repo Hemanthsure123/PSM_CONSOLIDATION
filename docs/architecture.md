@@ -462,13 +462,54 @@ These matter for deployment:
   - Revisit the `max: 5` pool size when running several server instances.
   - Supabase's pooler caps total connections per plan.
 
-### 7.5 Self-tests
+### 7.5 Self-tests and CI
+
+`npm test` runs every `scripts/*-selftest.ts` (each in its own process, a few at a time, 180 s limit each) and
+fails when any fails. They test pure logic on made-up data: no secret, database or network is needed. CI
+(`.github/workflows/ci.yml`) runs `npm ci`, the typecheck, `npm test` and the production build on every push
+and pull request to `main`, on the Docker image's Node version. Run one test alone with `npm test -- pool`.
 
 ```
-npx tsx scripts/pool-selftest.ts             # sheets → records, standing rules, CSV detection, matching, priority, gates, review grounding
-npx tsx scripts/resume-sections-selftest.ts  # Skills / Summary removal, mandatory check on evidence only
-npx tsx scripts/screening-ledger-selftest.ts # screening history rows / totals, company decisions, accuracy metrics, evidence bonus, ranking policy
+npm test                                      # all of them (38, about 45 s)
+npx tsx scripts/pool-selftest.ts              # sheets → records, standing rules, CSV detection, matching, priority, gates, review grounding
+npx tsx scripts/screening-ledger-selftest.ts  # screening history rows / totals, company decisions, accuracy metrics, evidence bonus, ranking policy
+npx tsx scripts/golden-eval-selftest.ts       # eval statistics (AUC vs brute force), the regression gate, the production ranking
 ```
+
+### 7.6 Screening regression gate (golden set)
+
+Any change to the screening prompt, the model or the ranking is run against a frozen, labelled set
+before it ships: `npm run eval:golden -- --label "what changed"`.
+
+- **The set** (golden-v1, 2026-12-07): 198 résumés from 20 November jobs, 6 sent and 4 not sent per job.
+  - Labels: the company's decision (58 advanced, 62 not) and a reference read (fit 1–5; every must-have shown in work).
+  - It holds real résumés, so it lives outside this public repo, in `Downloads/psm-evals/golden`.
+  - The builder is `psm-evals/scripts/10_golden.py`, and `--check` verifies every file's checksum.
+- **The run** calls the production pipeline: `screenDomainCandidate`, then `rankCandidates`
+  (`src/lib/domain-ranking.ts`, the same function `buildDomainReport` uses).
+  - Every résumé is scored by one pinned model: the judge chain's first, or `--chain`.
+  - It is hermetic: the database URLs are dropped, so nothing is cached, recorded or metered.
+  - `--resume <run>` finishes a run that hit a model's rate limit, without paying twice.
+- **The gate** is `src/lib/evals/golden-metrics.ts`, with thresholds in `evals/golden-thresholds.json`. Metrics:
+  - AUC vs reference fit ≥ 4 and vs company advance, both within job;
+  - Spearman ρ;
+  - κ of "meets mandatory";
+  - shortlist precision and recall, and the share of weak picks;
+  - failure rate, fallback share, cost and time per résumé;
+  - calibration, which must be monotonic.
+
+  A metric fails in either case:
+  - it breaks its absolute limit;
+  - it is worse than the accepted baseline by more than its tolerance, and the paired bootstrap's 90% interval (seeded, so it is reproducible) puts the whole change on the bad side.
+
+  A run that passes can become the baseline (`--accept`, or `--accept-stored <run>` after review).
+- **Baseline** (2026-12-07, gemini-2.5-flash, 198/198): AUC vs fit ≥ 4 0.82, AUC vs company 0.71, ρ 0.68,
+  κ mandatory 0.33, precision 0.72, recall 0.55, weak picks 4%, $0.001 and 1.6 s per résumé, calibration
+  2.3 → 3.0 → 3.7 → 4.0 mean fit across the 0–54 / 55–69 / 70–84 / 85–100 bands.
+- **Noise:** an unchanged re-run passes the gate. Scores agree closely: test-retest ρ 0.94, mean change 4 points.
+  - But between two identical runs, 15% of shortlist verdicts and 21% of "meets mandatory" verdicts flip.
+  - The cause: the judge runs at temperature 0.15 with the model's thinking on.
+  - This is the first change to put through the gate.
 
 ## 8. Known limits
 

@@ -5,7 +5,8 @@ import { buildDomainReportHtml, type DomainCardInput } from "@/lib/domain-report
 import { storePdf } from "@/lib/report-storage";
 import { buildJdTechSpec, checkGithubAccess, describeJdTechSpec } from "@/lib/github-analysis";
 import { mapWithConcurrency } from "@/lib/rate-limit";
-import { GITHUB_BATCH_SIZE, MIN_DOMAIN_SCORE, combinedScore, compareShortlist, gateFailure, githubEvidenceScore, priorityGroup, shortlistBar } from "@/lib/domain-scoring";
+import { GITHUB_BATCH_SIZE, combinedScore, githubEvidenceScore } from "@/lib/domain-scoring";
+import { rankCandidates, rankedOutcomes } from "@/lib/domain-ranking";
 import { candidateKeywordSignals, candidateSignals } from "@/lib/domain-signals";
 import { isAssessed } from "@/lib/pool/match";
 import type { InternalStanding } from "@/lib/pool/types";
@@ -128,32 +129,11 @@ export async function buildDomainReport(
     minPresentation,
   };
 
-  // Domain-fit floor first, then the STRICT gates — a candidate must clear every
-  // enabled one and is dropped at the first it fails. Track how many each gate
-  // removes so the UI can explain the funnel, and keep the reason per candidate
-  // for the all-candidates view.
-  const excluded = { mandatory: 0, leetcode: 0, dsa: 0, commits: 0, experience: 0, presentation: 0 };
-  const rejectionReason = (c: DomainCandidate): string => {
-    const bar = shortlistBar(c, internalFirst);
-    if (c.domainScore < bar) {
-      return isAssessed(c.internal) && internalFirst
-        ? `Domain fit ${c.domainScore} is below the ${bar} bar for internally assessed candidates`
-        : `Domain fit ${c.domainScore} is below the ${MIN_DOMAIN_SCORE} bar`;
-    }
-    const failed = gateFailure(c, gates);
-    if (!failed) return "";
-    excluded[failed.gate]++;
-    return failed.reason;
-  };
-  const judged = candidates.map((c) => ({ c, reason: rejectionReason(c) }));
-
-  // Internally assessed people first (eligible pool): priority group, then their internal
-  // stage, then the combined score — resume domain fit plus the live GitHub signal and,
-  // when graded, DSA and the resume's presentation polish.
-  const byRank = (a: DomainCandidate, b: DomainCandidate) => compareShortlist(a, b, useGithub, checkPresentation, useDsa, internalFirst);
-  const matches = judged.filter((j) => !j.reason).map((j) => j.c).sort(byRank);
+  // Domain-fit floor, the strict gates and the order (src/lib/domain-ranking.ts — shared with the golden-set eval).
+  const rankOpts = { gates, useGithub, checkPresentation, useDsa, internalFirst, limitToTopN, topN };
+  const rankResult = rankCandidates(candidates, rankOpts);
+  const { matches, ranked, excluded } = rankResult;
   const considered = matches.length;
-  const ranked = limitToTopN ? matches.slice(0, Math.max(1, topN)) : matches;
 
   // GitHub shown on a card only when it counted: an account that clearly belongs to someone else doesn't.
   const ghShown = (c: DomainCandidate) => useGithub && c.githubIdentity !== "mismatch";
@@ -211,21 +191,7 @@ export async function buildDomainReport(
   //   2. with a top-N limit, those who cleared every gate but ranked below it —
   //      their rank continues (N+1, N+2 …);
   //   3. everyone a gate or the domain-fit bar dropped — strongest first, with the reason.
-  const outcomes: DomainCandidateOutcome[] = ranked.map((c, i) => ({ ...c, rank: i + 1, shortlisted: true, outcomeReason: "", priority: priorityGroup(c, internalFirst) ?? 0 }));
-  if (limitToTopN) {
-    matches.slice(ranked.length).forEach((c, i) => {
-      const rank = ranked.length + i + 1;
-      outcomes.push({
-        ...c,
-        rank,
-        shortlisted: false,
-        outcomeReason: `Cleared every gate — ranked #${rank} of ${considered}, outside the top ${ranked.length}`,
-        priority: priorityGroup(c, internalFirst) ?? 0,
-      });
-    });
-  }
-  const dropped = judged.filter((j) => j.reason).sort((a, b) => byRank(a.c, b.c));
-  for (const { c, reason } of dropped) outcomes.push({ ...c, rank: 0, shortlisted: false, outcomeReason: reason, priority: 0 });
+  const outcomes: DomainCandidateOutcome[] = rankedOutcomes(rankResult, rankOpts);
   // The rank score and, line by line, why each candidate is where they are (the CSV's Signals).
   const signalCtx = {
     useGithub,

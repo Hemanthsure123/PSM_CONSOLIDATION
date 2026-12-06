@@ -1,0 +1,22 @@
+{
+  "$comment": "Regression gate for scripts/eval-golden.ts (src/lib/evals/golden-metrics.ts). maxDrop: the largest worsening vs the accepted baseline that is tolerated (a bigger one fails only when the paired bootstrap's 90% interval says it is real). limits: absolute floors (higher-is-better) / ceilings (lower-is-better) every run must meet. Set from the first accepted baseline (2026-12-07); tighten as the screening improves.",
+  "maxDrop": {
+    "aucRefFit": 0.03,
+    "spearmanRefFit": 0.03,
+    "aucCompany": 0.05,
+    "kappaMandatory": 0.05,
+    "precision": 0.05,
+    "recall": 0.05,
+    "weakPickShare": 0.03,
+    "failRate": 0.02,
+    "fallbackShare": 0.05,
+    "costPerResume": 0.002
+  },
+  "limits": {
+    "aucRefFit": 0.7,
+    "spearmanRefFit": 0.55,
+    "failRate": 0.05,
+    "fallbackShare": 0.05
+  },
+  "calibration": true
+}

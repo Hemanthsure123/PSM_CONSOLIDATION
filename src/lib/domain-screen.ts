@@ -1,6 +1,6 @@
 import "server-only";
 import type { CallUsage } from "@/lib/llm/run-usage";
-import { fetchResume, type ResumeBytes } from "@/lib/resume";
+import { fetchResume, type ResumeBytes, type ResumeFetch } from "@/lib/resume";
 import { contentFromBytes, looksLikeResume, transcribeDocument, visionTiers, DOC_LABEL, type Transcript } from "@/lib/resume-content";
 import { parsePdf } from "@/lib/pdf-text";
 import { OCR_READER_VERSION, readResumeCache, sha256, writeResumeCache } from "@/lib/resume-cache";
@@ -90,6 +90,8 @@ export interface DomainScreenOptions {
   remarks?: string;
   /** What the company's decisions on earlier batches showed ("" = none; domain-batches.ts). */
   companyLearning?: string;
+  /** Where the résumé bytes come from (default: the sheet link via Drive / HTTP). The golden-set eval reads frozen copies. */
+  fetchResume?: (url: string) => Promise<ResumeFetch>;
 }
 
 /** Where one candidate's screening time went (stored per candidate; summarised per job). */
@@ -298,7 +300,7 @@ export async function screenDomainCandidate(row: DomainCandidateRow, opts: Domai
   try {
     // 1. Download — a passing failure is retried; a missing / unshared file is final.
     let t = performance.now();
-    const fetched = await fetchResume(row.resumeUrl);
+    const fetched = await (opts.fetchResume ?? fetchResume)(row.resumeUrl);
     m.downloadMs = since(t);
     if (!fetched.ok) {
       return fetched.transient

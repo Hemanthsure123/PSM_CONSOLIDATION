@@ -13,6 +13,7 @@
  *  - cost and time per résumé (H4/H5).
  * No names or phone numbers go in or out: rows carry scores and decisions only.
  */
+import { groupedAuc as groupedAucByRanks } from "@/lib/evals/stats";
 
 export interface EvalResultRow {
   runId: string;
@@ -121,24 +122,8 @@ function rate(k: number, n: number, target: number, targetText: string, higherIs
 
 /** Within-group AUC: P(score of a positive > score of a negative), ties count half. */
 export function groupedAuc(items: { group: string; score: number | null; positive: boolean }[]): { auc: number | null; pairs: number } {
-  const groups = new Map<string, { pos: number[]; neg: number[] }>();
-  for (const it of items) {
-    if (it.score === null || !Number.isFinite(it.score)) continue;
-    const g = groups.get(it.group) ?? { pos: [], neg: [] };
-    (it.positive ? g.pos : g.neg).push(it.score);
-    groups.set(it.group, g);
-  }
-  let wins = 0;
-  let pairs = 0;
-  for (const { pos, neg } of groups.values()) {
-    for (const p of pos) {
-      for (const n of neg) {
-        pairs++;
-        wins += p > n ? 1 : p === n ? 0.5 : 0;
-      }
-    }
-  }
-  return { auc: pairs ? wins / pairs : null, pairs };
+  // Rank sums per group (src/lib/evals/stats.ts): O(n log n) instead of every positive × negative pair, same value.
+  return groupedAucByRanks(items);
 }
 
 const aucMetric = (r: { auc: number | null; pairs: number }): Metric => ({
