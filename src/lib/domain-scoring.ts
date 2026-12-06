@@ -31,9 +31,18 @@ interface PriorityCandidate {
   internal?: InternalStanding | null;
 }
 
-/** The domain-fit score this candidate must reach: 40 when internally assessed, 55 otherwise. */
-export function shortlistBar(c: PriorityCandidate): number {
-  return isAssessed(c.internal) ? ASSESSED_MIN_DOMAIN_SCORE : MIN_DOMAIN_SCORE;
+/**
+ * Ranking policy. "Internal first" (the sheet automation, and the panel when ticked) puts internally
+ * assessed people ahead and lets an average resume (40-54) through for them. Off ("best résumé
+ * first", the Domain panel's default since 2026-12-06): one bar (55) for everyone and one order by
+ * the evidence-based rank score, with internal standing shown for information only — the 2026-12-06
+ * evals found internal standing didn't predict which profiles companies advance (odds ratio 0.84),
+ * while what the résumé proves did.
+ */
+
+/** The domain-fit score this candidate must reach: 40 when internally assessed (internal first), 55 otherwise. */
+export function shortlistBar(c: PriorityCandidate, internalFirst = true): number {
+  return internalFirst && isAssessed(c.internal) ? ASSESSED_MIN_DOMAIN_SCORE : MIN_DOMAIN_SCORE;
 }
 
 /**
@@ -43,19 +52,25 @@ export function shortlistBar(c: PriorityCandidate): number {
  *  3 — external (or assessed but not eligible), good resume (55+);
  *  null — below their bar.
  */
-export function priorityGroup(c: PriorityCandidate): 1 | 2 | 3 | null {
+export function priorityGroup(c: PriorityCandidate, internalFirst = true): 1 | 2 | 3 | null {
   if (isAssessed(c.internal)) {
     if (c.domainScore >= MIN_DOMAIN_SCORE) return 1;
-    return c.domainScore >= ASSESSED_MIN_DOMAIN_SCORE ? 2 : null;
+    return internalFirst && c.domainScore >= ASSESSED_MIN_DOMAIN_SCORE ? 2 : null;
   }
   return c.domainScore >= MIN_DOMAIN_SCORE ? 3 : null;
 }
 
 /**
  * The shortlist order: priority group; inside groups 1 and 2 the internal stage (TR-2 →
- * TR-1 → assessment); then the run's combined score; then the internal score.
+ * TR-1 → assessment); then the run's combined score; then the internal score. Best résumé first
+ * (internalFirst off): over the bar first, then the combined score; the internal score only breaks ties.
  */
-export function comparePriority<T extends PriorityCandidate>(a: T, b: T, score: (c: T) => number): number {
+export function comparePriority<T extends PriorityCandidate>(a: T, b: T, score: (c: T) => number, internalFirst = true): number {
+  const internalScore = (c: T) => (isAssessed(c.internal) ? c.internal.score : 0);
+  if (!internalFirst) {
+    const over = (c: T) => (c.domainScore >= MIN_DOMAIN_SCORE ? 0 : 1);
+    return over(a) - over(b) || score(b) - score(a) || internalScore(b) - internalScore(a);
+  }
   const group = (c: T) => priorityGroup(c) ?? 4;
   const tier = (c: T) => (isAssessed(c.internal) ? c.internal.tier : 9);
   return (
@@ -113,12 +128,13 @@ export function planGithubInspection<T extends InspectionCandidate>(
   candidates: T[],
   scope: GithubScope,
   alreadyInspected: number,
+  internalFirst = true,
 ): { pool: T[]; overCap: T[]; belowBar: T[] } {
   const waiting = candidates.filter((c) => c.githubStatus === "not-inspected" && (c.githubProfile || c.githubRepos.length));
-  // Shortlist order: assessed people first (by stage), then by fit.
-  const byFit = (a: T, b: T) => comparePriority(a, b, (c) => c.domainScore);
-  const fit = waiting.filter((c) => c.domainScore >= shortlistBar(c)).sort(byFit);
-  const below = waiting.filter((c) => c.domainScore < shortlistBar(c)).sort(byFit);
+  // Shortlist order: assessed people first (by stage) when internal first, then by fit.
+  const byFit = (a: T, b: T) => comparePriority(a, b, (c) => c.domainScore, internalFirst);
+  const fit = waiting.filter((c) => c.domainScore >= shortlistBar(c, internalFirst)).sort(byFit);
+  const below = waiting.filter((c) => c.domainScore < shortlistBar(c, internalFirst)).sort(byFit);
   if (scope === "all") return { pool: [...fit, ...below], overCap: [], belowBar: [] };
   const room = Math.max(0, GITHUB_INSPECT_CAP - alreadyInspected);
   return { pool: fit.slice(0, room), overCap: fit.slice(room), belowBar: below };
@@ -156,13 +172,13 @@ export function githubTechsNotOnResume(c: GithubSignalCandidate): string[] {
  * candidate did the work but didn't put it on the resume. A signal for a human look;
  * it never changes the shortlist on its own.
  */
-export function githubStrengthNotOnResume(c: GithubSignalCandidate): boolean {
+export function githubStrengthNotOnResume(c: GithubSignalCandidate, internalFirst = true): boolean {
   return (
     c.githubStatus === "checked" &&
     c.githubIdentity !== "mismatch" &&
     c.githubScore >= GITHUB_STRONG_SCORE &&
     c.githubMatches > 0 &&
-    c.domainScore < shortlistBar(c)
+    c.domainScore < shortlistBar(c, internalFirst)
   );
 }
 
@@ -298,6 +314,8 @@ export function presentationBonus(presentationScore: number, checkPresentation: 
 /** What combinedScore is made of — for the CSV's Signals and Rank Score. */
 export interface RankParts {
   fit: number;
+  /** Work evidence companies advance on: a domain internship / job, two or more domain projects. */
+  evidence: number;
   github: number;
   dsa: number;
   presentation: number;
@@ -311,23 +329,46 @@ type RankedCandidate = {
   dsa?: { score: number };
   projectReview?: { status: string; score: number } | null;
   githubIdentity?: "match" | "mismatch" | "unknown";
+  hasDomainExperience?: boolean;
+  domainProofs?: { source: string }[];
 };
+
+/** Rank points for a domain internship / job the résumé quotes (evidence-checked). */
+export const EXPERIENCE_POINTS = 6;
+/** Rank points for two or more domain projects the résumé quotes. */
+export const PROJECTS_POINTS = 3;
+
+/**
+ * Points for the kinds of work evidence companies advanced on in the 2026-12-06 evals (765 sends with
+ * company decisions): a relevant internship or job (odds ratio 2.4) and relevant projects (2.3). Only
+ * QUOTED evidence that held up against the résumé counts (domainProofs), and the model must also say
+ * the internship / job is domain-relevant. It spreads the crowded 85-100 band, where the domain score
+ * alone could not tell good from best.
+ */
+export function evidenceBonus(c: Pick<RankedCandidate, "hasDomainExperience" | "domainProofs">): number {
+  const proofs = c.domainProofs ?? [];
+  let points = 0;
+  if (c.hasDomainExperience && proofs.some((p) => p.source === "experience")) points += EXPERIENCE_POINTS;
+  if (proofs.filter((p) => p.source === "project").length >= 2) points += PROJECTS_POINTS;
+  return points;
+}
 
 export function rankParts(c: RankedCandidate, useGithub: boolean, checkPresentation = false, useDsa = false): RankParts {
   const parts = {
     fit: c.domainScore,
+    evidence: evidenceBonus(c),
     github: githubBonus(githubEvidenceScore(c), useGithub),
     dsa: dsaBonus(c.dsa?.score, useDsa),
     presentation: presentationBonus(c.presentationScore ?? 0, checkPresentation),
   };
-  return { ...parts, total: parts.fit + parts.github + parts.dsa + parts.presentation };
+  return { ...parts, total: parts.fit + parts.evidence + parts.github + parts.dsa + parts.presentation };
 }
 
 /**
- * Final rank score: resume domain fit + the (optional) GitHub / DSA / presentation
- * bonuses. DSA (up to +15, dsa-scoring.ts) sits between GitHub (+20) and presentation
- * (+10): with the DSA toggle on, a strong Codeforces / CodeChef / LeetCode record lifts
- * a candidate among comparable domain fits.
+ * Final rank score: resume domain fit + work evidence (up to +9) + the (optional) GitHub / DSA /
+ * presentation bonuses. DSA (up to +15, dsa-scoring.ts) sits between GitHub (+20) and presentation
+ * (+10): with the DSA toggle on, a strong Codeforces / CodeChef / LeetCode record lifts a candidate
+ * among comparable domain fits.
  */
 export function combinedScore(c: RankedCandidate, useGithub: boolean, checkPresentation = false, useDsa = false): number {
   return rankParts(c, useGithub, checkPresentation, useDsa).total;
@@ -344,9 +385,10 @@ export function compareShortlist<T extends RankedCandidate & { internal?: Intern
   useGithub: boolean,
   checkPresentation = false,
   useDsa = false,
+  internalFirst = true,
 ): number {
   return (
-    comparePriority(a, b, (c) => combinedScore(c, useGithub, checkPresentation, useDsa)) ||
+    comparePriority(a, b, (c) => combinedScore(c, useGithub, checkPresentation, useDsa), internalFirst) ||
     b.domainScore - a.domainScore ||
     githubEvidenceScore(b) - githubEvidenceScore(a) ||
     (b.dsa?.score ?? 0) - (a.dsa?.score ?? 0) ||

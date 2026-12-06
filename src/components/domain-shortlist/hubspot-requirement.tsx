@@ -15,6 +15,8 @@ import type { HubspotRequirementDto } from "@/lib/hubspot/requirements";
 interface Props {
   current: DomainFields;
   onApply: (next: DomainFields) => void;
+  /** The requirement applied: its company, role, CRPs key and job id (for the screening history). */
+  onPick?: (req: { key: string; company: string; role: string; jobId: string }) => void;
   disabled?: boolean;
 }
 
@@ -58,7 +60,7 @@ function addBlock(text: string, block: string): string {
  * mandatory technologies go to Mandatory skills, optional ones and remarks to What defines it. Undo
  * puts the fields back. The server reads HubSpot with GET only; the browser never sees its key.
  */
-export function HubspotRequirement({ current, onApply, disabled }: Props) {
+export function HubspotRequirement({ current, onApply, onPick, disabled }: Props) {
   const [open, setOpen] = React.useState(false);
   const [q, setQ] = React.useState("");
   const [items, setItems] = React.useState<Item[] | null>(null);
@@ -122,6 +124,7 @@ export function HubspotRequirement({ current, onApply, disabled }: Props) {
     const mandatoryFit = fit(mandatory, MANDATORY_MAX, /,/g);
     setClipped(briefFit !== definesIt || mandatoryFit !== mandatory);
     onApply({ domainName: current.domainName.trim() ? current.domainName : picked.role || picked.company, definesIt: briefFit, mandatory: mandatoryFit });
+    onPick?.({ key: picked.key, company: picked.company, role: picked.role, jobId: picked.jobId });
   };
 
   const anyTicked = Object.values(use).some(Boolean);

@@ -75,6 +75,46 @@ export function geminiCost(model: string, use: TokenUse, at = Date.now()): numbe
   return (fresh * inRate + use.cached * p.cached + (use.output + use.thinking) * outRate) / 1_000_000;
 }
 
+/**
+ * OpenAI and Mistral list prices, USD per 1M tokens (read 2026-12-06: openai.com/api/pricing,
+ * docs.mistral.ai). Our OpenAI / Mistral keys are free allowances, so these are "what it would cost"
+ * (the AI usage view's list cost), never money spent. Unknown models fall back by family.
+ */
+const CHAT_TABLE: Array<[RegExp, Price]> = [
+  [/^gpt-5\.5/, { input: 5, output: 30, cached: 0.5 }],
+  [/^gpt-5\.4-mini/, { input: 0.75, output: 4.5, cached: 0.075 }],
+  [/^gpt-5\.4-nano/, { input: 0.2, output: 1.25, cached: 0.02 }],
+  [/^gpt-5\.4/, { input: 2.5, output: 15, cached: 0.25 }],
+  [/^(gpt-|o\d).*mini/, { input: 0.75, output: 4.5, cached: 0.075 }],
+  [/^gpt-/, { input: 5, output: 30, cached: 0.5 }],
+  [/^ministral-8b/, { input: 0.15, output: 0.15, cached: 0.015 }],
+  [/^ministral-14b/, { input: 0.2, output: 0.2, cached: 0.02 }],
+  [/^ministral-3b/, { input: 0.1, output: 0.1, cached: 0.01 }],
+  [/^mistral-small/, { input: 0.1, output: 0.3, cached: 0.01 }],
+  [/^mistral-medium/, { input: 0.4, output: 2, cached: 0.04 }],
+  [/^mistral-large/, { input: 2, output: 6, cached: 0.2 }],
+];
+
+export function chatPrice(model: string): Price {
+  const m = model.toLowerCase();
+  for (const [re, price] of CHAT_TABLE) if (re.test(m)) return price;
+  return { input: 1, output: 4, cached: 0.1 };
+}
+
+/** One call's cost split into input and output (output includes thinking), USD at list price. */
+export function costSplit(provider: string, model: string, use: TokenUse, at = Date.now()): { input: number; output: number } {
+  const gemini = provider === "gemini";
+  const p = gemini ? geminiPrice(model, at) : chatPrice(model);
+  const long = gemini && use.input > 200_000;
+  const inRate = long && p.longInput ? p.longInput : p.input;
+  const outRate = long && p.longOutput ? p.longOutput : p.output;
+  const fresh = Math.max(0, use.input - use.cached);
+  return {
+    input: (fresh * inRate + use.cached * p.cached) / 1_000_000,
+    output: ((use.output + use.thinking) * outRate) / 1_000_000,
+  };
+}
+
 /** Pro-class models cost several times Flash; the paid key serves them only when a feature asks. */
 export function isProModel(model: string): boolean {
   return /pro/i.test(model) && !/flash/i.test(model);

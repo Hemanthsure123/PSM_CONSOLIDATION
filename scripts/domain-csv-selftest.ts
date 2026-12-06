@@ -328,8 +328,8 @@ const input = (o: Partial<DomainCsvInput> & Pick<DomainCsvInput, "result">): Dom
   const base = domainCsv(input({ result: plain }));
   ok(
     "fixed columns first, in the requested order",
-    base.headers.slice(0, 9).join("|") === "Rank|Name|Status|Not Shortlisted Because|Priority|Rank Score|Domain|Domain Score|Resume Core Skills",
-    base.headers.slice(0, 9),
+    base.headers.slice(0, 10).join("|") === "Rank|Phone|Name|Status|Not Shortlisted Because|Priority|Rank Score|Domain|Domain Score|Resume Core Skills",
+    base.headers.slice(0, 10),
   );
   ok("no DSA columns when DSA wasn't screened", !base.headers.some((h) => h.startsWith("DSA") || h.includes("LeetCode") || h.includes("Codeforces")), base.headers);
   ok("no GitHub columns when GitHub wasn't inspected", !base.headers.some((h) => h.includes("GitHub")), base.headers);
@@ -341,7 +341,30 @@ const input = (o: Partial<DomainCsvInput> & Pick<DomainCsvInput, "result">): Dom
     ["Has Domain Experience", "Domain Experience", "Resume", "Matched In Pool By", "Internal Standing", "Assigned Mentor", "Internal Stage", "Internal Product", "Signals"].every((h) => base.headers.includes(h)),
   );
   ok("Assigned Mentor right after Internal Standing (blank when not looked up)", base.headers[base.headers.indexOf("Internal Standing") + 1] === "Assigned Mentor" && base.rows.every((r) => r["Assigned Mentor"] === ""), base.headers);
-  ok("complete CSV adds the audit columns last", base.headers.slice(-3).join("|") === "Scored By|Phone|User ID", base.headers.slice(-3));
+  ok("complete CSV adds the audit columns last", base.headers.slice(-2).join("|") === "Scored By|User ID", base.headers.slice(-2));
+  ok("the phone is never repeated at the end", base.headers.filter((h) => h === "Phone").length === 1, base.headers);
+
+  // 2026-12-06: phone by default, names only when asked for, the new optional columns.
+  const noNames = domainCsv(input({ result: plain, includeNames: false }));
+  ok("names left out when asked: no Name column, no Name cell", !noNames.headers.includes("Name") && noNames.rows.every((r) => !("Name" in r)), noNames.headers.slice(0, 4));
+  ok("phone right after the rank, names off", noNames.headers.slice(0, 3).join("|") === "Rank|Phone|Status", noNames.headers.slice(0, 3));
+  const extra = domainCsv(
+    input({
+      result: plain,
+      pastInterviewsOf: (r) => (r.name === "Asha" ? "Calix — BA (2026-11-12): TR Round 1 Rejected" : ""),
+      sentEarlierOf: (r) => (r.name === "Bala" ? "Batch 1 — company rejected the resume" : ""),
+      secondLookOf: (c) => (c.name === "Bala" ? "Just below the cut" : ""),
+      usageOf: (r) => (r.name === "Asha" ? { calls: 1, failures: 0, inputTokens: 5000, cachedTokens: 0, outputTokens: 400, thinkingTokens: 100, inputCostUsd: 0.00375, outputCostUsd: 0.001875, costUsd: 0.005625, ms: 8400, models: ["gemini/x"] } : null),
+    }),
+  );
+  const iPast = extra.headers.indexOf("Past Interview Details");
+  ok("Past Interview Details right after Internal Product, then Sent In Earlier Batch", iPast === extra.headers.indexOf("Internal Product") + 1 && extra.headers[iPast + 1] === "Sent In Earlier Batch", extra.headers);
+  ok("past interviews and earlier batch cells", extra.rows[0]["Past Interview Details"].startsWith("Calix") && extra.rows[1]["Sent In Earlier Batch"].startsWith("Batch 1"), extra.rows.map((r) => r["Sent In Earlier Batch"]));
+  ok("Cross-check Suggestion right after the reason, only for the left out", extra.headers[extra.headers.indexOf("Not Shortlisted Because") + 1] === "Cross-check Suggestion" && extra.rows[0]["Cross-check Suggestion"] === "" && extra.rows[1]["Cross-check Suggestion"] === "Just below the cut", extra.rows.map((r) => r["Cross-check Suggestion"]));
+  ok("usage columns last in the complete CSV", extra.headers.slice(-4).join("|") === "Tokens In|Tokens Out|LLM Cost (USD)|Screening Time (s)", extra.headers.slice(-4));
+  ok("usage cells: tokens out include reasoning, seconds with one decimal", extra.rows[0]["Tokens Out"] === "500" && extra.rows[0]["LLM Cost (USD)"] === (0.005625).toFixed(5) && extra.rows[0]["Screening Time (s)"] === "8.4" && extra.rows[1]["Tokens In"] === undefined, extra.rows[0]);
+  const extraShort = domainCsv(input({ result: plain, kind: "shortlisted", secondLookOf: () => "x", usageOf: () => null }));
+  ok("shortlisted CSV: no cross-check or usage columns", !extraShort.headers.includes("Cross-check Suggestion") && !extraShort.headers.includes("Tokens In"), extraShort.headers);
   ok("headers are unique", new Set(base.headers).size === base.headers.length);
   ok("Signals are bullet lines", base.rows[0].Signals === "• Shortlisted at rank 1 of 1\n• Domain fit 82/100", base.rows[0].Signals);
   const withUsed = domainCsv(input({ result: { ...plain, candidates: plain.candidates.map((c, i) => (i === 0 ? { ...c, signalsUsed: "Resume, GitHub" } : c)) } })).rows[0];
@@ -374,7 +397,7 @@ const input = (o: Partial<DomainCsvInput> & Pick<DomainCsvInput, "result">): Dom
     "CodeChef URL",
     "DSA Notes",
   ];
-  ok("DSA screened: the DSA block, in order, right after core skills", dsaRun.headers.slice(9, 9 + dsaHeaders.length).join("|") === dsaHeaders.join("|"), dsaRun.headers.slice(9, 28));
+  ok("DSA screened: the DSA block, in order, right after core skills", dsaRun.headers.slice(10, 10 + dsaHeaders.length).join("|") === dsaHeaders.join("|"), dsaRun.headers.slice(10, 29));
   ok("DSA cells: measured values, blank for unlinked platforms", dsaRun.rows[0]["Codeforces Rating"] === "1600" && dsaRun.rows[0]["LeetCode Solved"] === "", dsaRun.rows[0]);
   ok("DSA notes say when nothing else is linked", dsaRun.rows[0]["DSA Notes"] === "", dsaRun.rows[0]["DSA Notes"]);
 

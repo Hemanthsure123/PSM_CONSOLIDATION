@@ -18,7 +18,7 @@ import { academySchemaReady } from "@/lib/mobile/pool/schema";
  *  - A MENTOR newly set to a roster mentor pushes pool_assigned to them (after the write; the first
  *    sync after migration 020 is a baseline, see notify.ts).
  *  - One write at a time (transaction-level advisory lock: the app's pooler is transaction mode);
- *    each run is logged in app.pool_syncs.
+ *    each run is logged in app.pool_syncs (a run of unchanged syncs as one row, see log()).
  *  - Safety: a read that returns no rows at all while the table has many, or no mentored rows while
  *    many were mentored, is treated as a broken read (renamed column, emptied tab) and changes nothing.
  */
@@ -49,16 +49,22 @@ const hashOf = (r: PoolSheetRow) =>
     .update(JSON.stringify([r.name, r.email, r.phone, r.yog, r.location, r.college, r.course, r.specialization, r.techStack, r.track, r.mentor, r.sheetRow]))
     .digest("hex");
 
-/** When the pool was last synced successfully (null: never). */
+/**
+ * When the pool was last synced successfully (null: never). The newest succeeded run by started_at
+ * (pool_syncs_started_idx, a backward index scan that stops at the first hit) instead of max() over
+ * every row: runs are logged in start order, and a run of unchanged syncs is one row that moves to the
+ * latest of them (see log below), so the newest succeeded row has the latest finished_at.
+ */
 export async function lastPoolSync(): Promise<Date | null> {
-  const rows = await query<{ at: Date }>("select max(finished_at) at from app.pool_syncs where status = 'succeeded'");
+  const rows = await query<{ at: Date }>("select finished_at at from app.pool_syncs where status = 'succeeded' order by started_at desc limit 1");
   return rows[0]?.at ?? null;
 }
 
-/** Syncs when the last good sync is older than [maxAgeMs]. Cheap to call often (one indexed read). */
+/** Syncs when the last good sync is older than [maxAgeMs]. Cheap to call often (two index reads of one row). */
 export async function syncPoolIfStale(maxAgeMs: number, by: string): Promise<PoolSyncResult | null> {
   const rows = await query<{ ok: Date | null; tried: Date | null }>(
-    "select max(finished_at) filter (where status = 'succeeded') ok, max(started_at) tried from app.pool_syncs",
+    `select (select finished_at from app.pool_syncs where status = 'succeeded' order by started_at desc limit 1) ok,
+            (select started_at from app.pool_syncs order by started_at desc limit 1) tried`,
   );
   const ok = rows[0]?.ok;
   const tried = rows[0]?.tried;
@@ -74,12 +80,29 @@ const RETRY_AFTER_FAILURE_MS = 2 * 60_000;
 export async function syncPool(by: string, table?: string[][]): Promise<PoolSyncResult> {
   const empty = { rowsRead: 0, active: 0, added: 0, updated: 0, removed: 0, issues: [] as PoolSyncResult["issues"] };
   const startedAt = new Date();
-  const log = (status: "succeeded" | "failed", r: Omit<PoolSyncResult, "status" | "syncedAt">) =>
-    query(
+  const log = async (status: "succeeded" | "failed", r: Omit<PoolSyncResult, "status" | "syncedAt">) => {
+    const issues = JSON.stringify(r.issues.slice(0, 200));
+    const triggeredBy = by.slice(0, 120);
+    // Nearly every 10-minute sync changes nothing. One that matches the newest row (also a success with
+    // no changes, same counts, row problems and trigger) moves that row to this run instead of adding
+    // a row: the table keeps the changes and failures, and the newest row is still this run.
+    if (status === "succeeded" && !r.added && !r.updated && !r.removed) {
+      const moved = await query(
+        `update app.pool_syncs set started_at = $1, finished_at = now()
+          where id = (select id from app.pool_syncs order by started_at desc limit 1)
+            and status = 'succeeded' and added = 0 and updated = 0 and removed = 0 and error is null
+            and rows_read = $2 and active = $3 and issues = $4::jsonb and triggered_by = $5
+          returning id`,
+        [startedAt, r.rowsRead, r.active, issues, triggeredBy],
+      );
+      if (moved.length) return;
+    }
+    await query(
       `insert into app.pool_syncs (started_at, finished_at, status, rows_read, active, added, updated, removed, issues, error, triggered_by)
        values ($1, now(), $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-      [startedAt, status, r.rowsRead, r.active, r.added, r.updated, r.removed, JSON.stringify(r.issues.slice(0, 200)), r.error ?? null, by.slice(0, 120)],
+      [startedAt, status, r.rowsRead, r.active, r.added, r.updated, r.removed, issues, r.error ?? null, triggeredBy],
     );
+  };
   try {
     // The sheet is read outside the transaction, so the write transaction stays a few milliseconds.
     table ??= await readTab(POOL_SHEET.spreadsheetId, POOL_SHEET.tab);
@@ -144,7 +167,12 @@ export async function syncPool(by: string, table?: string[][]): Promise<PoolSync
         );
       }
       const present = parsed.rows.map((r) => r.uid);
-      await tx.query("update app.pool_candidates set last_seen_at = now() where uid = any($1::text[]) and removed_at is null", [present]);
+      // last_seen_at is information only (nothing reads it; removal is the update below): stamped at most
+      // once a day, instead of rewriting every candidate's row on every 10-minute sync.
+      await tx.query(
+        "update app.pool_candidates set last_seen_at = now() where uid = any($1::text[]) and removed_at is null and last_seen_at < now() - interval '1 day'",
+        [present],
+      );
       const gone = await tx.query("update app.pool_candidates set removed_at = now(), updated_at = now() where removed_at is null and not (uid = any($1::text[]))", [present]);
       return { added, updated, removed: gone.rowCount ?? 0, active: parsed.rows.length };
     });

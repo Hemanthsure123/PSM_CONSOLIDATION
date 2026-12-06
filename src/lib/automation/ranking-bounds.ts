@@ -1,5 +1,5 @@
 import { dsaBonus, type DsaGates } from "@/lib/dsa-scoring";
-import { gateFailure, githubBonus, priorityGroup } from "@/lib/domain-scoring";
+import { evidenceBonus, gateFailure, githubBonus, priorityGroup } from "@/lib/domain-scoring";
 import { isAssessed } from "@/lib/pool/match";
 import type { InternalStanding } from "@/lib/pool/types";
 import type { DomainCandidate } from "@/lib/types";
@@ -9,7 +9,7 @@ import type { DomainCandidate } from "@/lib/types";
  * shortlist (tested in scripts/automation-selftest.ts).
  *
  * The shortlist order is: priority group, then internal stage (TR-2 → TR-1 → assessment), then
- * the rank score = domain fit + GitHub bonus (0–20) + DSA bonus. Before GitHub is read, a
+ * the rank score = domain fit + work evidence (0–9) + GitHub bonus (0–20) + DSA bonus. Before GitHub is read, a
  * candidate's score lies between fit + DSA and fit + DSA + 20; after it, the code review can only
  * move the GitHub part between 40% of the inspection score and that plus 60 points. Let K be the
  * N-th candidate when everyone is at their LOWEST: whoever ranks behind K even at their HIGHEST
@@ -57,7 +57,8 @@ export function clearsGates(c: Cand, cfg: BoundsConfig): boolean {
 
 /** Lowest and highest rank score still possible. `phase` = what is still unknown. */
 export function scoreBounds(c: Cand, cfg: BoundsConfig, phase: "github" | "review" | "final"): { min: number; max: number } {
-  const base = c.domainScore + dsaBonus(c.dsa?.score, cfg.useDsa);
+  // Known once screened: the fit, the work-evidence points and DSA; only GitHub is still open.
+  const base = c.domainScore + evidenceBonus(c) + dsaBonus(c.dsa?.score, cfg.useDsa);
   if (!cfg.useGithub) return { min: base, max: base };
   if (phase === "github") return { min: base, max: base + githubBonus(100, true) };
   const s = c.githubStatus === "checked" && c.githubIdentity !== "mismatch" ? c.githubScore : 0;

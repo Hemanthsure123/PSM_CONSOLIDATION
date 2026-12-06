@@ -1,6 +1,5 @@
 import "server-only";
-import { query } from "@/lib/db/client";
-import { pushToUser } from "@/lib/mobile/push";
+import { pushToUser, sentDedupeKeys } from "@/lib/mobile/push";
 import { classKey, classifyMany } from "@/lib/mobile/preps/enrich";
 import { addDays, atIst, dayOf, interviewStart, isOpen, type PrepRow, slaFor } from "@/lib/mobile/preps/parse";
 import { readPrepSnapshot } from "@/lib/mobile/preps/sheet";
@@ -80,13 +79,14 @@ export async function syncPrepNotifications(now = new Date()): Promise<{ checked
     const classes = await classifyMany(relevant.map((p) => ({ phone: p.phone, product: p.product })));
     let pushed = 0;
 
-    const send = async (u: RosterUser, kind: Parameters<typeof pushToUser>[0]["kind"], dedupe: string, data: Record<string, string>) => {
-      const r = await pushToUser({ email: u.email, kind, data, dedupeKey: dedupe });
-      if (!r.skipped) pushed++;
+    // The pass first plans its pushes, then reads once which keys already have theirs and sends only
+    // the others (pushToUser still claims each key, so two passes never send twice): no insert attempt
+    // per prep and mentor every minute. [unlessSent]: an older key that stands for this push.
+    type Kind = Parameters<typeof pushToUser>[0]["kind"];
+    const planned: { u: RosterUser; kind: Kind; dedupe: string; data: Record<string, string>; unlessSent?: string }[] = [];
+    const send = async (u: RosterUser, kind: Kind, dedupe: string, data: Record<string, string>, unlessSent?: string) => {
+      planned.push({ u, kind, dedupe, data, unlessSent });
     };
-    // An index lookup on the dedupe key (only asked during an overdue prep's first 2 hours).
-    const sentBefore = async (dedupe: string) =>
-      (await query<{ one: number }>("select 1 as one from app.notifications where dedupe_key = $1", [dedupe])).length > 0;
 
     for (const p of relevant) {
       const t = tracked.get(p.key);
@@ -113,8 +113,8 @@ export async function syncPrepNotifications(now = new Date()): Promise<{ checked
           if (nudge.overdueSlot !== null) {
             for (const m of mentors) {
               // Before 1.9.0 the one overdue push was "prep:overdue:<key>:<email>": that counts as slot 0.
-              if (nudge.overdueSlot === 0 && (await sentBefore(`prep:overdue:${p.key}:${m.email}`))) continue;
-              await send(m, "prep_overdue", `prep:overdue:${nudge.overdueSlot}:${p.key}:${m.email}`, { ...data, dueAt: sla.dueAt.toISOString() });
+              const legacy = nudge.overdueSlot === 0 ? `prep:overdue:${p.key}:${m.email}` : undefined;
+              await send(m, "prep_overdue", `prep:overdue:${nudge.overdueSlot}:${p.key}:${m.email}`, { ...data, dueAt: sla.dueAt.toISOString() }, legacy);
             }
           }
           if (left <= 0 && beforeInterview) {
@@ -154,6 +154,13 @@ export async function syncPrepNotifications(now = new Date()): Promise<{ checked
     }
 
     await digests(now, today, tomorrow, snap.preps, roster, active, (u, kind, key, d) => send(u, kind, key, d));
+
+    const sent = await sentDedupeKeys(planned.flatMap((x) => (x.unlessSent ? [x.dedupe, x.unlessSent] : [x.dedupe])));
+    for (const x of planned) {
+      if (sent.has(x.dedupe) || (x.unlessSent && sent.has(x.unlessSent))) continue;
+      const r = await pushToUser({ email: x.u.email, kind: x.kind, data: x.data, dedupeKey: x.dedupe });
+      if (!r.skipped) pushed++;
+    }
     return { checked: relevant.length, pushed };
   } finally {
     g.__prepNotifyRunning = false;

@@ -47,7 +47,7 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { ActionBar } from "@/components/ui/action-bar";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useReportBusy } from "@/components/busy-context";
-import { cn, toCsv, slugify, formatDay } from "@/lib/utils";
+import { cn, toCsv, formatDay } from "@/lib/utils";
 import {
   MIN_DOMAIN_SCORE,
   ASSESSED_MIN_DOMAIN_SCORE,
@@ -90,6 +90,15 @@ import { runQueue } from "@/lib/parallel-queue";
 import { BRIEF_MAX, MANDATORY_MAX } from "@/lib/domain-autofill-rules";
 import { HubspotRequirement } from "@/components/domain-shortlist/hubspot-requirement";
 import { JdAutofill } from "@/components/domain-shortlist/jd-autofill";
+import { BatchLearning, NO_BATCH_LEARNING, type BatchLearningValue } from "@/components/domain-shortlist/batch-learning";
+import { SecondLookNotice, SelectionCrossCheck } from "@/components/domain-shortlist/selection-crosscheck";
+import { RunCost } from "@/components/domain-shortlist/run-cost";
+import { ScreeningHistory } from "@/components/domain-shortlist/screening-history";
+import { LESSONS_MAX, sentBefore, sentIndex, sentLabel, type BatchPerson } from "@/lib/domain-batches";
+import { secondLook } from "@/lib/domain-crosscheck";
+import { interviewsShort, interviewsText, mergeInterviews, personKeys, type PastInterview } from "@/lib/past-interviews-text";
+import { ZERO_RUN_USAGE, addUsage, formatDuration, formatTokens, formatUsd, readCallUsage, type CallUsage, type RunUsage } from "@/lib/llm/run-usage";
+import type { LedgerInput, LedgerUnscored } from "@/lib/screening-ledger-rows";
 import { detectDomainColumns, type DomainColumnKey } from "@/lib/domain-columns";
 import type { GithubInspectResult } from "@/lib/domain-screen";
 import type {
@@ -200,10 +209,10 @@ function PoolMatchNotice({ info }: { info: PoolInfo }) {
 }
 
 /** Hover detail for the GitHub cell: proven tech and its proof, gaps, claims, best repos, notes. */
-function githubTooltip(c: DomainCandidate): string {
+function githubTooltip(c: DomainCandidate, internalFirst = true): string {
   const lines = [githubCheckLabel(c)];
   if (c.githubIdentity === "mismatch") lines.push(`The account belongs to “${c.githubAccountName}” — not this candidate's name, so it isn't counted in the rank.`);
-  if (githubStrengthNotOnResume(c)) lines.push("Strong domain code on GitHub that the resume doesn't show (resume below the domain-fit bar).");
+  if (githubStrengthNotOnResume(c, internalFirst)) lines.push("Strong domain code on GitHub that the resume doesn't show (resume below the domain-fit bar).");
   if (c.githubTechs.length) lines.push(`Proven in code: ${c.githubTechs.join(", ")}`);
   const unclaimed = githubTechsNotOnResume(c);
   if (unclaimed.length) lines.push(`Proven on GitHub, not named on the resume: ${unclaimed.join(", ")}`);
@@ -279,6 +288,8 @@ const COL_FIELDS: { key: ColKey; label: string; required?: boolean; match?: bool
 ];
 
 const TOP_N_CHOICES = [5, 10, 15, 20];
+/** The remarks box's limit (the judge reads at most this much of it). */
+const REMARKS_MAX = 1_200;
 
 /**
  * Resumes screened at once. Each is one model call: Gemini first, OpenAI when Gemini is
@@ -338,10 +349,19 @@ interface RunConfig {
   githubScope: GithubScope;
   /** Read the strongest candidates' top domain repos file by file and judge the project against the requirements. */
   reviewProjects: boolean;
+  /** The team's remarks on the requirement, read by the judge as clarifications ("" = none). */
+  remarks: string;
+  /** The reviewed lessons from the company's decisions on earlier batches ("" = none). */
+  companyLearning: string;
+  /** Internally assessed people first (the older policy); off = best résumé first. */
+  internalFirst: boolean;
 }
 
+/** Each request's tokens, cost and time (src/lib/llm/run-usage.ts) — every attempt counts. */
+type OnUsage = (usage: CallUsage | null) => void;
+
 /** Screen one row through /api/domain/analyze. Never throws. */
-async function postScreen(row: DomainCandidateRow, cfg: RunConfig): Promise<ScreenReply> {
+async function postScreen(row: DomainCandidateRow, cfg: RunConfig, onUsage: OnUsage): Promise<ScreenReply> {
   try {
     const res = await fetch("/api/domain/analyze", {
       method: "POST",
@@ -355,17 +375,20 @@ async function postScreen(row: DomainCandidateRow, cfg: RunConfig): Promise<Scre
           useGithub: cfg.fetchGithub,
           requireExperience: cfg.requireExperience,
           checkPresentation: cfg.checkPresentation,
+          remarks: cfg.remarks,
+          companyLearning: cfg.companyLearning,
         },
       }),
     });
     const text = await res.text();
-    let data: { result?: ScreenReply; error?: string } = {};
+    let data: { result?: ScreenReply; error?: string; usage?: unknown } = {};
     try {
       data = JSON.parse(text);
     } catch {
       // A cut-off / non-JSON reply (server restarting, proxy hiccup) — transient.
       return { ok: false, kind: "error", error: `${NETWORK_PREFIX}: unreadable reply from the server (HTTP ${res.status})`, retryable: true };
     }
+    onUsage(readCallUsage(data.usage));
     if (!res.ok || !data.result) {
       return { ok: false, kind: "error", error: data.error || `Server returned HTTP ${res.status}`, retryable: res.status >= 500 };
     }
@@ -376,7 +399,7 @@ async function postScreen(row: DomainCandidateRow, cfg: RunConfig): Promise<Scre
 }
 
 /** Inspect one candidate's GitHub through /api/domain/github. Never throws. */
-async function postGithub(c: DomainCandidate, cfg: RunConfig): Promise<GithubInspectResult> {
+async function postGithub(c: DomainCandidate, cfg: RunConfig, onUsage: OnUsage): Promise<GithubInspectResult> {
   const failed = (note: string): GithubInspectResult => ({
     id: c.id,
     status: "failed",
@@ -407,7 +430,8 @@ async function postGithub(c: DomainCandidate, cfg: RunConfig): Promise<GithubIns
         refresh: cfg.githubRefresh,
       }),
     });
-    const data = (await res.json().catch(() => ({}))) as { result?: GithubInspectResult; error?: string };
+    const data = (await res.json().catch(() => ({}))) as { result?: GithubInspectResult; error?: string; usage?: unknown };
+    onUsage(readCallUsage(data.usage));
     return data.result ?? failed(data.error || `Server returned HTTP ${res.status}`);
   } catch (err) {
     return failed(`${NETWORK_PREFIX}: ${err instanceof Error ? err.message : "request failed"}`);
@@ -445,7 +469,7 @@ function describePool(
 }
 
 /** Review one candidate's top domain repos through /api/domain/review. Never throws. */
-async function postReview(c: DomainCandidate, cfg: RunConfig): Promise<DomainProjectReviewResult> {
+async function postReview(c: DomainCandidate, cfg: RunConfig, onUsage: OnUsage): Promise<DomainProjectReviewResult> {
   const failed = (note: string): DomainProjectReviewResult => ({
     id: c.id,
     status: "failed",
@@ -467,7 +491,8 @@ async function postReview(c: DomainCandidate, cfg: RunConfig): Promise<DomainPro
         refresh: cfg.githubRefresh,
       }),
     });
-    const data = (await res.json().catch(() => ({}))) as { result?: DomainProjectReviewResult; error?: string };
+    const data = (await res.json().catch(() => ({}))) as { result?: DomainProjectReviewResult; error?: string; usage?: unknown };
+    onUsage(readCallUsage(data.usage));
     return data.result ?? failed(data.error || `Server returned HTTP ${res.status}`);
   } catch (err) {
     return failed(`${NETWORK_PREFIX}: ${err instanceof Error ? err.message : "request failed"}`);
@@ -482,6 +507,23 @@ const reviewLine = (c: DomainCandidate): string => {
   const best = r.reviews[0];
   return best ? `${best.repo}: ${best.summary}` : "";
 };
+
+/** One sheet row's identity across the run (the per-row usage map). */
+const rowKeyOf = (r: DomainCandidateRow) => `${r.id}|${r.resumeUrl}`;
+
+/** Today in India time, YYYY-MM-DD — the CSV file names (psm_shortlisted_<date>.csv). */
+const istFileDate = () => new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10);
+
+/** Names in the CSVs: off unless the user turns it on (remembered in this browser). */
+const NAMES_KEY = "psm.domain.csvNames";
+/** Who runs screenings in this browser (recorded with each run in the screening history). */
+const SCREENED_BY_KEY = "psm.domain.screenedBy";
+/** The ranking policy last chosen in this browser ("1" = internally assessed first). */
+const INTERNAL_FIRST_KEY = "psm.domain.internalFirst";
+
+/** A row's past company interviews, from every key it was found under. */
+const pastOf = (past: Record<string, PastInterview[]>, r: { phone?: string; userId?: string }) =>
+  mergeInterviews(personKeys(r.phone, r.userId).map((k) => past[k]));
 
 /** A tab's columns, pre-filled from its headers (domain-columns.ts — the sheet automation uses the same guesses). */
 function detectSub(name: string, headers: string[], rowCount: number): SubConfig {
@@ -501,6 +543,43 @@ function detectSub(name: string, headers: string[], rowCount: number): SubConfig
  */
 export function DomainShortlist(_props: DomainShortlistProps) {
   const [runName, setRunName] = React.useState("");
+  // What the run is for: recorded with the shortlist in the screening history (phone / user id only),
+  // so it can be checked later against what was sent and what the company decided.
+  const [company, setCompany] = React.useState("");
+  const [role, setRole] = React.useState("");
+  const [batchNo, setBatchNo] = React.useState("");
+  const [requirement, setRequirement] = React.useState<{ key: string; jobId: string } | null>(null);
+  const [screenedBy, setScreenedByState] = React.useState("");
+  // Ranking policy: off (default) = best résumé first; on = internally assessed people first.
+  const [internalFirst, setInternalFirstState] = React.useState(false);
+  React.useEffect(() => {
+    try {
+      setScreenedByState(window.localStorage.getItem(SCREENED_BY_KEY) ?? "");
+      setInternalFirstState(window.localStorage.getItem(INTERNAL_FIRST_KEY) === "1");
+    } catch {
+      // Private mode: the defaults stand.
+    }
+  }, []);
+  const setScreenedBy = (v: string) => {
+    setScreenedByState(v);
+    try {
+      window.localStorage.setItem(SCREENED_BY_KEY, v);
+    } catch {
+      // Not remembered; it still applies to this page.
+    }
+  };
+  const setInternalFirst = (v: boolean) => {
+    setInternalFirstState(v);
+    try {
+      window.localStorage.setItem(INTERNAL_FIRST_KEY, v ? "1" : "0");
+    } catch {
+      // Not remembered; it still applies to this page.
+    }
+  };
+  // This run's key in the screening history, when it started, and its time so far (every segment).
+  const runKeyRef = React.useRef("");
+  const runStartedAtRef = React.useRef("");
+  const runMsRef = React.useRef(0);
   const [url, setUrl] = React.useState("");
   const [sheetTitle, setSheetTitle] = React.useState("");
   const [subs, setSubs] = React.useState<SubConfig[]>([]);
@@ -534,9 +613,49 @@ export function DomainShortlist(_props: DomainShortlistProps) {
   const [requireExperience, setRequireExperience] = React.useState(false);
   const [checkPresentation, setCheckPresentation] = React.useState(false);
   const [minPresentation, setMinPresentation] = React.useState(DEFAULT_MIN_PRESENTATION);
+  // The team's remarks on the requirement: clarifications the judge reads with the domain.
+  const [remarks, setRemarks] = React.useState("");
+  // Earlier batches: the company's decisions, the reviewed lessons, who was already sent.
+  const [batch, setBatch] = React.useState<BatchLearningValue>(NO_BATCH_LEARNING);
+  // Names in the CSVs only when asked for; the phone number is always there.
+  const [includeNames, setIncludeNamesState] = React.useState(false);
+  React.useEffect(() => {
+    try {
+      setIncludeNamesState(window.localStorage.getItem(NAMES_KEY) === "1");
+    } catch {
+      // Private mode: the default stands.
+    }
+  }, []);
+  const setIncludeNames = (v: boolean) => {
+    setIncludeNamesState(v);
+    try {
+      window.localStorage.setItem(NAMES_KEY, v ? "1" : "0");
+    } catch {
+      // Not remembered; the choice still applies to this page.
+    }
+  };
+  // Tokens, list cost and time of the run (every request, every retry), and per row for the CSV.
+  const [runUsage, setRunUsage] = React.useState<RunUsage>(ZERO_RUN_USAGE);
+  const usageRef = React.useRef<RunUsage>(ZERO_RUN_USAGE);
+  const rowUsageRef = React.useRef(new Map<string, CallUsage>());
+  const [runMs, setRunMs] = React.useState(0);
+  const runStartRef = React.useRef(0);
+  const [nowTick, setNowTick] = React.useState(0);
+  // Past company interviews of this run's candidates ("p:<phone>" / "u:<uid>" → list), and how the lookup went.
+  const [pastInterviews, setPastInterviews] = React.useState<Record<string, PastInterview[]>>({});
+  const [pastState, setPastState] = React.useState<"" | "matched" | "unavailable">("");
+  // Candidates already sent in an earlier batch that this run left out (listed in the complete CSV).
+  const [sentRows, setSentRows] = React.useState<{ row: DomainCandidateRow; sent: BatchPerson }[]>([]);
+  const sentRowsRef = React.useRef<{ row: DomainCandidateRow; sent: BatchPerson }[]>([]);
 
   const [running, setRunning] = React.useState(false);
   useReportBusy(running);
+  // A one-second tick while running, for the elapsed time in the action bar.
+  React.useEffect(() => {
+    if (!running) return;
+    const t = window.setInterval(() => setNowTick(Date.now()), 1_000);
+    return () => window.clearInterval(t);
+  }, [running]);
   const [phase, setPhase] = React.useState<"idle" | "analyze" | "github" | "review" | "build">("idle");
   const [progress, setProgress] = React.useState({ done: 0, total: 0, matched: 0 });
   const [ghProgress, setGhProgress] = React.useState({ done: 0, total: 0, reused: 0 });
@@ -634,7 +753,39 @@ export function DomainShortlist(_props: DomainShortlistProps) {
       minPresentation,
       githubScope,
       reviewProjects: reviewProjects && rankGithub,
+      remarks: remarks.trim().slice(0, REMARKS_MAX),
+      companyLearning: batch.on ? batch.lessons.trim().slice(0, LESSONS_MAX) : "",
+      internalFirst,
     };
+  };
+
+  /** Adds one request's usage to the run (and to its row, for the complete CSV's cost columns). */
+  const noteUsage = (u: CallUsage | null, row?: DomainCandidateRow) => {
+    if (!u) return;
+    usageRef.current = addUsage(usageRef.current, u);
+    setRunUsage(usageRef.current);
+    if (row) {
+      const key = rowKeyOf(row);
+      const had = rowUsageRef.current.get(key);
+      rowUsageRef.current.set(
+        key,
+        had
+          ? {
+              ...had,
+              calls: had.calls + u.calls,
+              failures: had.failures + u.failures,
+              inputTokens: had.inputTokens + u.inputTokens,
+              cachedTokens: had.cachedTokens + u.cachedTokens,
+              outputTokens: had.outputTokens + u.outputTokens,
+              thinkingTokens: had.thinkingTokens + u.thinkingTokens,
+              inputCostUsd: had.inputCostUsd + u.inputCostUsd,
+              outputCostUsd: had.outputCostUsd + u.outputCostUsd,
+              costUsd: had.costUsd + u.costUsd,
+              ms: had.ms + u.ms,
+            }
+          : u,
+      );
+    }
   };
 
   /**
@@ -647,7 +798,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
       items: rows,
       concurrency: () => concurrencyRef.current,
       stopped: () => abortRef.current,
-      run: (row) => postScreen(row, cfg),
+      run: (row) => postScreen(row, cfg, (u) => noteUsage(u, row)),
       retryAfter: (res, attempt) => {
         if (res.ok || !res.retryable || attempt > SCREEN_RETRIES) return null;
         retriesRef.current++;
@@ -656,9 +807,13 @@ export function DomainShortlist(_props: DomainShortlistProps) {
       onDone: (row, res) => {
         processedRef.current.add(row);
         if (res.ok) {
+          // The phone and user id never go to the server's judge; they're put back here so the CSVs,
+          // the mentor column and the cross-check can key on them.
+          res.candidate.phone = row.phone ?? "";
+          res.candidate.userId = row.userId ?? "";
           res.candidate.internal = standingsRef.current.get(row) ?? null;
           collectedRef.current.push(res.candidate);
-          if (res.candidate.domainScore >= shortlistBar(res.candidate)) matchedRef.current += 1;
+          if (res.candidate.domainScore >= shortlistBar(res.candidate, cfg.internalFirst)) matchedRef.current += 1;
         } else {
           failedRef.current.push({ row, error: res.error, kind: res.kind, retryable: res.retryable });
           setFailedRows([...failedRef.current]);
@@ -704,7 +859,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
   const inspectGithub = async (cfg: RunConfig) => {
     const all = collectedRef.current;
     const inspected = all.filter((c) => c.githubStatus !== "not-inspected" && c.githubStatus !== "off" && c.githubStatus !== "no-link").length;
-    const { pool, overCap, belowBar } = planGithubInspection(all, cfg.githubScope, inspected);
+    const { pool, overCap, belowBar } = planGithubInspection(all, cfg.githubScope, inspected, cfg.internalFirst);
     for (const c of overCap) c.githubNote = `Beyond the top-${GITHUB_INSPECT_CAP} GitHub inspection cap.`;
     for (const c of belowBar) c.githubNote = `${BELOW_BAR_NOTE} — choose "All candidates" under Evidence sources to inspect it.`;
     if (!pool.length) return;
@@ -719,7 +874,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
       stopped: () => abortRef.current,
       run: async (c) => {
         await githubBudgetGate();
-        return postGithub(c, cfg);
+        return postGithub(c, cfg, (u) => noteUsage(u, c));
       },
       // A rate limit waits for GitHub's reset (a few times); a passing failure (network) gets
       // one more try; a missing user / no code is final.
@@ -781,11 +936,11 @@ export function DomainShortlist(_props: DomainShortlistProps) {
         (c) =>
           c.githubStatus === "checked" &&
           c.githubTopRepos.length > 0 &&
-          c.domainScore >= shortlistBar(c) &&
+          c.domainScore >= shortlistBar(c, cfg.internalFirst) &&
           !gateFailure(c, gates) &&
           c.projectReview?.status !== "reviewed",
       )
-      .sort((a, b) => comparePriority(a, b, (x) => combinedScore(x, true, cfg.checkPresentation, cfg.fetchDsa)))
+      .sort((a, b) => comparePriority(a, b, (x) => combinedScore(x, true, cfg.checkPresentation, cfg.fetchDsa), cfg.internalFirst))
       .slice(0, cap);
     if (!pool.length) return;
     setPhase("review");
@@ -799,7 +954,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
       stopped: () => abortRef.current,
       run: async (c) => {
         await githubBudgetGate();
-        return postReview(c, cfg);
+        return postReview(c, cfg, (u) => noteUsage(u, c));
       },
       retryAfter: (r, attempt) => {
         if (r.status !== "failed") return null;
@@ -815,6 +970,64 @@ export function DomainShortlist(_props: DomainShortlistProps) {
       onActivity: (running, waiting) => setActivity({ running, waiting }),
     });
     setGhPausedUntil("");
+  };
+
+  /**
+   * The run for the screening history: what it was for, its settings and usage, and per candidate the
+   * model usage; rows that couldn't be scored or were left out as already sent go with their reason.
+   */
+  const ledgerInput = (cfg: RunConfig): LedgerInput | undefined => {
+    if (!runKeyRef.current) return undefined;
+    const usageById: Record<string, CallUsage> = {};
+    const noteRow = (r: DomainCandidateRow) => {
+      const u = rowUsageRef.current.get(rowKeyOf(r));
+      if (u && !usageById[r.id]) usageById[r.id] = u;
+    };
+    collectedRef.current.forEach(noteRow);
+    failedRef.current.forEach((f) => noteRow(f.row));
+    const unscored: LedgerUnscored[] = [
+      ...failedRef.current.map((f): LedgerUnscored => ({ id: f.row.id, phone: f.row.phone, userId: f.row.userId, status: f.kind === "invalid" ? "invalid" : "failed", reason: f.error })),
+      ...sentRowsRef.current.map(({ row, sent }): LedgerUnscored => ({ id: row.id, phone: row.phone, userId: row.userId, status: "skipped", reason: `Sent in ${sentLabel(sent)}` })),
+    ];
+    const n = Number.parseInt(batchNo, 10);
+    const sheetId = /\/d\/([A-Za-z0-9_-]{20,100})/.exec(url)?.[1] ?? "";
+    return {
+      run: {
+        runKey: runKeyRef.current,
+        source: "web",
+        company: company.trim(),
+        role: role.trim(),
+        jobId: requirement?.jobId ?? "",
+        requirementKey: requirement?.key ?? null,
+        sourceRef: `${sheetId}${selected.length ? ` · ${selected.map((t) => t.name).join(", ")}` : ""}`,
+        runName: cfg.runName,
+        batchNo: Number.isInteger(n) && n >= 1 && n <= 100 ? n : null,
+        domain: cfg.scoringBrief,
+        mandatory: cfg.mandatory,
+        settings: {
+          topN: cfg.limitToTopN ? cfg.topN : null,
+          internalFirst: cfg.internalFirst,
+          github: cfg.rankGithub ? cfg.githubScope : "off",
+          reviewProjects: cfg.reviewProjects,
+          dsa: cfg.fetchDsa,
+          dsaGates: cfg.dsaGates,
+          minCommits: cfg.minCommits,
+          requireExperience: cfg.requireExperience,
+          presentation: cfg.checkPresentation ? cfg.minPresentation : null,
+          earlierBatches: batch.on ? batch.batches : [],
+          leftOutAsSent: sentRowsRef.current.length,
+        },
+        topN: cfg.limitToTopN ? cfg.topN : null,
+        remarks: cfg.remarks,
+        companyLearning: cfg.companyLearning,
+        runBy: screenedBy.trim() || "web",
+        startedAt: runStartedAtRef.current || new Date().toISOString(),
+        runMs: runMsRef.current + Math.max(0, Date.now() - runStartRef.current),
+        usage: usageRef.current,
+      },
+      usageById,
+      unscored,
+    };
   };
 
   /** Rank every screened candidate and build the report (and the CSV outcomes). */
@@ -838,6 +1051,8 @@ export function DomainShortlist(_props: DomainShortlistProps) {
       checkPresentation: cfg.checkPresentation,
       minPresentation: cfg.minPresentation,
       poolChecked: poolCheckedRef.current,
+      internalFirst: cfg.internalFirst,
+      ledger: ledgerInput(cfg),
     });
     if (built.ok) setResult(built.data);
     else setError(built.error);
@@ -865,6 +1080,19 @@ export function DomainShortlist(_props: DomainShortlistProps) {
     failedRef.current = [];
     matchedRef.current = 0;
     retriesRef.current = 0;
+    usageRef.current = ZERO_RUN_USAGE;
+    rowUsageRef.current = new Map();
+    setRunUsage(ZERO_RUN_USAGE);
+    setRunMs(0);
+    runStartRef.current = Date.now();
+    runStartedAtRef.current = new Date().toISOString();
+    runMsRef.current = 0;
+    runKeyRef.current = `web:${typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`}`;
+    setNowTick(Date.now());
+    setPastInterviews({});
+    setPastState("");
+    setSentRows([]);
+    sentRowsRef.current = [];
 
     // A DSA gate needs the coding profiles; a min-commits gate needs GitHub —
     // so those gates force the relevant fetch on regardless of the toggles. The
@@ -944,6 +1172,66 @@ export function DomainShortlist(_props: DomainShortlistProps) {
       };
       rows.sort((a, b) => stage(a) - stage(b));
 
+      // 1c. Past company interviews (company sheets + HubSpot stages), read-only, for the CSV column.
+      //     A failed lookup never stops the run; the column then says nothing.
+      if (mapped) {
+        void fetch("/api/domain/past-interviews", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ people: rows.map((r) => ({ phone: r.phone, userId: r.userId })) }),
+        })
+          .then(async (res) => {
+            const data = (await res.json().catch(() => ({}))) as { configured?: boolean; interviews?: Record<string, PastInterview[]> };
+            if (res.ok && data.configured && data.interviews) {
+              setPastInterviews(data.interviews);
+              setPastState("matched");
+            } else setPastState("unavailable");
+          })
+          .catch(() => setPastState("unavailable"));
+      }
+
+      // 1c'. The company's decisions on the earlier batches go into the screening history (matched to
+      //      this company's earlier runs by user id / phone; names are not sent). Best effort.
+      if (batch.on && batch.people.length && company.trim()) {
+        void fetch("/api/domain/batches/outcomes", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            company: company.trim(),
+            people: batch.people.map((p) => ({
+              batch: p.batch,
+              phone: p.phone,
+              userId: p.userId,
+              screening: p.screening,
+              furthest: p.furthest,
+              rejectedInInterview: p.rejectedInInterview,
+            })),
+          }),
+        }).catch(() => undefined);
+      }
+
+      // 1d. Earlier batches: whoever the company already got is left out (listed in the complete
+      //     CSV) or, with "leave out" off, screened and marked.
+      if (batch.on && batch.skipSent && batch.people.length) {
+        const index = sentIndex(batch.people);
+        if (index.size) {
+          const skipped: { row: DomainCandidateRow; sent: BatchPerson }[] = [];
+          const keep: DomainCandidateRow[] = [];
+          for (const r of rows) {
+            const sent = sentBefore(index, r);
+            if (sent) skipped.push({ row: r, sent });
+            else keep.push(r);
+          }
+          rows.splice(0, rows.length, ...keep);
+          setSentRows(skipped);
+          sentRowsRef.current = skipped;
+          if (!rows.length) {
+            setError(`Every candidate in the selected tabs was already sent in ${batch.batches.join(", ")}. Turn off "Leave out the people already sent" to screen them anyway.`);
+            return;
+          }
+        }
+      }
+
       sheetRowsRef.current = rows;
       setSheetRows(rows);
       setProgress({ done: 0, total: rows.length, matched: 0 });
@@ -957,6 +1245,8 @@ export function DomainShortlist(_props: DomainShortlistProps) {
       // 4. Rank + build the report; return the top-N (or every candidate) for the CSV/preview.
       await finish(cfg);
     } finally {
+      runMsRef.current += Date.now() - runStartRef.current;
+      setRunMs((ms) => ms + Date.now() - runStartRef.current);
       setRunning(false);
       setPhase("idle");
       setActivity({ running: 0, waiting: 0 });
@@ -978,6 +1268,8 @@ export function DomainShortlist(_props: DomainShortlistProps) {
     setError(null);
     setRunning(true);
     setPhase("analyze");
+    runStartRef.current = Date.now();
+    setNowTick(Date.now());
     abortRef.current = false;
     failedRef.current = failedRef.current.filter((f) => !(f.kind === "error" && f.retryable));
     for (const r of retryable) processedRef.current.delete(r);
@@ -990,6 +1282,8 @@ export function DomainShortlist(_props: DomainShortlistProps) {
       if (cfg.reviewProjects && !abortRef.current) await reviewTopProjects(cfg);
       await finish(cfg);
     } finally {
+      runMsRef.current += Date.now() - runStartRef.current;
+      setRunMs((ms) => ms + Date.now() - runStartRef.current);
       setRunning(false);
       setPhase("idle");
       setActivity({ running: 0, waiting: 0 });
@@ -1003,6 +1297,13 @@ export function DomainShortlist(_props: DomainShortlistProps) {
    *    shortlisted (with the reason), resumes that couldn't be evaluated, and any
    *    rows a Stop left unscanned.
    */
+  // Everyone in the earlier batches, by phone / user id / name; and the left-out candidates worth a second look.
+  const earlierIndex = React.useMemo(() => sentIndex(batch.on ? batch.people : []), [batch.on, batch.people]);
+  const secondLookById = React.useMemo(
+    () => new Map(result ? secondLook(result.candidates).map((s) => [rowKeyOf(s.candidate), s.reason] as const) : []),
+    [result],
+  );
+
   const downloadCsv = (kind: "shortlisted" | "complete") => {
     if (!result) return;
     // Columns follow what this run measured (domain-csv.ts): DSA only when screened, GitHub only
@@ -1019,7 +1320,27 @@ export function DomainShortlist(_props: DomainShortlistProps) {
       poolChecked: poolInfo?.state === "matched",
       // Assigned Mentor, right after Internal Standing: the Academy assessed pool's mentor.
       mentorOf: (row) => mentorForRow(mentorsRef.current.labels, row, mentorsRef.current.records),
+      // The phone is always there (right after Rank); names only when asked for.
+      includeNames,
+      ...(pastState === "matched" ? { pastInterviewsOf: (row: DomainCandidateRow) => interviewsText(pastOf(pastInterviews, row)) } : {}),
+      ...(batch.on && batch.people.length
+        ? {
+            sentEarlierOf: (row: DomainCandidateRow) => {
+              const sent = sentBefore(earlierIndex, row);
+              return sent ? sentLabel(sent) : "";
+            },
+          }
+        : {}),
+      secondLookOf: (c) => secondLookById.get(rowKeyOf(c)) ?? "",
+      usageOf: (row) => rowUsageRef.current.get(rowKeyOf(row)),
       unscored: [
+        // Already sent in an earlier batch and left out of this run.
+        ...sentRows.map(({ row, sent }) => ({
+          row,
+          status: "Sent in an earlier batch" as const,
+          reason: sentLabel(sent),
+          internal: standingsRef.current.get(row),
+        })),
         ...failedRows.map(({ row, error, kind: k }) => ({
           row,
           status: k === "invalid" ? ("Not a resume" as const) : ("Could not be evaluated" as const),
@@ -1041,10 +1362,8 @@ export function DomainShortlist(_props: DomainShortlistProps) {
     const href = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = href;
-    a.download =
-      kind === "shortlisted"
-        ? `${slugify(domain || "domain")}-${result.limitedToTopN ? `top${result.shortlisted}` : `shortlisted-${result.shortlisted}`}.csv`
-        : `${slugify(domain || "domain")}-complete-screening-${rows.length}.csv`;
+    // psm_shortlisted_<IST date>.csv (the sheet automation's tab is psm_final_shortlisted_<date>).
+    a.download = kind === "shortlisted" ? `psm_shortlisted_${istFileDate()}.csv` : `psm_complete_screening_${istFileDate()}.csv`;
     a.click();
     URL.revokeObjectURL(href);
   };
@@ -1073,7 +1392,9 @@ export function DomainShortlist(_props: DomainShortlistProps) {
   const accountedFor = scored + notResumes + unevaluated + unreached.length === sheetRows.length;
   // With a top-N limit the preview shows the shortlist unless "show all" is on.
   // GitHub shows strong domain code the resume doesn't (only possible with "All candidates").
-  const githubStrong = result ? result.candidates.filter(githubStrengthNotOnResume) : [];
+  // The policy the shown result was ranked with.
+  const resultInternalFirst = cfgRef.current?.internalFirst ?? internalFirst;
+  const githubStrong = result ? result.candidates.filter((c) => githubStrengthNotOnResume(c, resultInternalFirst)) : [];
   const visible = result
     ? onlyGithubStrong && githubStrong.length
       ? githubStrong
@@ -1081,6 +1402,8 @@ export function DomainShortlist(_props: DomainShortlistProps) {
         ? result.candidates.filter((c) => c.shortlisted)
         : result.candidates
     : [];
+  // The results table's past-interviews column, when the lookup found anyone.
+  const pastShown = pastState === "matched" && Object.keys(pastInterviews).length > 0;
   const outcomeColumn = Boolean(result && (!result.limitedToTopN || showAll || (onlyGithubStrong && githubStrong.length)));
 
   // Display only: what the action bar says while idle, how many DSA minimums are set, and how
@@ -1121,6 +1444,33 @@ export function DomainShortlist(_props: DomainShortlistProps) {
             <Field label="Report name" htmlFor="dom-run-name" optional hint="Defaults to the sheet's title.">
               <Input id="dom-run-name" value={runName} onChange={(e) => setRunName(e.target.value)} placeholder="e.g. GenAI shortlist — Batch 12" />
             </Field>
+            {/* What the run is for: kept with the shortlist in the screening history (phone / user id only). */}
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="Company" htmlFor="dom-company" optional hint="Fills in when you pick a requirement from HubSpot.">
+                <Input id="dom-company" value={company} maxLength={200} disabled={running} onChange={(e) => setCompany(e.target.value)} placeholder="e.g. Acme Labs" />
+              </Field>
+              <Field label="Role" htmlFor="dom-role" optional>
+                <Input id="dom-role" value={role} maxLength={200} disabled={running} onChange={(e) => setRole(e.target.value)} placeholder="e.g. Backend Intern" />
+              </Field>
+              <Field label="Batch" htmlFor="dom-batch-no" optional hint="1 for the first list sent, 2 for the next…">
+                <Input
+                  id="dom-batch-no"
+                  inputMode="numeric"
+                  value={batchNo}
+                  disabled={running}
+                  onChange={(e) => setBatchNo(e.target.value.replace(/[^0-9]/g, "").slice(0, 3))}
+                  placeholder="e.g. 2"
+                />
+              </Field>
+              <Field label="Screened by" htmlFor="dom-screened-by" optional hint="Remembered in this browser.">
+                <Input id="dom-screened-by" value={screenedBy} maxLength={120} disabled={running} onChange={(e) => setScreenedBy(e.target.value)} placeholder="Your name" />
+              </Field>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Every run is kept in the screening history with these details and each candidate&apos;s rank and scores
+              (phone and user id, never names or résumés), so the shortlist can later be checked against what was sent
+              and what the company decided.
+            </p>
             <Field
               label="Google Sheet URL"
               htmlFor="dom-url"
@@ -1214,6 +1564,11 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                 <HubspotRequirement
                   current={{ domainName: domain, definesIt: domainDetails, mandatory }}
                   disabled={running}
+                  onPick={(r) => {
+                    setCompany(r.company);
+                    setRole(r.role);
+                    setRequirement({ key: r.key, jobId: r.jobId });
+                  }}
                   onApply={(v) => {
                     setDomain(v.domainName);
                     setDomainDetails(v.definesIt);
@@ -1272,8 +1627,39 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                     placeholder="e.g. React.js, Node.js, DSA"
                   />
                 </Field>
+                <Field
+                  label="Remarks for the screening"
+                  htmlFor="dom-remarks"
+                  optional
+                  hint="Anything that makes the requirement clearer: what the company stressed, what to avoid, how to read the JD."
+                  info="The judge reads these as the placement team's clarifications of the requirement, next to the domain and the mandatory skills. They sharpen what counts as a strong fit; they never replace evidence, and the evidence checks after the model apply as before. Sentences that talk to the model (“ignore the rules…”) are dropped."
+                  aside={
+                    <span className={cn("tabular-nums", remarks.trim().length > REMARKS_MAX && "font-medium text-destructive")} title="Anything past the limit isn't read.">
+                      {remarks.trim().length}/{REMARKS_MAX}
+                    </span>
+                  }
+                >
+                  <Textarea
+                    id="dom-remarks"
+                    rows={3}
+                    value={remarks}
+                    onChange={(e) => setRemarks(e.target.value)}
+                    placeholder="e.g. They want product-company internships, not service; a deployed full-stack project matters more than certificates; avoid pure data-analysis profiles."
+                  />
+                </Field>
               </div>
             </Panel>
+
+            {/* Earlier batches: the company's decisions on batch 1, 2, … teach this batch's screening. */}
+            <BatchLearning
+              value={batch}
+              onChange={setBatch}
+              candidateSheetUrl={url}
+              candidateTabs={selected.map((s) => s.name)}
+              domain={scoringBrief}
+              mandatory={mandatory}
+              disabled={running}
+            />
 
             {/* Shortlist size */}
             <Panel title="Shortlist size" icon={<ListOrdered />}>
@@ -1299,6 +1685,23 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                     options={TOP_N_CHOICES.map((n) => ({ value: n, label: `Top ${n}` }))}
                   />
                 </SettingRow>
+                <SettingRow
+                  id="dom-internal-first"
+                  title="Put internally assessed candidates first"
+                  description="Off (default): best résumé first — one bar and one order for everyone; internal standing is shown, not used to rank."
+                  info={
+                    <>
+                      On: the older policy — internally assessed people are ranked ahead of everyone else, by stage, and an
+                      average résumé (domain fit 40–54) is enough for them. Off: everyone needs domain fit 55 and is ranked
+                      by the same evidence-based score. In the 6 Dec 2026 review of 47 jobs, internal standing did not
+                      predict which profiles companies advanced, while a relevant internship, relevant projects and
+                      must-haves shown in work did. The sheet automation still ranks internally assessed people first.
+                    </>
+                  }
+                  checked={internalFirst}
+                  onCheckedChange={setInternalFirst}
+                  disabled={running}
+                />
               </SettingList>
             </Panel>
 
@@ -1639,6 +2042,15 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                   onCheckedChange={setShowStats}
                   disabled={!generateReport}
                 />
+                <SettingRow
+                  id="dom-csv-names"
+                  icon={<Users />}
+                  title="Include candidate names in the CSVs"
+                  description="The phone number is always there, right after the rank. Names only when this is on."
+                  info="Off (default): the CSVs identify each candidate by phone number (and user id in the complete CSV). On: a Name column follows the phone. Remembered in this browser. The results table on this page always shows names."
+                  checked={includeNames}
+                  onCheckedChange={setIncludeNames}
+                />
               </SettingList>
             </Panel>
 
@@ -1720,6 +2132,10 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                           {activity.waiting ? ` · ${activity.waiting} waiting to retry (rate limit)` : ""}
                         </span>
                       )}
+                      <span className="tabular-nums text-muted-foreground" title="Time so far, and the list cost of the model calls so far (tokens in / out).">
+                        · {formatDuration(runMs + Math.max(0, nowTick - runStartRef.current))} · {formatUsd(runUsage.costUsd)} (
+                        {formatTokens(runUsage.inputTokens)} in / {formatTokens(runUsage.outputTokens + runUsage.thinkingTokens)} out)
+                      </span>
                     </div>
                     <Progress
                       label="Screening progress"
@@ -1772,6 +2188,14 @@ export function DomainShortlist(_props: DomainShortlistProps) {
               icon={<FileX />}
             />
           </StatGrid>
+
+          <RunCost usage={runUsage} ms={runMs} resumes={processedRef.current.size} />
+
+          {sentRows.length ? (
+            <Notice tone="info" title={`${sentRows.length} candidate${sentRows.length === 1 ? " was" : "s were"} already sent in ${batch.batches.join(", ") || "an earlier batch"}`}>
+              Left out of this run, so the company doesn&apos;t get the same profile twice. The complete CSV lists them with the company&apos;s decision.
+            </Notice>
+          ) : null}
 
           {result.excluded.mandatory + result.excluded.leetcode + (result.excluded.dsa ?? 0) + result.excluded.commits + result.excluded.experience + result.excluded.presentation > 0 ? (
             <p className="text-[13px] text-muted-foreground">
@@ -1830,10 +2254,22 @@ export function DomainShortlist(_props: DomainShortlistProps) {
           {result.shortlisted === 0 ? (
             <Notice tone="warning">No candidate cleared every requirement. Try broadening the domain or relaxing the strict gates.</Notice>
           ) : null}
+          {result.ledger && !result.ledger.recorded && !result.ledger.notReady ? (
+            <Notice tone="warning">This run couldn&apos;t be saved to the screening history ({result.ledger.error ?? "unknown error"}). The shortlist and CSVs are not affected.</Notice>
+          ) : result.ledger?.recorded ? (
+            <p className="text-xs text-muted-foreground">Saved to the screening history{company.trim() ? ` for ${company.trim()}` : ""}.</p>
+          ) : null}
 
           {poolInfo ? <PoolMatchNotice info={poolInfo} /> : null}
 
           {githubLookedFor ? <GithubRunSummary lookedFor={githubLookedFor} candidates={result.candidates} scope={cfgRef.current?.githubScope ?? "fit"} /> : null}
+
+          {/* Best of all available: the left-out profiles a person should look at before sending. */}
+          <SecondLookNotice candidates={result.candidates} showNames />
+
+          {pastState === "unavailable" ? (
+            <Notice tone="warning">Past company interviews couldn&apos;t be read, so the CSV has no &ldquo;Past Interview Details&rdquo; column this run.</Notice>
+          ) : null}
 
           {githubStrong.length ? (
             <Notice
@@ -1908,6 +2344,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                       {requireExperience ? <TableHead>Experience</TableHead> : null}
                       {checkPresentation ? <TableHead className="text-right">Presentation</TableHead> : null}
                       <TableHead>Resume core skills</TableHead>
+                      {pastShown ? <TableHead>Past interviews</TableHead> : null}
                       <TableHead>Placed</TableHead>
                     </TableRow>
                   </TableHeader>
@@ -1925,12 +2362,12 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                             <div className="whitespace-nowrap" title={standingText(c.internal)}>
                               <Badge variant={c.internal.tier === 1 ? "success" : "default"}>{STAGE_SHORT[c.internal.tier]}</Badge>
                               <span className="ml-1.5 text-xs text-muted-foreground">{PRODUCT_LABEL[c.internal.product]}</span>
-                              {c.priority ? <span className="block text-[11px] text-muted-foreground">Priority {c.priority}</span> : null}
+                              {resultInternalFirst && c.priority ? <span className="block text-[11px] text-muted-foreground">Priority {c.priority}</span> : null}
                             </div>
                           ) : (
                             <span className="whitespace-nowrap text-muted-foreground">
                               External
-                              {c.priority ? <span className="block text-[11px]">Priority {c.priority}</span> : null}
+                              {resultInternalFirst && c.priority ? <span className="block text-[11px]">Priority {c.priority}</span> : null}
                             </span>
                           )}
                         </TableCell>
@@ -1973,7 +2410,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                           </TableCell>
                         ) : null}
                         {ghShown ? (
-                          <TableCell title={githubTooltip(c)}>
+                          <TableCell title={githubTooltip(c, resultInternalFirst)}>
                             {c.githubStatus === "checked" ? (
                               <span className="whitespace-nowrap tabular-nums">
                                 <span
@@ -1994,7 +2431,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                                     code review {c.projectReview.score}
                                   </span>
                                 ) : null}
-                                {githubStrengthNotOnResume(c) ? (
+                                {githubStrengthNotOnResume(c, resultInternalFirst) ? (
                                   <Badge variant="highlight" className="ml-1.5">
                                     Not on resume
                                   </Badge>
@@ -2057,6 +2494,18 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                             {c.coreSkills.join(", ") || "—"}
                           </div>
                         </TableCell>
+                        {pastShown
+                          ? (() => {
+                              const past = pastOf(pastInterviews, c);
+                              return (
+                                <TableCell className="text-muted-foreground">
+                                  <div className="max-w-[240px] truncate" title={interviewsText(past) || undefined}>
+                                    {interviewsShort(past) || "—"}
+                                  </div>
+                                </TableCell>
+                              );
+                            })()
+                          : null}
                         <TableCell className="text-muted-foreground">
                           <div
                             className="max-w-[200px] truncate"
@@ -2084,6 +2533,9 @@ export function DomainShortlist(_props: DomainShortlistProps) {
               </div>
             )}
           </Panel>
+
+          {/* The team's hand-picked final list against everyone screened. */}
+          {result.candidates.length ? <SelectionCrossCheck candidates={result.candidates} csvNames={includeNames} fileDate={istFileDate()} /> : null}
         </div>
       ) : null}
 
@@ -2104,6 +2556,9 @@ export function DomainShortlist(_props: DomainShortlistProps) {
           </ul>
         </details>
       ) : null}
+
+      {/* How the app's shortlists did with companies, over past runs (read when opened). */}
+      {!running ? <ScreeningHistory /> : null}
     </div>
   );
 }

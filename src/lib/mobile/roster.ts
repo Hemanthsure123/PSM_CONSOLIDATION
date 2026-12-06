@@ -76,8 +76,34 @@ export function matchMentor(cell: string, roster: RosterUser[]): RosterUser | nu
   );
 }
 
+/**
+ * The roster changes a few times a month and is read by nearly every request and every tick step, so
+ * one read is kept for ROSTER_TTL_MS. Writes in this process (replaceRoster, ensureBootstrapAdmin)
+ * drop it at once; a change made elsewhere (SQL by hand) shows within the TTL. Every caller gets its
+ * own copy, so nothing a caller does to the list or its people reaches the cache.
+ */
+const ROSTER_TTL_MS = 60_000;
+const rc = globalThis as unknown as { __rosterCache?: { at: number; rows: Promise<RosterUser[]> } };
+
+const copyRoster = (rows: RosterUser[]): RosterUser[] =>
+  rows.map((u) => ({ ...u, aliases: [...(u.aliases ?? [])], ...(u.signInEmails ? { signInEmails: [...u.signInEmails] } : {}) }));
+
+export function forgetRoster(): void {
+  rc.__rosterCache = undefined;
+}
+
 export async function listRoster(): Promise<RosterUser[]> {
-  return query<RosterUser>(`${SELECT} order by u.active desc, u.role = 'admin' desc, u.name`);
+  const c = rc.__rosterCache;
+  if (c && Date.now() - c.at < ROSTER_TTL_MS) return copyRoster(await c.rows);
+  const entry = { at: Date.now(), rows: query<RosterUser>(`${SELECT} order by u.active desc, u.role = 'admin' desc, u.name`) };
+  rc.__rosterCache = entry;
+  try {
+    return copyRoster(await entry.rows);
+  } catch (err) {
+    // A failed read is never served from the cache.
+    if (rc.__rosterCache === entry) rc.__rosterCache = undefined;
+    throw err;
+  }
 }
 
 /** One roster person by roster email, with their linked accounts. */
@@ -97,11 +123,15 @@ export async function rosterUserForSignIn(googleEmail: string): Promise<RosterUs
 /** MOBILE_ADMIN_EMAILS are admins from their first sign-in, even before anyone adds them. */
 export async function ensureBootstrapAdmin(email: string, googleName: string): Promise<void> {
   if (!env.mobile.adminEmails.includes(email)) return;
-  await query(
-    `insert into app.users (email, name, role, created_by) values ($1, $2, 'admin', 'MOBILE_ADMIN_EMAILS')
-     on conflict (email) do update set role = 'admin', active = true, updated_at = now()`,
-    [email, (googleName || email.split("@")[0]).slice(0, 80)],
-  );
+  try {
+    await query(
+      `insert into app.users (email, name, role, created_by) values ($1, $2, 'admin', 'MOBILE_ADMIN_EMAILS')
+       on conflict (email) do update set role = 'admin', active = true, updated_at = now()`,
+      [email, (googleName || email.split("@")[0]).slice(0, 80)],
+    );
+  } finally {
+    forgetRoster();
+  }
 }
 
 export interface RosterInput {
@@ -147,6 +177,8 @@ export async function replaceRoster(entries: RosterInput[], by: RosterUser): Pro
     throw new UserError(422, "You can't remove your own admin access here. Ask another admin.", "invalid_roster");
   }
   // People who didn't send signInEmails keep their stored links (older app versions don't know the field).
+  // Read fresh, not from the cache: a link added by hand a moment ago must not be dropped.
+  forgetRoster();
   const stored = new Map((await listRoster()).map((u) => [u.email, u.signInEmails ?? []]));
   const logins = cleanSignInEmails(clean.map((e) => ({ email: e.email, signInEmails: e.keepLogins ? stored.get(e.email) ?? [] : e.signInEmails })));
 
@@ -187,6 +219,6 @@ export async function replaceRoster(entries: RosterInput[], by: RosterUser): Pro
       `update app.sessions set revoked_at = now() where revoked_at is null and user_email in (select email from app.users where not active)`,
     );
     await tx.query("delete from app.devices where user_email in (select email from app.users where not active)");
-  });
+  }).finally(forgetRoster);
   return listRoster();
 }

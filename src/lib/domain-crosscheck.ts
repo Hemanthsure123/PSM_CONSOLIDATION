@@ -1,0 +1,158 @@
+import { githubStrengthNotOnResume } from "@/lib/domain-scoring";
+import { personKeys } from "@/lib/past-interviews-text";
+import type { DomainCandidateOutcome } from "@/lib/types";
+
+/**
+ * Domain Shortlisting — "are we sending the best of all available applications?" (pure; tested in
+ * scripts/domain-batches-selftest.ts).
+ *
+ *  - secondLook: candidates the run left out who deserve a human look before the list goes out —
+ *    just below the cut, a high model score the evidence check lowered, a must-have the model saw but
+ *    the evidence didn't name, or strong GitHub code the resume doesn't show;
+ *  - crossCheck: the team's final picks (pasted phones or names) against the run's ranking — each
+ *    pick's rank and concerns, and the stronger profiles that weren't picked ("consider instead").
+ */
+
+/** How close below the last shortlisted rank score still counts as "just below the cut". */
+export const NEAR_CUT_POINTS = 5;
+/** A model score at least this high that the evidence check capped is worth reading by hand. */
+const CAPPED_RAW_MIN = 70;
+
+export interface SecondLook {
+  candidate: DomainCandidateOutcome;
+  reason: string;
+}
+
+const name = (c: DomainCandidateOutcome) => c.name || c.phone || c.id;
+
+/** Everyone the run left out who deserves a manual look, most promising first. */
+export function secondLook(candidates: DomainCandidateOutcome[]): SecondLook[] {
+  const shortlisted = candidates.filter((c) => c.shortlisted);
+  const cut = shortlisted.length ? Math.min(...shortlisted.map((c) => c.rankScore ?? c.domainScore)) : Infinity;
+  const out: SecondLook[] = [];
+  for (const c of candidates) {
+    if (c.shortlisted) continue;
+    const score = c.rankScore ?? c.domainScore;
+    const reasons: string[] = [];
+    if (c.rank > 0 && Number.isFinite(cut) && score >= cut - NEAR_CUT_POINTS) {
+      reasons.push(`Just below the cut: rank #${c.rank}, rank score ${score} vs ${cut} for the last one shortlisted`);
+    }
+    if (c.domainCapped && (c.rawDomainScore ?? 0) >= CAPPED_RAW_MIN) {
+      reasons.push(`The model rated the fit ${c.rawDomainScore}, the evidence check lowered it to ${c.domainScore} (${c.domainCapped}) — read the resume`);
+    }
+    if (c.mandatoryOverruled?.length) {
+      reasons.push(`The model saw every must-have, but the resume's projects / experience never name ${c.mandatoryOverruled.join(", ")} — check the wording`);
+    }
+    if (githubStrengthNotOnResume(c)) reasons.push(`Strong domain code on GitHub (score ${c.githubScore}) that the resume doesn't show`);
+    if (reasons.length) out.push({ candidate: c, reason: reasons.join(" · ") });
+  }
+  return out.sort((a, b) => (b.candidate.rankScore ?? b.candidate.domainScore) - (a.candidate.rankScore ?? a.candidate.domainScore));
+}
+
+// ── Final-selection cross-check ─────────────────────────────────────────────
+
+export interface SelectionToken {
+  raw: string;
+  keys: string[];
+  /** Lower-case letters only, for name matching ("" when the token is a number). */
+  name: string;
+}
+
+/** Pasted phones / user ids / names → tokens (one per line, comma or semicolon). */
+export function parseSelection(text: string): SelectionToken[] {
+  const out: SelectionToken[] = [];
+  const seen = new Set<string>();
+  for (const part of text.split(/[\n,;\t]+/)) {
+    const raw = part.trim();
+    if (!raw) continue;
+    const digits = raw.replace(/\D/g, "");
+    const keys = digits.length >= 10 ? personKeys(digits, "") : /^[0-9a-f-]{20,}$/i.test(raw) ? personKeys("", raw) : [];
+    const nm = keys.length ? "" : raw.toLowerCase().replace(/[^a-z]+/g, " ").trim();
+    const id = keys[0] ?? `n:${nm}`;
+    if (!nm && !keys.length) continue;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({ raw, keys, name: nm });
+  }
+  return out.slice(0, 500);
+}
+
+/** The run's candidate a token names: by phone / user id, else by full name (all of the token's words). */
+export function findCandidate(candidates: DomainCandidateOutcome[], t: SelectionToken): DomainCandidateOutcome | null {
+  if (t.keys.length) {
+    return candidates.find((c) => personKeys(c.phone, c.userId).some((k) => t.keys.includes(k))) ?? null;
+  }
+  const words = t.name.split(" ").filter((w) => w.length > 1);
+  if (!words.length) return null;
+  const hits = candidates.filter((c) => {
+    const cn = ` ${c.name.toLowerCase().replace(/[^a-z]+/g, " ").trim()} `;
+    return words.every((w) => cn.includes(` ${w} `));
+  });
+  return hits.length === 1 ? hits[0] : null;
+}
+
+export interface PickCheck {
+  token: string;
+  candidate: DomainCandidateOutcome | null;
+  concerns: string[];
+}
+
+export interface CrossCheck {
+  picks: PickCheck[];
+  /** Picks that matched no screened candidate (wrong number, not in this sheet, or not scored). */
+  unmatched: string[];
+  /** Stronger profiles that weren't picked: shortlisted by the run, or ranked above the weakest pick. */
+  considerInstead: { candidate: DomainCandidateOutcome; why: string }[];
+  /** How many of the run's shortlist the team also picked. */
+  overlap: number;
+  shortlistSize: number;
+  /** One line for the panel. */
+  verdict: string;
+}
+
+function concernsOf(c: DomainCandidateOutcome): string[] {
+  const out: string[] = [];
+  if (!c.shortlisted) out.push(c.outcomeReason ? `Not in the run's shortlist: ${c.outcomeReason}` : "Not in the run's shortlist");
+  if (!c.meetsMandatory) out.push("A mandatory skill isn't evidenced on the resume");
+  if (c.githubIdentity === "mismatch") out.push(`The GitHub account looks like someone else's (${c.githubAccountName})`);
+  if (c.domainCapped) out.push(`Fit lowered by the evidence check: ${c.domainCapped}`);
+  if (c.presentationScore && c.presentationScore < 50) out.push(`Messy resume (presentation ${c.presentationScore})`);
+  return out;
+}
+
+export function crossCheck(candidates: DomainCandidateOutcome[], tokens: SelectionToken[]): CrossCheck {
+  const picks: PickCheck[] = tokens.map((t) => {
+    const c = findCandidate(candidates, t);
+    return { token: t.raw, candidate: c, concerns: c ? concernsOf(c) : [] };
+  });
+  const picked = new Set(picks.map((p) => p.candidate).filter((c): c is DomainCandidateOutcome => Boolean(c)));
+  const scoreOf = (c: DomainCandidateOutcome) => (c.rank > 0 ? (c.rankScore ?? c.domainScore) : -1);
+  const pickedScores = [...picked].map(scoreOf);
+  const weakest = pickedScores.length ? Math.min(...pickedScores) : -1;
+  const weakestPick = [...picked].find((c) => scoreOf(c) === weakest);
+  const shortlist = candidates.filter((c) => c.shortlisted);
+  const considerInstead = candidates
+    .filter((c) => !picked.has(c) && c.rank > 0 && (c.shortlisted || scoreOf(c) > weakest))
+    .sort((a, b) => a.rank - b.rank)
+    .slice(0, 15)
+    .map((c) => ({
+      candidate: c,
+      why: [
+        `Rank #${c.rank}${c.shortlisted ? " (in the run's shortlist)" : ""}, fit ${c.domainScore}${typeof c.rankScore === "number" ? `, rank score ${c.rankScore}` : ""}`,
+        weakestPick && scoreOf(c) > weakest ? `stronger than the weakest pick (${name(weakestPick)}, ${weakest < 0 ? "not ranked" : `rank score ${weakest}`})` : "",
+        c.signals?.[0] ?? "",
+      ]
+        .filter(Boolean)
+        .join(" · "),
+    }));
+  const overlap = shortlist.filter((c) => picked.has(c)).length;
+  const unmatched = picks.filter((p) => !p.candidate).map((p) => p.token);
+  const weakPicks = picks.filter((p) => p.candidate && !p.candidate.shortlisted).length;
+  const verdict = !picks.length
+    ? ""
+    : `${overlap} of the ${picks.length} picks are in the run's shortlist of ${shortlist.length}` +
+      `${weakPicks ? `; ${weakPicks} pick${weakPicks === 1 ? " isn't" : "s aren't"}` : ""}` +
+      `${considerInstead.length ? `; ${considerInstead.length} stronger profile${considerInstead.length === 1 ? " wasn't" : "s weren't"} picked` : "; no stronger profile was left out"}` +
+      `${unmatched.length ? `; ${unmatched.length} not found in this run` : ""}.`;
+  return { picks, unmatched, considerInstead, overlap, shortlistSize: shortlist.length, verdict };
+}

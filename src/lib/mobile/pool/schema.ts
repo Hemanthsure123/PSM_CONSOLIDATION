@@ -67,6 +67,21 @@ export async function feedbackSchemaReady(): Promise<boolean> {
 /** "relation app.company_shares does not exist" and the like: the migration isn't applied (yet). */
 export const isMissingSchema = (err: unknown) => /relation "app\.(company_\w+|sync_marks|pool_interview_marks)" does not exist/.test(err instanceof Error ? err.message : String(err));
 
+/**
+ * How stale a listed_at / last_seen_at stamp may get before an hourly read that changed nothing
+ * rewrites the row just to move it (company_sheets, crp_requirements, company_shares, internal_sheets,
+ * job_applications). Every reader of these stamps works in days: "unreadable" sheets listed in the
+ * last 3 days, retention after 400 days, HubSpot / suggestions windows of 45+ days; removal is found
+ * by comparing reads, never by these stamps. Rows whose facts changed are written at once, as before.
+ */
+export const STAMP_REFRESH = "1 day";
+
+/**
+ * Not a first-run marker: its `at` is when the hourly sync last stored a read of the CRPs master
+ * (shares-sync.ts saveRequirements; the Companies screen's "CRPs master last read").
+ */
+export const MASTER_READ_MARK = "crp:master-read";
+
 /** Whether [name] has run before (its first run is a baseline: it records, it doesn't notify). */
 export async function hasRunBefore(name: string): Promise<boolean> {
   if (ran.has(name)) return true;

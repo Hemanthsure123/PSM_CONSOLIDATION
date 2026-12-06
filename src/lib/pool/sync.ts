@@ -362,8 +362,9 @@ export async function syncPool(product: Product, input: SyncInput, triggeredBy =
       const prepared: Prepared[] = parsed.records.map((record, i) => ({ record, standing: standingOf(record), hash: hashOf(record), candidateId: ids[i] }));
       const changed =
         product === "edge1" ? await writeEdge1(tx, prepared, input.mode) : product === "edge2" ? await writeEdge2(tx, prepared, input.mode) : await writeAcademy(tx, prepared, input.mode);
-      // Rows written above already have last_seen_at = now(); stamp the unchanged ones too.
-      await tx.query(`update ${TABLE[product]} set last_seen_at = now() where candidate_id = any($1::bigint[]) and last_seen_at < now()`, [ids]);
+      // Rows written above already have last_seen_at = now(); the unchanged ones are stamped once a day,
+      // not on every sync (last_seen_at is only for people to see who left a sheet; no code reads it).
+      await tx.query(`update ${TABLE[product]} set last_seen_at = now() where candidate_id = any($1::bigint[]) and last_seen_at < now() - interval '1 day'`, [ids]);
       return { changed, total: prepared.length };
     });
     await query("refresh materialized view concurrently placement.candidate_standing");

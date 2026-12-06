@@ -1,5 +1,7 @@
 import { NextResponse } from "next/server";
 import { inspectDomainGithub, type GithubInspectResult } from "@/lib/domain-screen";
+import { collectLlmUsage } from "@/lib/llm/context";
+import { callUsage } from "@/lib/llm/run-usage";
 
 /**
  * Domain Shortlisting — deep-inspect ONE candidate's GitHub. A route handler so the
@@ -62,11 +64,11 @@ export async function POST(req: Request) {
       INSPECT_MS,
     );
   });
-  const result = await Promise.race([
-    inspectDomainGithub(input, text(body.domain, 3_000), text(body.mandatory, 1_000), { refresh: body.refresh === true }).finally(() =>
-      clearTimeout(timer),
-    ),
-    timedOut,
-  ]);
-  return NextResponse.json({ result });
+  // GitHub inspection makes no model call today; the usage still carries its time.
+  const started = performance.now();
+  const { tally, done } = collectLlmUsage(() =>
+    inspectDomainGithub(input, text(body.domain, 3_000), text(body.mandatory, 1_000), { refresh: body.refresh === true }),
+  );
+  const result = await Promise.race([done.finally(() => clearTimeout(timer)), timedOut]);
+  return NextResponse.json({ result, usage: callUsage(tally, performance.now() - started) });
 }

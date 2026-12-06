@@ -97,7 +97,7 @@ const SCHEMA: Schema = {
 };
 
 /** Domain Shortlisting's own chain (DOMAIN_LLM_CHAIN, else Gemini → OpenAI → Mistral), as the scorer uses. */
-function chainSpec(): string {
+export function chainSpec(): string {
   if (env.domain.llmChain.trim()) return env.domain.llmChain.trim();
   const gemini = Array.from(
     new Set([

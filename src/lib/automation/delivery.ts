@@ -11,6 +11,7 @@ import { jobVerdict, mainModelOf, missFlags, reviewFlags } from "@/lib/automatio
 import { mentorLabelFor } from "@/lib/pool/mentor-label";
 import { mentorLabelsFor } from "@/lib/pool/mentors";
 import type { UnscoredRow } from "@/lib/domain-csv";
+import type { LedgerInput } from "@/lib/screening-ledger-rows";
 import type { RunContext } from "@/lib/automation/context";
 import type { JobResult } from "@/lib/automation/types";
 import type { DomainCandidate, DomainReportResult } from "@/lib/types";
@@ -65,6 +66,44 @@ export async function validate(ctx: RunContext, final = true): Promise<Validated
   const all = await loadCandidates(ctx.job.id);
   const screened = all.filter((c) => c.state === "screened" && c.candidate);
   const candidates: DomainCandidate[] = screened.map((c) => ({ ...c.candidate!, internal: c.internal }));
+  // The final ranking goes to the screening ledger (migration 027), so the shortlist can later be
+  // compared with what was sent and what the company decided. Best effort; never fails the job.
+  const startedAt = ctx.job.startedAt ?? ctx.job.createdAt;
+  const ledger: LedgerInput | undefined = final
+    ? {
+        run: {
+          runKey: `job:${ctx.job.id}`,
+          source: "automation",
+          automationJobId: ctx.job.id,
+          company: ctx.job.companyName || "",
+          role: ctx.plan.domainName || "",
+          jobId: "",
+          sourceRef: `${ctx.plan.sourceSpreadsheetId} · ${ctx.plan.tabs.map((t) => t.name).join(", ")}`,
+          runName: `${ctx.job.companyName || ctx.plan.sourceTitle} — automation`,
+          domain: ctx.plan.brief,
+          mandatory: ctx.plan.mandatory,
+          settings: {
+            topN: ctx.plan.topN,
+            dsa: ctx.plan.dsa,
+            github: ctx.plan.github,
+            review: ctx.plan.review,
+            requireExperience: Boolean(ctx.plan.requireExperience),
+            briefSource: ctx.plan.briefSource,
+            internalFirst: true,
+            engine: ctx.plan.engine ?? null,
+          },
+          topN: ctx.plan.topN,
+          runBy: "automation",
+          startedAt,
+          runMs: Math.max(0, Date.now() - new Date(startedAt).getTime()),
+          usage: null,
+        },
+        usageById: Object.fromEntries(screened.filter((c) => c.metrics?.usage).map((c) => [c.candidate!.id, c.metrics!.usage!])),
+        unscored: all
+          .filter((c) => c.state === "invalid" || c.state === "error" || c.state === "pending")
+          .map((c) => ({ id: c.row.id, phone: c.row.phone, userId: c.row.userId, status: c.state === "invalid" ? ("invalid" as const) : ("failed" as const), reason: c.error ?? "" })),
+      }
+    : undefined;
   const built = await buildDomainReport(candidates, {
     domain: ctx.plan.domainName,
     topN: ctx.plan.topN ?? 10,
@@ -83,8 +122,12 @@ export async function validate(ctx: RunContext, final = true): Promise<Validated
     checkPresentation: false,
     minPresentation: 0,
     poolChecked: true,
+    ledger,
   });
   if (!built.ok) throw new JobError(`Ranking failed: ${built.error}`, true);
+  if (built.data.ledger && !built.data.ledger.recorded && !built.data.ledger.notReady) {
+    await logEvent(ctx.job.id, "validating", "warn", `Screening history not updated: ${built.data.ledger.error ?? "unknown error"}`).catch(() => undefined);
+  }
   const report = built.data;
   const flags = new Map<string, string[]>();
   const run = { mainModel: mainModelOf(candidates) };

@@ -34,9 +34,15 @@ function pool(): Pool {
       connectionString: env.database.url,
       ssl: /[?&]sslmode=disable/.test(env.database.url) ? false : { rejectUnauthorized: false },
       max: 5,
-      // Longer than the 60 s ticker: a client stays open between ticks instead of a new pooler login
-      // about 2.5 times a minute (the transaction pooler holds no server connection while idle).
-      idleTimeoutMillis: 150_000,
+      // Clients are never closed for being idle: a new pooler login (TLS + auth) costs far more than an
+      // idle client, and the transaction pooler holds no server connection while a client is idle.
+      // allowExitOnIdle lets short scripts exit once their queries are done (the server is kept alive
+      // by its HTTP listener). TCP keep-alive after 60 s idle keeps NAT mappings warm and finds a
+      // dropped connection instead of handing it to the next query.
+      idleTimeoutMillis: 0,
+      allowExitOnIdle: true,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 60_000,
       connectionTimeoutMillis: 15_000,
       statement_timeout: 60_000,
       query_timeout: 65_000,

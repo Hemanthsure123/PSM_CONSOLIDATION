@@ -17,6 +17,8 @@ import {
   type GithubInspectInput,
   type GithubInspectResult,
 } from "@/lib/domain-screen";
+import { recordScreeningRun, type LedgerStatus } from "@/lib/screening-ledger";
+import type { LedgerInput } from "@/lib/screening-ledger-rows";
 import { slugify } from "@/lib/utils";
 import type { ActionResult, DomainCandidate, DomainCandidateOutcome, DomainCandidateRow, DomainReportResult } from "@/lib/types";
 
@@ -105,9 +107,17 @@ export async function buildDomainReport(
     minPresentation: number;
     /** The eligible pool was looked up (a phone / user id column was mapped) — for the Signals. */
     poolChecked?: boolean;
+    /**
+     * Internally assessed people first, with the 40 bar for them (absent = yes: the sheet automation's
+     * policy). Off = best résumé first: one bar and one order by the rank score for everyone.
+     */
+    internalFirst?: boolean;
+    /** Record the run in the screening ledger (migration 027) — best effort, never fails the report. */
+    ledger?: LedgerInput;
   },
 ): Promise<ActionResult<DomainReportResult>> {
   const { domain, topN, limitToTopN, runName, resumesScanned, useDsa, useGithub, showDomainCommit, showStats, minCommits, mandatoryActive, requireExperience, checkPresentation, minPresentation } = opts;
+  const internalFirst = opts.internalFirst !== false;
   const gates = {
     mandatoryActive,
     requireExperience,
@@ -124,9 +134,9 @@ export async function buildDomainReport(
   // for the all-candidates view.
   const excluded = { mandatory: 0, leetcode: 0, dsa: 0, commits: 0, experience: 0, presentation: 0 };
   const rejectionReason = (c: DomainCandidate): string => {
-    const bar = shortlistBar(c);
+    const bar = shortlistBar(c, internalFirst);
     if (c.domainScore < bar) {
-      return isAssessed(c.internal)
+      return isAssessed(c.internal) && internalFirst
         ? `Domain fit ${c.domainScore} is below the ${bar} bar for internally assessed candidates`
         : `Domain fit ${c.domainScore} is below the ${MIN_DOMAIN_SCORE} bar`;
     }
@@ -140,7 +150,7 @@ export async function buildDomainReport(
   // Internally assessed people first (eligible pool): priority group, then their internal
   // stage, then the combined score — resume domain fit plus the live GitHub signal and,
   // when graded, DSA and the resume's presentation polish.
-  const byRank = (a: DomainCandidate, b: DomainCandidate) => compareShortlist(a, b, useGithub, checkPresentation, useDsa);
+  const byRank = (a: DomainCandidate, b: DomainCandidate) => compareShortlist(a, b, useGithub, checkPresentation, useDsa, internalFirst);
   const matches = judged.filter((j) => !j.reason).map((j) => j.c).sort(byRank);
   const considered = matches.length;
   const ranked = limitToTopN ? matches.slice(0, Math.max(1, topN)) : matches;
@@ -201,7 +211,7 @@ export async function buildDomainReport(
   //   2. with a top-N limit, those who cleared every gate but ranked below it —
   //      their rank continues (N+1, N+2 …);
   //   3. everyone a gate or the domain-fit bar dropped — strongest first, with the reason.
-  const outcomes: DomainCandidateOutcome[] = ranked.map((c, i) => ({ ...c, rank: i + 1, shortlisted: true, outcomeReason: "", priority: priorityGroup(c) ?? 0 }));
+  const outcomes: DomainCandidateOutcome[] = ranked.map((c, i) => ({ ...c, rank: i + 1, shortlisted: true, outcomeReason: "", priority: priorityGroup(c, internalFirst) ?? 0 }));
   if (limitToTopN) {
     matches.slice(ranked.length).forEach((c, i) => {
       const rank = ranked.length + i + 1;
@@ -210,7 +220,7 @@ export async function buildDomainReport(
         rank,
         shortlisted: false,
         outcomeReason: `Cleared every gate — ranked #${rank} of ${considered}, outside the top ${ranked.length}`,
-        priority: priorityGroup(c) ?? 0,
+        priority: priorityGroup(c, internalFirst) ?? 0,
       });
     });
   }
@@ -226,6 +236,7 @@ export async function buildDomainReport(
     requireExperience,
     shortlisted: ranked.length,
     poolChecked: Boolean(opts.poolChecked),
+    internalFirst,
   };
   for (const o of outcomes) {
     o.rankScore = combinedScore(o, useGithub, checkPresentation, useDsa);
@@ -233,10 +244,12 @@ export async function buildDomainReport(
     o.signalsUsed = candidateKeywordSignals(o, signalCtx);
   }
   const base = { shortlisted: cards.length, considered, candidates: outcomes, excluded, limitedToTopN: limitToTopN };
+  // The screening ledger: best effort (bounded wait), never fails the report.
+  const ledger = async (link = ""): Promise<{ ledger?: LedgerStatus }> => (opts.ledger ? { ledger: await recordScreeningRun(outcomes, opts.ledger, link) } : {});
 
   // Report switched off: same ranking and outcomes, just no PDF render / upload.
   if (opts.generateReport === false) {
-    return { ok: true, data: { link: "", storage: "local", ...base, reportSkipped: true } };
+    return { ok: true, data: { link: "", storage: "local", ...base, reportSkipped: true, ...(await ledger()) } };
   }
 
   try {
@@ -253,14 +266,14 @@ export async function buildDomainReport(
     const pdf = await htmlToPdf(html, { singlePage: false });
     const fileName = `Domain-${slugify(domain || "shortlist")}-${limitToTopN ? "top" : "shortlisted"}${cards.length}.pdf`;
     const stored = await storePdf(pdf, fileName);
-    return { ok: true, data: { link: stored.link, storage: stored.storage, ...base } };
+    return { ok: true, data: { link: stored.link, storage: stored.storage, ...base, ...(await ledger(stored.storage === "drive" ? stored.link : "")) } };
   } catch (err) {
     // The PDF failed (commonly Chromium can't start under memory pressure) — but
     // the analysis is done, so return the ranked shortlist anyway. The client
     // still shows the table and offers the CSV; only the PDF link is missing.
     const message = err instanceof Error ? err.message : "Unknown error.";
     console.error("[buildDomainReport] pdf/store failed (shortlist preserved):", message);
-    return { ok: true, data: { link: "", storage: "local", ...base, pdfError: message } };
+    return { ok: true, data: { link: "", storage: "local", ...base, pdfError: message, ...(await ledger()) } };
   }
 }
 

@@ -43,11 +43,19 @@ export function toMobileJob(job: JobRow, taskId: string | null, queueAhead?: num
   };
 }
 
+/**
+ * The columns the task lists, the analytics and the job news read from a task's job (status, progress,
+ * result counts and link, times). The plan, the instructions and the lease are left out: this runs every
+ * minute, and toJob gives them their empty values (null / ""). A caller that needs them uses getJob.
+ */
+const TASK_JOB_COLUMNS = `id, spreadsheet_id, control_tab, control_row, profiles_required, company_name, status, step, progress, result, error, attempts,
+       run_date, created_at, started_at, finished_at, updated_at`;
+
 /** The latest job per control row for these tasks (same row and company = the task's job). */
 export async function latestJobsFor(spreadsheetId: string, tab: string, tasks: ControlTask[]): Promise<Map<string, JobRow>> {
   if (!tasks.length) return new Map();
   const rows = await query(
-    `select distinct on (control_row) * from automation.jobs
+    `select distinct on (control_row) ${TASK_JOB_COLUMNS} from automation.jobs
       where spreadsheet_id = $1 and control_tab = $2 and control_row = any($3::int[])
       order by control_row, created_at desc`,
     [spreadsheetId, tab, tasks.map((t) => t.row)],

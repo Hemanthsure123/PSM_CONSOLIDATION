@@ -152,6 +152,10 @@ erDiagram
 | `schema_migrations` | applied migration | Version, checksum, time |
 | `candidate_standing` (materialized view) | person | Best standing across products, plus every product's standing as JSON |
 | `automation.jobs` / `job_requests` / `job_events` / `job_candidates` | sheet-automation run / trigger / event / candidate | Durable jobs with a lease and a step checkpoint, idempotent triggers, the event log, per-candidate checkpoints (migration 003; [`automation.md`](./automation.md)) |
+| `automation.screening_runs` | Domain shortlisting run (web or automation) | The screening history (migration 027): company, role, batch, requirement, domain / must-haves / remarks / company learning, settings (incl. the ranking policy), who ran it, counts, tokens and cost split input / output, time, code version, inputs hash; one row per `run_key` (re-recording updates it) |
+| `automation.screening_results` | run × candidate | Phone / user id only (never names or resumes): status, rank, rank score, domain fit (and before any cap), GitHub, must-haves, shortlisted, reason, model, tokens / cost / time; written only when something changed |
+| `automation.screening_outcomes` | screened candidate | Was it sent, did it pass the company's first filter, the company's decision and furthest stage, from the earlier batches' tabs or the company sheets; never downgraded to "shared" |
+| `automation.screening_evaluation` (view) | result | Results joined to runs and outcomes for the accuracy metrics (`src/lib/screening-evals.ts`) |
 
 **Derived standing** is computed by the tested rules in `src/lib/pool/standing.ts` when a record is
 written. It has four columns: `tier` (1 = TR-2 cleared or top level, 2 = TR-1 cleared, 3 = assessment
@@ -208,7 +212,8 @@ a cast.
   server process). Statements are unnamed (no prepared-statement state). `statement_timeout` is 60 s.
   Migrations and admin work use the session pooler (`DIRECT_URL`, port 5432).
 - **Missing rows are kept.** A row missing from a later sheet or CSV is not deleted, so a CSV holding only
-  new rows is safe. `last_seen_at` shows when each record was last present.
+  new rows is safe. `last_seen_at` shows when each record was last present (to the day: an unchanged
+  record's stamp is refreshed at most once a day).
 
 ### 3.5 Security
 
@@ -307,15 +312,26 @@ the combined interview, a closed journey — then the person's other products th
 (`src/lib/pool/details.ts`, built from the stored records by `/api/pool/lookup`).
 
 Domain shortlisting looks up every row of the sheet first: by the phone column, then the user id column.
-It then:
+It then ranks by one of two policies (the Domain panel's "Put internally assessed candidates first"):
 
-- Screens assessed people first (TR-2 → TR-1 → assessment).
-- Ranks the shortlist in three groups:
+- **Best résumé first** (web default since 2026-12-06): one bar (domain fit 55) and one order for
+  everyone, by the rank score; internal standing is shown and only breaks exact ties. In the 6 Dec
+  2026 review of 47 jobs, internal standing did not predict which profiles companies advanced; a
+  relevant internship, relevant projects and must-haves shown in work did.
+- **Assessed first** (the older policy; the sheet automation still uses it):
   1. **Assessed + good resume**: domain fit 55+, ordered by stage, then score.
   2. **Assessed + average resume**: domain fit 40–54, same order.
   3. **External**: domain fit 55+, ordered by score.
-- Applies the gates the run sets (mandatory skills, experience, DSA, commits, presentation) to everyone.
-- Treats a person who can't be found, or is tier 4, as external.
+
+Either way it applies the gates the run sets (mandatory skills, experience, DSA, commits, presentation)
+to everyone, and treats a person who can't be found, or is tier 4, as external. The rank score adds a
+**work-evidence bonus**: +6 for a relevant internship / job with a quoted proof from it, +3 for two or
+more quoted project proofs (`evidenceBonus` in `lib/domain-scoring.ts`).
+
+Every run is recorded in the screening history (`lib/screening-ledger.ts`, best effort, ≤ 10 s). The
+company's decisions come in from the earlier batches' tabs (when a next batch is screened with
+"Earlier batches" on) and from the hourly company-sheet sync; the Domain page's "Screening accuracy"
+shows pass rate, ranking AUC, agreement with what was sent, calibration, fallback share and cost.
 
 If the database can't be reached, the run goes on with everyone treated as external, and the results say
 so.
@@ -327,6 +343,8 @@ so.
 - The same evidence-only text is what core skills, mandatory skills and claimed technologies are checked
   against.
 - A fit that rests only on the Skills or Summary sections is capped at 35.
+- A must-have counts only when it is used in a project, internship or job: the model is told so, and
+  `workText()` checks it again (a must-have found only outside those sections overrules "meets").
 
 **Deep project review** (`lib/domain-project-review.ts`, `/api/domain/review`):
 
@@ -356,6 +374,8 @@ so.
 | `/api/health` | GET | Liveness, the only route open without sign-in; `?db=1` adds a `select 1` shared for 30 s |
 | `/api/status` | GET | Readiness behind sign-in: database, pool refetch times, configured integrations (counts / yes-no), `?pdf=1` test render |
 | `/api/domain/review` | POST | Deep review of one candidate's top domain repos |
+| `/api/domain/batches/outcomes` | POST `{company, people[]}` | The company's decisions on earlier batches → the screening history (matched by user id, then phone; no names) |
+| `/api/evals/screening` | GET `?days=90` | Screening accuracy from the screening history (aggregates only); `{ready:false}` until migration 027 |
 
 The other routes are listed in the README.
 
@@ -435,6 +455,7 @@ These matter for deployment:
 ```
 npx tsx scripts/pool-selftest.ts             # sheets → records, standing rules, CSV detection, matching, priority, gates, review grounding
 npx tsx scripts/resume-sections-selftest.ts  # Skills / Summary removal, mandatory check on evidence only
+npx tsx scripts/screening-ledger-selftest.ts # screening history rows / totals, company decisions, accuracy metrics, evidence bonus, ranking policy
 ```
 
 ## 8. Known limits

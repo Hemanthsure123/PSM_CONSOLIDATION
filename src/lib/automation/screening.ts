@@ -1,5 +1,7 @@
 import "server-only";
 import { databaseConfigured } from "@/lib/db/client";
+import { collectLlmUsage } from "@/lib/llm/context";
+import { callUsage } from "@/lib/llm/run-usage";
 import { screenDomainCandidate, type DomainScreenResult, type ScreenMetrics } from "@/lib/domain-screen";
 import { shortlistBar } from "@/lib/domain-scoring";
 import { runQueue } from "@/lib/parallel-queue";
@@ -134,7 +136,9 @@ async function screenOne(cp: CandidateCheckpoint, ctx: RunContext): Promise<Scre
   const timeout = new Promise<ScreenOut>((resolve) => {
     timer = setTimeout(() => resolve({ ok: false, kind: "error", error: `Timed out after ${CANDIDATE_MS / 1000}s`, retryable: true }), CANDIDATE_MS);
   });
-  return Promise.race([
+  // The model calls of this candidate (tokens, cost) ride along in its metrics for the screening ledger.
+  const started = performance.now();
+  const { tally, done } = collectLlmUsage(() =>
     screenDomainCandidate(cp.row, {
       domain: ctx.plan.brief,
       mandatory: ctx.plan.mandatory,
@@ -144,7 +148,11 @@ async function screenOne(cp: CandidateCheckpoint, ctx: RunContext): Promise<Scre
       checkPresentation: false,
       gate,
       cache: true,
-    })
+    }),
+  );
+  return Promise.race([
+    done
+      .then((r): ScreenOut => (r.metrics ? { ...r, metrics: { ...r.metrics, usage: callUsage(tally, performance.now() - started) } } : r))
       .catch((err): ScreenOut => ({ ok: false, kind: "error", error: err instanceof Error ? err.message : "screening failed", retryable: true }))
       .finally(() => clearTimeout(timer)),
     timeout,

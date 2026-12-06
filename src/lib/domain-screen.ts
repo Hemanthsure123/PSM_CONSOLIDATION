@@ -1,4 +1,5 @@
 import "server-only";
+import type { CallUsage } from "@/lib/llm/run-usage";
 import { fetchResume, type ResumeBytes } from "@/lib/resume";
 import { contentFromBytes, looksLikeResume, transcribeDocument, visionTiers, DOC_LABEL, type Transcript } from "@/lib/resume-content";
 import { parsePdf } from "@/lib/pdf-text";
@@ -22,7 +23,7 @@ import {
   type JdTechSpec,
 } from "@/lib/github-analysis";
 import { coalesce, inspectionCacheKey, readInspectionCache, writeInspectionCache } from "@/lib/github-inspect-cache";
-import { evidenceText } from "@/lib/resume-sections";
+import { evidenceText, workText } from "@/lib/resume-sections";
 import { githubIdentity, groundDomainFit } from "@/lib/domain-evidence";
 import { analyzeCandidateForDomain } from "@/actions/llm";
 import type {
@@ -85,6 +86,10 @@ export interface DomainScreenOptions {
   chain?: string;
   /** Reuse identical judgements and scan transcriptions from the content caches. */
   cache?: boolean;
+  /** The placement team's remarks on the requirement ("" = none): clarifications for the judge. */
+  remarks?: string;
+  /** What the company's decisions on earlier batches showed ("" = none; domain-batches.ts). */
+  companyLearning?: string;
 }
 
 /** Where one candidate's screening time went (stored per candidate; summarised per job). */
@@ -106,6 +111,8 @@ export interface ScreenMetrics {
   /** The scan's transcription came from the resume cache. */
   ocrFromCache: boolean;
   scoredBy: string;
+  /** This candidate's model calls: tokens, cost, time (automation; absent in older checkpoints). */
+  usage?: CallUsage;
 }
 
 export type DomainScreenResult =
@@ -248,6 +255,23 @@ async function readDsa(forLinks: ResumeBytes): Promise<DsaSnapshot> {
  * candidate, "not a resume" (with what the file is), or an error marked retryable or
  * not.
  */
+/**
+ * A resume's evidence text (projects, experience, achievements — no Skills / Summary) and its
+ * links, for comparing earlier batches (domain-batch-learn.ts). No model call: a scanned file or a
+ * photo comes back as not readable.
+ */
+export async function readResumeEvidence(url: string): Promise<{ ok: true; evidence: string; links: string[] } | { ok: false; error: string }> {
+  if (!/^https?:\/\//i.test(url.trim())) return { ok: false, error: "no resume link" };
+  const fetched = await fetchResume(url);
+  if (!fetched.ok) return { ok: false, error: fetched.error.slice(0, 120) };
+  const content = await contentFromBytes(fetched.bytes);
+  if (typeof content === "string") return { ok: false, error: content.slice(0, 120) };
+  if (!looksLikeResume(content.text)) return { ok: false, error: "no readable resume text (scan or photo)" };
+  const evidence = evidenceText(content.text);
+  const links = await collectResumeUrls(content.source === "pdf" ? fetched.bytes : asText(content.text)).catch(() => [] as string[]);
+  return { ok: true, evidence: evidence.trusted && evidence.text.trim() ? evidence.text : content.text, links };
+}
+
 export async function screenDomainCandidate(row: DomainCandidateRow, opts: DomainScreenOptions): Promise<DomainScreenResult> {
   const { domain, useDsa, useGithub, mandatory, requireExperience, checkPresentation } = opts;
   const gate = opts.gate ?? passThrough;
@@ -342,7 +366,12 @@ export async function screenDomainCandidate(row: DomainCandidateRow, opts: Domai
     // 5. The judgement.
     t = performance.now();
     const [res, gh, dsa] = await Promise.all([
-      analyzeCandidateForDomain(forModel, domain, "", mandatory, requireExperience, checkPresentation, { chain: opts.chain, cache: opts.cache }),
+      analyzeCandidateForDomain(forModel, domain, "", mandatory, requireExperience, checkPresentation, {
+        chain: opts.chain,
+        cache: opts.cache,
+        remarks: opts.remarks,
+        companyLearning: opts.companyLearning,
+      }),
       githubLinks,
       dsaRead,
     ]);
@@ -362,9 +391,16 @@ export async function screenDomainCandidate(row: DomainCandidateRow, opts: Domai
       ? groundDomainFit(res.data, proof, { sectionsRemoved: evidence.removed.length > 0 })
       : { domainScore: res.data.domainScore, rawScore: res.data.domainScore, coreSkills: res.data.coreSkills, proofs: res.data.proofs, capped: "" };
     const absent = res.data.meetsMandatory && mandatory.trim() ? mandatoryTechsAbsent(mandatory, proof) : [];
+    // A must-have counts only when it is USED in a project, internship or job: one named only in a
+    // certification or achievement line is "listed", not shown in work (2026-12-06 evals: the old
+    // check passed 400 résumés whose must-haves never appeared in their projects or work). Checked
+    // only when the projects / experience headings were found cleanly.
+    const work = absent.length === 0 && res.data.meetsMandatory && mandatory.trim() ? workText(resumeText) : { text: "", trusted: false };
+    const notInWork = work.trusted ? mandatoryTechsAbsent(mandatory, work.text).filter((t) => !absent.includes(t)) : [];
     // The domain's technologies the resume's evidence names — compared later with what the GitHub code proves.
     const resumeTechs = useGithub && proof ? techsNamedIn(specLabels(buildJdTechSpec(mandatory, domain, { modelledOnly: true })), proof) : [];
     if (absent.length) console.warn(`[domain] ${row.id}: ${res.data.scoredBy} said every mandatory item is met, but the evidence never names ${absent.join(", ")}`);
+    const overruled = [...absent, ...notInWork.map((t) => `${t} (only outside projects / work)`)];
     if (grounded.capped) console.warn(`[domain] ${row.id}: fit ${grounded.rawScore} → ${grounded.domainScore} (${grounded.capped})`);
     const domainScore = grounded.domainScore;
     const coreSkills = grounded.coreSkills;
@@ -380,9 +416,10 @@ export async function screenDomainCandidate(row: DomainCandidateRow, opts: Domai
         evidence: grounded.capped && grounded.domainScore <= 35 && !grounded.proofs.length ? "No domain work quoted from the projects, experience or achievements" : res.data.evidence,
         domainProofs: grounded.proofs,
         ...(grounded.capped ? { rawDomainScore: grounded.rawScore, domainCapped: grounded.capped } : {}),
-        meetsMandatory: res.data.meetsMandatory && absent.length === 0,
-        // The model said every must-have is met but the evidence never names these (kept for review / second opinions).
-        ...(absent.length ? { mandatoryOverruled: absent } : {}),
+        meetsMandatory: res.data.meetsMandatory && overruled.length === 0,
+        // The model said every must-have is met but the evidence never names these, or names them only
+        // outside projects / work (kept for review / second opinions).
+        ...(overruled.length ? { mandatoryOverruled: overruled } : {}),
         hasDomainExperience: res.data.hasDomainExperience,
         experience: res.data.experience,
         presentationScore: checkPresentation ? res.data.presentationScore : 0,

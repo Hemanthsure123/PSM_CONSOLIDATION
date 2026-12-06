@@ -34,7 +34,49 @@ interface DbRow {
   done_at: Date | null;
 }
 
-const g = globalThis as unknown as { __prepTracked?: { readAt: number; map: Map<string, Tracked> }; __prepTrackRunning?: Promise<Map<string, Tracked>> };
+/**
+ * This process's copy of app.prep_rows. The sync runs every minute and used to read the whole table
+ * each time; now it reads only the rows written since its last read (every writer sets updated_at),
+ * with OVERLAP so a write committed just after that read began is still seen, plus a full read every
+ * FULL_READ_MS (and on the first run) for anything else, such as a row deleted by hand.
+ */
+interface RowCache {
+  rows: Map<string, DbRow>;
+  /** The database's clock at the last read that returned rows (null: the table was empty). */
+  readAt: Date | null;
+  /** When the last full read was (this process's clock). */
+  fullAt: number;
+}
+
+const FULL_READ_MS = 30 * 60_000;
+const OVERLAP = "2 minutes";
+const ROW_COLUMNS = `key, first_seen_at, baseline, sheet_row, company, to_char(interview_day, 'YYYY-MM-DD') interview_day, due_at,
+            mentor_emails, assigned_at, prep_status, done_at, now() as read_at`;
+
+const g = globalThis as unknown as {
+  __prepTracked?: { readAt: number; map: Map<string, Tracked> };
+  __prepTrackRunning?: Promise<Map<string, Tracked>>;
+  __prepRowCache?: RowCache;
+};
+
+/** Every stored row, as of now: a full read, or the cached copy brought up to date with the rows changed since. */
+async function storedRows(): Promise<Map<string, DbRow>> {
+  const c = g.__prepRowCache;
+  if (!c || !c.readAt || Date.now() - c.fullAt >= FULL_READ_MS) {
+    const fullAt = Date.now();
+    const rows = await query<DbRow & { read_at: Date }>(`select ${ROW_COLUMNS} from app.prep_rows`);
+    g.__prepRowCache = { rows: new Map(rows.map((r) => [r.key, r])), readAt: rows[0]?.read_at ?? null, fullAt };
+    return g.__prepRowCache.rows;
+  }
+  const rows = await query<DbRow & { read_at: Date }>(
+    `select ${ROW_COLUMNS} from app.prep_rows where updated_at >= $1::timestamptz - interval '${OVERLAP}'`,
+    [c.readAt],
+  );
+  for (const r of rows) c.rows.set(r.key, r);
+  // Nothing changed: the mark stays, so the next read still starts from the last change seen.
+  if (rows.length) c.readAt = rows[0].read_at;
+  return c.rows;
+}
 
 /** The roster people named in a "Prep given by" cell ("HEMANTH, RAKESH"). Unknown names are ignored. */
 export function mentorsOf(p: Pick<PrepRow, "prepBy">, roster: RosterUser[]): RosterUser[] {
@@ -60,11 +102,8 @@ export async function trackPreps(snap: PrepSnapshot, roster: RosterUser[]): Prom
 }
 
 async function run(snap: PrepSnapshot, roster: RosterUser[]): Promise<Map<string, Tracked>> {
-  const rows = await query<DbRow>(
-    `select key, first_seen_at, baseline, sheet_row, company, to_char(interview_day, 'YYYY-MM-DD') interview_day, due_at,
-            mentor_emails, assigned_at, prep_status, done_at from app.prep_rows`,
-  );
-  const known = new Map(rows.map((r) => [r.key, r]));
+  // Read-only here: the rows this run writes come back with the next read (their updated_at is newer).
+  const known = await storedRows();
   // The very first sync: everything already in the sheet is history (no SLA, no pushes).
   const firstSync = known.size === 0;
   const now = new Date();
@@ -173,4 +212,5 @@ export async function rememberAction(key: string, patch: { doneAt?: Date | null;
 
 export function forgetTracked(): void {
   g.__prepTracked = undefined;
+  g.__prepRowCache = undefined;
 }

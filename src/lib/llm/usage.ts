@@ -1,6 +1,7 @@
 import "server-only";
 import { databaseConfigured, query } from "@/lib/db/client";
-import { geminiCost, type TokenUse } from "@/lib/llm/pricing";
+import { llmContext } from "@/lib/llm/context";
+import { costSplit, geminiCost, type TokenUse } from "@/lib/llm/pricing";
 import { release117SchemaReady } from "@/lib/mobile/pool/schema";
 
 /**
@@ -135,12 +136,34 @@ export function recordLlmCall(c: LlmCall): void {
     if (!c.ok) row.failures++;
     else row.calls++;
     const u = c.usage;
+    // One request's own tally (collectLlmUsage): tokens and list cost, split input / output.
+    const tally = llmContext()?.collector;
+    if (tally) {
+      if (!c.ok) tally.failures++;
+      else {
+        tally.calls++;
+        tally.models.push(`${c.provider}/${model}`);
+      }
+      if (u) {
+        const split = costSplit(c.provider, model, u);
+        tally.inputTokens += u.input;
+        tally.cachedTokens += u.cached;
+        tally.outputTokens += u.output;
+        tally.thinkingTokens += u.thinking;
+        tally.inputCostUsd += split.input;
+        tally.outputCostUsd += split.output;
+      }
+    }
     if (u) {
       row.input += u.input;
       row.cached += u.cached;
       row.output += u.output;
       row.thinking += u.thinking;
-      if (c.provider === "gemini") {
+      if (c.provider !== "gemini") {
+        // OpenAI / Mistral run on free allowances: list cost only ("what it would cost").
+        const split = costSplit(c.provider, model, u);
+        row.list += split.input + split.output;
+      } else {
         const usd = geminiCost(model, u);
         row.list += usd;
         if (c.tier === "paid") {

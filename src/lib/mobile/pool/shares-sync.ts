@@ -7,7 +7,7 @@ import { refreshHubspotDeals } from "@/lib/hubspot/deals";
 import { mapLimit, poolLookup } from "@/lib/mobile/pool/applications";
 import { syncApplications } from "@/lib/mobile/pool/applications-sync";
 import { notifyShareEvents, type ShareNotice } from "@/lib/mobile/pool/notify";
-import { academySchemaReady, companiesSchemaReady, feedbackSchemaReady, hasRunBefore } from "@/lib/mobile/pool/schema";
+import { academySchemaReady, companiesSchemaReady, feedbackSchemaReady, hasRunBefore, MASTER_READ_MARK, STAMP_REFRESH } from "@/lib/mobile/pool/schema";
 import {
   baselineSharedAt,
   buildShares,
@@ -422,7 +422,11 @@ export async function saveMaster(sheets: MasterSheet[]): Promise<void> {
        updated_at = case when (app.company_sheets.company, app.company_sheets.roles, app.company_sheets.job_ids, app.company_sheets.crp_months, app.company_sheets.ise,
                                app.company_sheets.crm, app.company_sheets.master_final_status, app.company_sheets.master_stage)
                           is distinct from (excluded.company, excluded.roles, excluded.job_ids, excluded.crp_months, excluded.ise, excluded.crm, excluded.master_final_status, excluded.master_stage)
-                         then now() else app.company_sheets.updated_at end`,
+                         then now() else app.company_sheets.updated_at end
+     where (app.company_sheets.company, app.company_sheets.roles, app.company_sheets.job_ids, app.company_sheets.crp_months, app.company_sheets.ise,
+            app.company_sheets.crm, app.company_sheets.master_final_status, app.company_sheets.master_stage)
+           is distinct from (excluded.company, excluded.roles, excluded.job_ids, excluded.crp_months, excluded.ise, excluded.crm, excluded.master_final_status, excluded.master_stage)
+        or app.company_sheets.listed_at < now() - interval '${STAMP_REFRESH}'`,
     [
       JSON.stringify(
         sheets.map((s) => ({
@@ -505,23 +509,27 @@ export async function saveRequirements(reqs: MasterRequirement[], now = new Date
       non_assessed_sent: "integer",
       id_year: "integer",
     };
+    const facts = cols.filter((c) => c !== "key" && c !== "crp_year" && c !== "id_year");
+    const factsDiffer = `(${facts.map((c) => `app.crp_requirements.${c}`).join(", ")}) is distinct from (${facts.map((c) => `excluded.${c}`).join(", ")})`;
     await tx.query(
       `insert into app.crp_requirements (${cols.join(", ")})
        select ${cols.join(", ")} from jsonb_to_recordset($1::jsonb) as x(${cols.map((c) => `${c} ${types[c] ?? "text"}`).join(", ")})
        on conflict (key) do update set
-         ${cols
-           .filter((c) => c !== "key" && c !== "crp_year" && c !== "id_year")
-           .map((c) => `${c} = excluded.${c}`)
-           .join(", ")},
+         ${facts.map((c) => `${c} = excluded.${c}`).join(", ")},
          crp_year = case when app.crp_requirements.crp_month = excluded.crp_month and app.crp_requirements.crp_year is not null
                          then app.crp_requirements.crp_year else excluded.crp_year end,
          ${cols.includes("id_year") ? `id_year = case when app.crp_requirements.id_month = excluded.id_month and app.crp_requirements.id_year is not null then app.crp_requirements.id_year else excluded.id_year end,` : ""}
          listed_at = now(),
-         updated_at = case when (${cols.filter((c) => c !== "key" && c !== "crp_year" && c !== "id_year").map((c) => `app.crp_requirements.${c}`).join(", ")})
-                                is distinct from (${cols.filter((c) => c !== "key" && c !== "crp_year" && c !== "id_year").map((c) => `excluded.${c}`).join(", ")})
-                           then now() else app.crp_requirements.updated_at end`,
+         updated_at = case when ${factsDiffer} then now() else app.crp_requirements.updated_at end
+       where ${factsDiffer}
+          or (app.crp_requirements.crp_year is null and excluded.crp_year is not null)
+          ${cols.includes("id_year") ? "or (app.crp_requirements.id_year is null and excluded.id_year is not null)" : ""}
+          or app.crp_requirements.listed_at < now() - interval '${STAMP_REFRESH}'`,
       [JSON.stringify(rows)],
     );
+    // When the master was last read (the Companies screen and export: "CRPs master last read"). It was
+    // max(listed_at), which now moves only when a row changes or once a day; this mark moves every read.
+    await tx.query("insert into app.sync_marks (name, at) values ($1, now()) on conflict (name) do update set at = excluded.at", [MASTER_READ_MARK]);
     const [{ n }] = (await tx.query<{ n: number }>("select count(*)::int as n from app.crp_requirements")).rows;
     if (rows.length * 2 < n) {
       console.warn(`[shares] the CRPs read has ${rows.length} requirements against ${n} stored: nothing deleted`);
@@ -595,12 +603,19 @@ export async function writeSheet(
         baseline: from ? from.baseline : quiet,
       };
     });
-    const ids = new Map<string, string>();
+    // A stored row that this read leaves as it is isn't written (and so not returned below): its id is
+    // the one already stored for its (tab, candidate) in this sheet.
+    const ids = new Map<string, string>(prev.rows.map((r) => [`${r.tab}\u0000${r.uid}`, r.id]));
     for (let i = 0; i < rows.length; i += 300) {
       const c = rows.slice(i, i + 300);
       const ws = Boolean(opts.withStatus);
       // The resume link is only stored with the status (migration 023 comes after 022).
       const wr = ws && Boolean(opts.withResume);
+      const kept = [
+        "tab_gid", "phone", "company", "role", "rounds", "final_status", "stage", "outcome", "hash", "first_seen_at", "changed_at", "outcome_at", "baseline",
+        ...(ws ? ["status"] : []),
+        ...(wr ? ["resume_url"] : []),
+      ];
       const res = await tx.query<{ id: string; tab: string; uid: string }>(
         `insert into app.company_shares (sheet_id, tab, tab_gid, uid, phone, company, role, rounds, final_status, stage, outcome, hash, first_seen_at, changed_at, outcome_at, baseline${ws ? ", status" : ""}${wr ? ", resume_url" : ""})
          select $1, t, gid, u, ph, co, ro, rd::jsonb, fs, st, oc, h, f, ca, oa, b${ws ? ", ss" : ""}${wr ? ", ru" : ""}
@@ -612,6 +627,9 @@ export async function writeSheet(
            final_status = excluded.final_status, stage = excluded.stage, outcome = excluded.outcome, hash = excluded.hash,
            first_seen_at = excluded.first_seen_at, changed_at = excluded.changed_at, outcome_at = excluded.outcome_at, baseline = excluded.baseline,
            ${ws ? "status = excluded.status, " : ""}${wr ? "resume_url = excluded.resume_url, " : ""}last_seen_at = now(), removed_at = null
+         where (${kept.map((k) => `app.company_shares.${k}`).join(", ")}) is distinct from (${kept.map((k) => `excluded.${k}`).join(", ")})
+            or app.company_shares.removed_at is not null
+            or app.company_shares.last_seen_at < now() - interval '${STAMP_REFRESH}'
          returning id::text as id, tab, uid`,
         [
           sheet.sheetId,

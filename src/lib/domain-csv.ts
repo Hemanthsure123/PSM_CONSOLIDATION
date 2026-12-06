@@ -4,6 +4,7 @@ import { internalColumns } from "@/lib/pool/lookup";
 import { ASSIGNED_MENTOR_HEADER } from "@/lib/pool/mentor-label";
 import type { InternalStanding } from "@/lib/pool/types";
 import { formatDay } from "@/lib/utils";
+import type { CallUsage } from "@/lib/llm/run-usage";
 import type { DomainCandidate, DomainCandidateOutcome, DomainCandidateRow, DomainGithubGap, DomainGithubStatus, DomainReportResult } from "@/lib/types";
 
 /**
@@ -15,11 +16,12 @@ import type { DomainCandidate, DomainCandidateOutcome, DomainCandidateRow, Domai
  * interview / placement columns only when the sheet's column was mapped and holds values. A
  * blank cell always means "unknown", never 0.
  *
- * Order: outcome → resume → DSA → GitHub → mandatory / experience → presentation → the
- * sheet's interview columns → resume link → internal assessment (with the Academy mentor right
- * after Internal Standing) → Signals; the complete CSV
- * adds the audit columns (scored by, phone, user id) and a row for every resume that couldn't
- * be scored, so the sheet is fully accounted for.
+ * Order: rank and phone (the key the team works by) → name (only when asked for) → outcome →
+ * resume → DSA → GitHub → mandatory / experience → presentation → the sheet's interview columns →
+ * resume link → internal assessment (with the Academy mentor right after Internal Standing) → past
+ * company interviews → earlier batches → Signals; the complete CSV adds the second-look suggestion,
+ * the audit columns (scored by, user id, tokens, cost, time) and a row for every resume that
+ * couldn't be scored, so the sheet is fully accounted for.
  */
 
 export const BELOW_BAR_NOTE = "Below the domain-fit bar";
@@ -84,7 +86,7 @@ export function dsaStatText(p: DsaPlatformResult, field: "solved" | "contests" |
 /** A row with no score: not a resume, couldn't be evaluated, or not reached before a Stop. */
 export interface UnscoredRow {
   row: DomainCandidateRow;
-  status: "Not a resume" | "Could not be evaluated" | "Not evaluated";
+  status: "Not a resume" | "Could not be evaluated" | "Not evaluated" | "Sent in an earlier batch";
   reason: string;
   internal: InternalStanding | null | undefined;
 }
@@ -112,6 +114,28 @@ export interface DomainCsvInput {
   mentorOf?: (row: DomainCandidateRow) => string;
   /** The mentor column's header: "Assigned Mentor" (Domain shortlisting) unless the caller names it. */
   mentorHeader?: string;
+  /** The Name column (default true). The page leaves names out unless the user asks for them. */
+  includeNames?: boolean;
+  /** "Past Interview Details" (past-interviews-text.ts); absent = not looked up, no column. */
+  pastInterviewsOf?: (row: DomainCandidateRow) => string;
+  /** "Sent In Earlier Batch" (domain-batches.ts); absent = no earlier batches given, no column. */
+  sentEarlierOf?: (row: DomainCandidateRow) => string;
+  /** Complete CSV: why a left-out candidate deserves a manual look (domain-crosscheck.ts). */
+  secondLookOf?: (c: DomainCandidateOutcome) => string;
+  /** Complete CSV: the screening request's tokens, cost and time (absent = not measured, no columns). */
+  usageOf?: (row: DomainCandidateRow) => CallUsage | null | undefined;
+}
+
+export const USAGE_HEADERS = ["Tokens In", "Tokens Out", "LLM Cost (USD)", "Screening Time (s)"];
+
+function usageCells(u: CallUsage | null | undefined): Record<string, string> {
+  if (!u) return {};
+  return {
+    "Tokens In": String(u.inputTokens),
+    "Tokens Out": String(u.outputTokens + u.thinkingTokens),
+    "LLM Cost (USD)": u.costUsd ? u.costUsd.toFixed(5) : "0",
+    "Screening Time (s)": (u.ms / 1000).toFixed(1),
+  };
 }
 
 const DSA_HEADERS = [
@@ -220,11 +244,14 @@ export function domainCsv(input: DomainCsvInput): { headers: string[]; rows: Rec
   const mentorHeader = input.mentorHeader?.trim() || ASSIGNED_MENTOR_HEADER;
   const mentorCell = (r: DomainCandidateRow) => ({ [mentorHeader]: input.mentorOf?.(r) ?? "" });
 
+  const complete = kind === "complete";
   const headers = [
     "Rank",
-    "Name",
+    "Phone",
+    ...(input.includeNames === false ? [] : ["Name"]),
     "Status",
     "Not Shortlisted Because",
+    ...(complete && input.secondLookOf ? ["Cross-check Suggestion"] : []),
     "Priority",
     "Rank Score",
     "Domain",
@@ -265,18 +292,24 @@ export function domainCsv(input: DomainCsvInput): { headers: string[]; rows: Rec
     mentorHeader,
     "Internal Stage",
     "Internal Product",
+    ...(input.pastInterviewsOf ? ["Past Interview Details"] : []),
+    ...(input.sentEarlierOf ? ["Sent In Earlier Batch"] : []),
     "Signals Used",
     "Signals",
-    ...(kind === "complete" ? ["Scored By", "Phone", "User ID"] : []),
+    ...(complete ? ["Scored By", "User ID"] : []),
+    ...(complete && input.usageOf ? USAGE_HEADERS : []),
   ];
 
   const sheetCells = (r: DomainCandidateRow): Record<string, string> => ({
-    Name: r.name,
+    ...(input.includeNames === false ? {} : { Name: r.name }),
     Domain: input.domain.trim(),
     Resume: r.resumeUrl,
     Phone: r.phone ?? "",
     "User ID": r.userId ?? "",
     ...Object.fromEntries(sheetColumns.map(([h, key]) => [h, String(r[key] ?? "")])),
+    ...(input.pastInterviewsOf ? { "Past Interview Details": input.pastInterviewsOf(r) } : {}),
+    ...(input.sentEarlierOf ? { "Sent In Earlier Batch": input.sentEarlierOf(r) } : {}),
+    ...(complete && input.usageOf ? usageCells(input.usageOf(r)) : {}),
   });
 
   const rows: Record<string, string>[] = outcomes.map((c) => ({
@@ -300,6 +333,7 @@ export function domainCsv(input: DomainCsvInput): { headers: string[]; rows: Rec
     "Signals Used": c.signalsUsed ?? "",
     Signals: (c.signals ?? []).map((s) => `• ${s}`).join("\n"),
     "Scored By": c.scoredBy ?? "",
+    ...(complete && input.secondLookOf ? { "Cross-check Suggestion": c.shortlisted ? "" : input.secondLookOf(c) } : {}),
   }));
   for (const u of unscored) {
     rows.push({

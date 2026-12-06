@@ -1,11 +1,16 @@
 import { NextResponse } from "next/server";
 import { screenDomainCandidate, type DomainScreenResult } from "@/lib/domain-screen";
+import { collectLlmUsage } from "@/lib/llm/context";
+import { callUsage } from "@/lib/llm/run-usage";
 import type { DomainCandidateRow } from "@/lib/types";
 
 /**
  * Domain Shortlisting — screen ONE candidate. A route handler (not a server action)
  * so the browser can keep many candidates in flight at once; server actions from one
  * page run one at a time, which is what made big sheets slow.
+ *
+ * The reply carries the request's `usage`: tokens in / out, their list cost and the time taken
+ * (src/lib/llm/run-usage.ts), which the page adds up into the run's cost.
  */
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -50,7 +55,8 @@ export async function POST(req: Request) {
       CANDIDATE_MS,
     );
   });
-  const result = await Promise.race([
+  const started = performance.now();
+  const { tally, done } = collectLlmUsage(() =>
     screenDomainCandidate(row, {
       domain: text(o.domain, 3_000),
       mandatory: text(o.mandatory, 1_000),
@@ -58,8 +64,11 @@ export async function POST(req: Request) {
       useGithub: Boolean(o.useGithub),
       requireExperience: Boolean(o.requireExperience),
       checkPresentation: Boolean(o.checkPresentation),
-    }).finally(() => clearTimeout(timer)),
-    timedOut,
-  ]);
-  return NextResponse.json({ result });
+      // The team's clarifications and what earlier batches taught (both filtered in the prompt builder).
+      remarks: text(o.remarks, 1_500),
+      companyLearning: text(o.companyLearning, 3_000),
+    }),
+  );
+  const result = await Promise.race([done.finally(() => clearTimeout(timer)), timedOut]);
+  return NextResponse.json({ result, usage: callUsage(tally, performance.now() - started) });
 }

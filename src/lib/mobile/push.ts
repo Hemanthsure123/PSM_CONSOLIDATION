@@ -148,6 +148,19 @@ function inboxData(d: Record<string, string>): Record<string, string> {
   return out;
 }
 
+/**
+ * The keys among [keys] that already have a push (one indexed read). The once-a-minute loops ask this
+ * once per pass and call pushToUser only for the others, instead of an insert attempt per key every
+ * minute (each also used up a sequence value). pushToUser still claims every key itself, so two passes
+ * that race never send twice.
+ */
+export async function sentDedupeKeys(keys: string[]): Promise<Set<string>> {
+  const unique = [...new Set(keys)];
+  if (!unique.length) return new Set();
+  const rows = await query<{ dedupe_key: string }>("select dedupe_key from app.notifications where dedupe_key = any($1::text[])", [unique]);
+  return new Set(rows.map((r) => r.dedupe_key));
+}
+
 /** Sends to every device of the user. Returns how many devices got it (0 = none signed in). */
 export async function pushToUser(p: PushRequest): Promise<{ delivered: number; skipped: boolean }> {
   const text = inboxText(p.kind, p.data);

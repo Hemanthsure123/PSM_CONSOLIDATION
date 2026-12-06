@@ -468,6 +468,8 @@ export interface DomainReportResult {
   pdfError?: string;
   /** True when the run was asked not to build a PDF report (link is ""). */
   reportSkipped?: boolean;
+  /** Whether the run was written to the screening ledger (absent = not asked). */
+  ledger?: import("@/lib/screening-ledger-rows").LedgerStatus;
 }
 
 /** Per-source-bucket count, used by dashboards. */

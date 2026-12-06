@@ -462,13 +462,15 @@ export async function markPending(jobId: string, keys: string[], field: "github_
 }
 
 /**
- * Housekeeping: candidate checkpoints of jobs finished more than 30 days ago (the jobs themselves
- * stay), and resume / judgement cache rows nobody used for 90 days.
+ * Housekeeping: candidate checkpoints of jobs finished more than 400 days ago (the jobs themselves
+ * stay), and resume / judgement cache rows nobody used for 90 days. 400 days, not 30 (2026-12-06):
+ * the per-candidate results are what shortlists are evaluated against later (company decisions
+ * arrive weeks after a run), the same window as company_shares and job_applications.
  */
 export async function pruneOldCheckpoints(): Promise<void> {
   await query(
     `delete from automation.job_candidates c using automation.jobs j
-      where c.job_id = j.id and j.finished_at < now() - interval '30 days'`,
+      where c.job_id = j.id and j.finished_at < now() - interval '400 days'`,
   ).catch(() => undefined);
   await pruneContentCaches();
 }

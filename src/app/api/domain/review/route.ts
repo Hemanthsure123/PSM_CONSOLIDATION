@@ -1,5 +1,7 @@
 import { NextResponse } from "next/server";
 import { reviewDomainProjects } from "@/lib/domain-project-review";
+import { collectLlmUsage } from "@/lib/llm/context";
+import { callUsage } from "@/lib/llm/run-usage";
 import type { DomainProjectReviewResult } from "@/lib/types";
 
 /**
@@ -55,14 +57,13 @@ export async function POST(req: Request) {
       REVIEW_MS,
     );
   });
+  const started = performance.now();
   try {
-    const result = await Promise.race([
-      reviewDomainProjects({ id, repos }, text(body.domain, 3_000), text(body.mandatory, 1_000), { refresh: body.refresh === true }).finally(() =>
-        clearTimeout(timer),
-      ),
-      timedOut,
-    ]);
-    return NextResponse.json({ result });
+    const { tally, done } = collectLlmUsage(() =>
+      reviewDomainProjects({ id, repos }, text(body.domain, 3_000), text(body.mandatory, 1_000), { refresh: body.refresh === true }),
+    );
+    const result = await Promise.race([done.finally(() => clearTimeout(timer)), timedOut]);
+    return NextResponse.json({ result, usage: callUsage(tally, performance.now() - started) });
   } catch (err) {
     console.error("[domain-review] crashed:", err);
     return NextResponse.json({ error: "The project review failed — try again." }, { status: 500 });

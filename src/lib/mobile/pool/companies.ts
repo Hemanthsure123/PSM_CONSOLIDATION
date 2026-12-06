@@ -23,7 +23,7 @@ import {
 import { loadRequirements } from "@/lib/mobile/pool/requirements-store";
 import { normRound, phone10 } from "@/lib/mobile/preps/parse";
 import { readPrepSnapshot } from "@/lib/mobile/preps/sheet";
-import { companiesSchemaReady } from "@/lib/mobile/pool/schema";
+import { companiesSchemaReady, MASTER_READ_MARK } from "@/lib/mobile/pool/schema";
 import { ownStatusOf } from "@/lib/mobile/pool/shares";
 import { lastSharesSync } from "@/lib/mobile/pool/shares-store";
 import { listRoster, matchMentor, type RosterUser } from "@/lib/mobile/roster";
@@ -100,8 +100,12 @@ async function loadAll(): Promise<{ list: CompanyFull[]; meta: CompaniesMeta }> 
     ),
     loadStarts(roster),
     lastSharesSync(),
+    // The master's last read: the sync's mark (listed_at now moves only when a row changes or once a
+    // day); max(listed_at) still answers for reads stored before the mark existed.
     query<{ master: Date | null; hubspot: Date | null }>(
-      "select (select max(listed_at) from app.crp_requirements) as master, (select max(fetched_at) from app.hubspot_deals where error is null) as hubspot",
+      `select greatest((select max(listed_at) from app.crp_requirements), (select at from app.sync_marks where name = $1)) as master,
+              (select max(fetched_at) from app.hubspot_deals where error is null) as hubspot`,
+      [MASTER_READ_MARK],
     ),
   ]);
   const shares: ShareFact[] = shareRows.map((r) => {

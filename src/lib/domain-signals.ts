@@ -26,6 +26,8 @@ export interface SignalsContext {
   shortlisted: number;
   /** The eligible pool was looked up for this run (a phone / user id column was mapped). */
   poolChecked: boolean;
+  /** Internally assessed people were ranked first (absent = yes, the older behaviour). */
+  internalFirst?: boolean;
 }
 
 export const GITHUB_STATUS_TEXT: Record<DomainGithubStatus, string> = {
@@ -115,7 +117,8 @@ export function candidateKeywordSignals(c: DomainCandidateOutcome, ctx: SignalsC
 export function candidateSignals(c: DomainCandidateOutcome, ctx: SignalsContext): string[] {
   const out: string[] = [];
   const parts = rankParts(c, ctx.useGithub, ctx.checkPresentation, ctx.useDsa);
-  const prio = c.priority && c.priority > 0 ? PRIORITY_TEXT[c.priority as 1 | 2 | 3] : "";
+  // Best résumé first: the priority group doesn't order anyone, so it isn't quoted as a reason.
+  const prio = ctx.internalFirst !== false && c.priority && c.priority > 0 ? PRIORITY_TEXT[c.priority as 1 | 2 | 3] : "";
 
   // Where they landed, and why there.
   if (c.shortlisted) out.push(`Shortlisted at rank ${c.rank} of ${ctx.shortlisted}${prio ? ` · ${prio}` : ""}`);
@@ -123,11 +126,12 @@ export function candidateSignals(c: DomainCandidateOutcome, ctx: SignalsContext)
   else out.push(`Not shortlisted — ${c.outcomeReason}`);
   if (c.rank) {
     const bits = [`domain fit ${parts.fit}`];
+    if (parts.evidence) bits.push(`work evidence +${parts.evidence}`);
     if (ctx.useGithub) bits.push(`GitHub +${parts.github}`);
     if (ctx.useDsa) bits.push(`DSA +${parts.dsa}`);
     if (ctx.checkPresentation) bits.push(`presentation +${parts.presentation}`);
     out.push(
-      `Rank score ${parts.total} = ${bits.join(" + ")}${isAssessed(c.internal) ? " — assessed candidates are ordered by internal stage first (TR-2 → TR-1 → assessment), then by this score" : ""}`,
+      `Rank score ${parts.total} = ${bits.join(" + ")}${isAssessed(c.internal) && ctx.internalFirst !== false ? " — assessed candidates are ordered by internal stage first (TR-2 → TR-1 → assessment), then by this score" : ""}`,
     );
   }
 
@@ -165,7 +169,7 @@ export function candidateSignals(c: DomainCandidateOutcome, ctx: SignalsContext)
       if (gaps.length) out.push(`Mandatory not proven in their code: ${gaps.join(", ")}`);
       if (c.githubClaimedNotFound?.length) out.push(`On the resume but not found in their code: ${c.githubClaimedNotFound.join(", ")}`);
       const extra = githubTechsNotOnResume(c);
-      if (githubStrengthNotOnResume(c)) out.push(`Strong domain code on GitHub that the resume doesn't show${extra.length ? ` (${extra.join(", ")})` : ""}`);
+      if (githubStrengthNotOnResume(c, ctx.internalFirst !== false)) out.push(`Strong domain code on GitHub that the resume doesn't show${extra.length ? ` (${extra.join(", ")})` : ""}`);
       if (c.githubAiLikelihood === "medium" || c.githubAiLikelihood === "high") out.push(`AI-commit signal ${c.githubAiLikelihood}: ${clip(c.githubAiSummary, 160)}`);
     } else if (c.githubStatus !== "off") {
       out.push(`GitHub: ${GITHUB_STATUS_TEXT[c.githubStatus]}${c.githubNote ? ` — ${clip(c.githubNote, 140)}` : ""}`);

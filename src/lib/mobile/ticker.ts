@@ -26,31 +26,61 @@ import { suggestionsTick } from "@/lib/mobile/pool/suggestions";
  * A sleeping free Render instance doesn't tick; POST /api/automation/tick (the sheet's 5-minute
  * sweep or any cron) wakes it and runs one pass.
  */
-const g = globalThis as unknown as { __mobileTicker?: NodeJS.Timeout; __recReqAt?: number };
+const g = globalThis as unknown as { __mobileTicker?: NodeJS.Timeout; __recReqAt?: number; __mobileTickRunning?: boolean; __tickBeside?: Set<string> };
 const EVERY_MS = 60_000;
 
 const short = (err: unknown) => (err instanceof Error ? err.message.slice(0, 200) : String(err));
 
-/** One pass of both syncs; a failure of one never stops the other. */
-export async function mobileTick(): Promise<{ tasks: { checked: number; pushed: number } | null; preps: { checked: number; pushed: number } | null }> {
-  const [tasks, preps, kit, pool, shares, academy] = await Promise.allSettled([
+type TickResult = { tasks: { checked: number; pushed: number } | null; preps: { checked: number; pushed: number } | null; skipped?: boolean };
+
+/**
+ * One pass of both syncs; a failure of one never stops the other. One pass at a time per process: a
+ * pass that is still running (a slow sheet read) makes the next minute's tick, or a POST
+ * /api/automation/tick, skip instead of starting a second pass beside it (skipped: nothing checked
+ * or pushed, as the steps' own guards answered when two passes overlapped).
+ */
+export async function mobileTick(): Promise<TickResult> {
+  if (g.__mobileTickRunning) return { tasks: { checked: 0, pushed: 0 }, preps: { checked: 0, pushed: 0 }, skipped: true };
+  g.__mobileTickRunning = true;
+  try {
+    return await tickOnce();
+  } finally {
+    g.__mobileTickRunning = false;
+  }
+}
+
+/**
+ * Starts a step that can take minutes beside the pass (one run of it at a time), so the pass stays
+ * short and the next minute's pushes are never held back by it. Its failure is logged.
+ */
+function beside(name: string, work: () => Promise<unknown>, failed: string): void {
+  const running = (g.__tickBeside ??= new Set<string>());
+  if (running.has(name)) return;
+  running.add(name);
+  void work()
+    .catch((err) => console.warn(failed, short(err)))
+    .finally(() => running.delete(name));
+}
+
+async function tickOnce(): Promise<TickResult> {
+  // Meetings (emails, Meet artifacts) and interrupted call recordings: transcribing one takes minutes.
+  beside("prep-work", prepWorkTick, "[mobile] prep documents, meetings and calls tick failed:");
+  // Free plan: 01:00–06:30 IST, resumes read ahead into the cache while nothing else runs (never throws).
+  beside("preread", () => prereadTick(), "[preread] tick failed:");
+  const [tasks, preps, pool, shares, academy] = await Promise.allSettled([
     syncAssignments(),
     syncPrepNotifications(),
-    prepWorkTick(),
     poolTick(),
     sharesTick(),
     academyTick(),
     // 1.15.0: the 19:30 day summary and the Monday applying nudge (never throws).
     engagementTick(),
-    // Free plan: 01:00–06:30 IST, resumes read ahead into the cache while nothing else runs (never throws).
-    prereadTick(),
   ]);
   if (tasks.status === "rejected") console.warn("[mobile] task tick failed:", short(tasks.reason));
   if (pool.status === "rejected") console.warn("[mobile] pool tick failed:", short(pool.reason));
   if (shares.status === "rejected") console.warn("[mobile] company shares tick failed:", short(shares.reason));
   if (academy.status === "rejected") console.warn("[mobile] Academy interview / digest tick failed:", short(academy.reason));
   if (preps.status === "rejected") console.warn("[mobile] prep tick failed:", short(preps.reason));
-  if (kit.status === "rejected") console.warn("[mobile] prep documents, meetings and calls tick failed:", short(kit.reason));
   return { tasks: tasks.status === "fulfilled" ? tasks.value : null, preps: preps.status === "fulfilled" ? preps.value : null };
 }
 

@@ -2,6 +2,7 @@ import "server-only";
 import { google, type sheets_v4 } from "googleapis";
 import { query, transaction } from "@/lib/db/client";
 import { buildApplications, type BuiltApplications, findApplicationColumns, internalSheetsOf, mapLimit, type PoolLookup } from "@/lib/mobile/pool/applications";
+import { STAMP_REFRESH } from "@/lib/mobile/pool/schema";
 import { type MasterRequirement, pickTabs, type SheetTab, type TabInfo } from "@/lib/mobile/pool/shares";
 import { getSheets, withSheetsRetry } from "@/lib/sheets";
 import { teamStatus, withTeam } from "@/lib/team/google";
@@ -159,6 +160,9 @@ export async function writeApplications(
     const added: { uid: string; jobId: string; appliedAt: Date | null }[] = [];
     for (let i = 0; i < apps.length; i += 400) {
       const c = apps.slice(i, i + 400);
+      // An application this read leaves as it is isn't rewritten (nor returned: [written] counts the rows
+      // written). Removal is found by comparing reads below, never by last_seen_at, which moves only on a
+      // change, a re-add, or once a day (STAMP_REFRESH).
       const res = await tx.query(
         `insert into app.job_applications (sheet_id, tab, tab_gid, uid, job_id, phone, source, applied_at, resume_url)
          select $1, t, gid, u, j, ph, src, at, ru
@@ -168,6 +172,11 @@ export async function writeApplications(
          on conflict (sheet_id, uid, job_id) do update set
            tab = excluded.tab, tab_gid = excluded.tab_gid, phone = excluded.phone, source = excluded.source,
            applied_at = excluded.applied_at, resume_url = excluded.resume_url, last_seen_at = now(), removed_at = null
+         where (app.job_applications.tab, app.job_applications.tab_gid, app.job_applications.phone, app.job_applications.source,
+                app.job_applications.applied_at, app.job_applications.resume_url)
+               is distinct from (excluded.tab, excluded.tab_gid, excluded.phone, excluded.source, excluded.applied_at, excluded.resume_url)
+            or app.job_applications.removed_at is not null
+            or app.job_applications.last_seen_at < now() - interval '${STAMP_REFRESH}'
          returning (xmax = 0) as inserted, uid, job_id, applied_at`,
         [
           sheetId,
@@ -231,7 +240,9 @@ export async function syncApplications(input: {
          from jsonb_to_recordset($1::jsonb) as x(sheet_id text, company text, job_ids jsonb)
        on conflict (sheet_id) do update set company = excluded.company, job_ids = excluded.job_ids, listed_at = now(),
          updated_at = case when (app.internal_sheets.company, app.internal_sheets.job_ids) is distinct from (excluded.company, excluded.job_ids)
-                           then now() else app.internal_sheets.updated_at end`,
+                           then now() else app.internal_sheets.updated_at end
+       where (app.internal_sheets.company, app.internal_sheets.job_ids) is distinct from (excluded.company, excluded.job_ids)
+          or app.internal_sheets.listed_at < now() - interval '${STAMP_REFRESH}'`,
       [JSON.stringify(sheets.map((s) => ({ sheet_id: s.sheetId, company: s.company.slice(0, 200), job_ids: s.jobIds })))],
     );
     const states = new Map(

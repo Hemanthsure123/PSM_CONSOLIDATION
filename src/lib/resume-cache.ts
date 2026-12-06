@@ -39,14 +39,27 @@ function quiet(where: string, err: unknown): void {
   console.warn(`[resume-cache] ${where} unavailable (${msg.slice(0, 160)}) — working without the cache.`);
 }
 
+/**
+ * used_at only drives the RETENTION_DAYS prune, so a read touches it at most once a day (a separate,
+ * fire-and-forget update) instead of rewriting the row — and its large data — on every read.
+ */
+const TOUCH_AFTER = "1 day";
+
 export async function readResumeCache<T>(hash: string, kind: "pdf" | "ocr", version: number): Promise<T | null> {
   if (!enabled()) return null;
   try {
-    const rows = await query<{ data: T }>(
-      `update automation.resume_cache set used_at = now()
-        where content_hash = $1 and kind = $2 and version = $3 returning data`,
+    const rows = await query<{ data: T; stale: boolean }>(
+      `select data, used_at < now() - interval '${TOUCH_AFTER}' as stale from automation.resume_cache
+        where content_hash = $1 and kind = $2 and version = $3`,
       [hash, kind, version],
     );
+    if (rows[0]?.stale) {
+      void query(
+        `update automation.resume_cache set used_at = now()
+          where content_hash = $1 and kind = $2 and version = $3 and used_at < now() - interval '${TOUCH_AFTER}'`,
+        [hash, kind, version],
+      ).catch((err) => quiet("resume cache touch", err));
+    }
     return rows[0]?.data ?? null;
   } catch (err) {
     quiet("resume cache read", err);
@@ -70,10 +83,15 @@ export async function writeResumeCache(hash: string, kind: "pdf" | "ocr", versio
 export async function readJudgement<T>(key: string): Promise<{ data: T; scoredBy: string } | null> {
   if (!enabled()) return null;
   try {
-    const rows = await query<{ data: T; scored_by: string }>(
-      "update automation.judgement_cache set used_at = now() where key = $1 returning data, scored_by",
+    const rows = await query<{ data: T; scored_by: string; stale: boolean }>(
+      `select data, scored_by, used_at < now() - interval '${TOUCH_AFTER}' as stale from automation.judgement_cache where key = $1`,
       [key],
     );
+    if (rows[0]?.stale) {
+      void query(`update automation.judgement_cache set used_at = now() where key = $1 and used_at < now() - interval '${TOUCH_AFTER}'`, [key]).catch((err) =>
+        quiet("judgement cache touch", err),
+      );
+    }
     return rows[0] ? { data: rows[0].data, scoredBy: rows[0].scored_by } : null;
   } catch (err) {
     quiet("judgement cache read", err);

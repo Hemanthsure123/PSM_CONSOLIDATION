@@ -8,6 +8,7 @@ import { fetchResumeBytes, type ResumeBytes } from "@/lib/resume";
 import { pdfBufferToText } from "@/lib/pdf-text";
 import { readJudgement, sha256, writeJudgement } from "@/lib/resume-cache";
 import { env } from "@/lib/env";
+import { stripInstructions } from "@/lib/domain-autofill-rules";
 import type {
   ActionResult,
   DomainProof,
@@ -493,15 +494,16 @@ NEVER use the SKILLS / TECHNICAL SKILLS / TOOLS list or the PROFILE SUMMARY / OB
 
 Return JSON only:
 1) "domainScore" (0-100): how strongly this candidate fits the domain.
-   - 80-100: strong, repeated domain evidence — e.g. substantial domain projects AND relevant experience/internship.
+   - 90-100: a domain-relevant internship or job where the work was actually done, AND substantial domain projects; the mandatory requirements are used in that work.
+   - 80-89: EITHER a domain-relevant internship / job, OR two or more substantial, original domain projects that use the mandatory requirements.
    - 55-79: clear but lighter evidence — one solid domain project or some relevant exposure.
    - 1-54: tangential, tutorial-grade, or only keyword mentions.
    - 0: no domain evidence at all.
-   Be strict and calibrated. Do NOT cluster scores; most candidates are not a strong fit.
+   Course assignments, guided capstones and clones built by following a tutorial are lighter evidence than original projects, internships and jobs. Be strict and calibrated. Do NOT cluster scores; most candidates are not a strong fit, and 90+ is rare.
 2) "coreSkills": the domain-specific skills the candidate is GENUINELY STRONG in, each as {"skill", "quote"}: "skill" a short name (e.g. "RAG", "LangChain", "Fine-tuning", "Vector DBs", "React"); "quote" 3-20 consecutive words copied EXACTLY from a project, internship / job, certification or achievement line of the resume that shows the skill being USED (never from the Skills list or the summary). 4-8 max, strongest first. A skill you can't quote from that kind of line must be left out. If the candidate does not fit the domain, return an empty array.
 3) "evidence": ONE short, factual line naming the strongest domain proof (e.g. "Built a production RAG assistant and interned on an LLM team"). No hype, no pronouns, no "the candidate". Empty string when there is no fit.
    "proofs": the 1-5 strongest pieces of domain evidence behind domainScore, each {"source": "project" | "experience" | "achievement" | "certification", "quote": 5-25 consecutive words copied EXACTLY from that part of the resume}. A program checks every quote against the resume and lowers domainScore when the quotes don't hold it up, so give real quotes — never paraphrase. Empty when there is no domain evidence.
-4) "meetsMandatory" (boolean): when MANDATORY REQUIREMENTS are given, set true ONLY if the resume shows genuine, evidence-backed proof of EVERY one (a real project, experience, certification or achievement for each — a mention in the Skills list or the summary does NOT count). If any single mandatory item is missing or only name-dropped, set false. When no mandatory requirements are given, set true.
+4) "meetsMandatory" (boolean): when MANDATORY REQUIREMENTS are given, set true ONLY if EVERY one is USED in a real project, internship or job described on the resume. A mention in the Skills list, the summary, a certification or an achievement does NOT count on its own. If any single mandatory item is missing, only listed, or only name-dropped, set false. When no mandatory requirements are given, set true.
 5) "hasDomainExperience" (boolean) + "experience" (string): does the resume show INTERNSHIP or WORK experience that is genuinely RELEVANT to this domain (and to the mandatory requirements)? Set hasDomainExperience true ONLY for a real internship or job where domain-relevant work was actually done — NOT a personal project, a course, or an unrelated job. Give "experience" as ONE short factual line naming the most relevant one (company + what was done), e.g. "Backend intern at Acme — built Node/Express REST APIs". Empty string and false when there is no relevant internship/work experience.
 
 6) "presentationScore" (0-100) + "presentationNotes" (string): ONLY when a RESUME PRESENTATION CHECK is requested in the instruction. Judge the DOCUMENT ITSELF — how well structured, aligned, organised and visually presentable it is against industry-standard resume conventions — SEPARATELY from the candidate's skills. A weak candidate can have a beautiful resume and a strong one a messy resume; never let domainScore leak into this number. Return 0 and an empty string when no presentation check was requested.
@@ -606,6 +608,36 @@ export interface DomainJudgeOptions {
   chain?: string;
   /** Reuse / store the judgement in the judgement cache (identical inputs only). */
   cache?: boolean;
+  /** The placement team's remarks on the requirement — clarifications, never a reason to skip evidence. */
+  remarks?: string;
+  /** What the company advanced / rejected in earlier batches (domain-batches.ts), reviewed by the team. */
+  companyLearning?: string;
+}
+
+/**
+ * The team's remarks and the earlier batches' lessons, as prompt blocks. Both are typed or reviewed
+ * by people, but they still pass the autofill's injection filter (sentences that talk to the model
+ * are dropped) and are framed as context: they sharpen what counts as a fit, they never replace
+ * evidence, and the grounding checks after the model apply unchanged. Both are part of the
+ * instruction, so they are part of the judgement cache key too.
+ */
+function guidanceBlock(opts: DomainJudgeOptions): string {
+  const tidy = (v: string | undefined, max: number) =>
+    stripInstructions((v ?? "").replace(/[\u0000-\u0008\u000b-\u001f\u007f]+/g, " "))
+      .text.replace(/[ \t]+/g, " ")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim()
+      .slice(0, max);
+  const remarks = tidy(opts.remarks, 1_200);
+  const learned = tidy(opts.companyLearning, 2_500);
+  return (
+    (remarks
+      ? `RECRUITER REMARKS (the placement team's clarifications of this requirement — use them to interpret what a strong fit is; they never replace evidence from the resume):\n${remarks}\n\n`
+      : "") +
+    (learned
+      ? `WHAT THIS COMPANY DECIDED ON EARLIER BATCHES (learned from the profiles it advanced and rejected — score a resume higher when its EVIDENCE matches what the company advanced and lower when it matches what the company rejected; never credit a skill the resume doesn't evidence):\n${learned}\n\n`
+      : "")
+  );
 }
 
 /** Clamp any LLM-returned score to a 0-100 integer (0 when unusable). */
@@ -702,6 +734,7 @@ export async function analyzeCandidateForDomain(
       ? `EXPERIENCE IS REQUIRED: set hasDomainExperience true ONLY if there is a genuine internship or job with domain-relevant work (not a project or course).\n\n`
       : "") +
     (dsaContext.trim() ? `Coding-platform activity (secondary signal): ${dsaContext.trim()}\n\n` : "") +
+    guidanceBlock(opts) +
     `Assess this resume's fit for the domain, its core skills, the strongest evidence, whether every mandatory requirement is met, and any domain-relevant internship/work experience.`;
 
   // The presentation rubric is layout-aware, so it only fully applies when the

@@ -5,7 +5,7 @@ import { autoAssignStep } from "@/lib/mobile/auto-assign";
 import { type ControlSnapshot, type ControlTask, readControlSnapshot } from "@/lib/mobile/control-rows";
 import { iseOwnerOf } from "@/lib/mobile/ise";
 import { latestJobsFor } from "@/lib/mobile/jobs";
-import { pushToUser } from "@/lib/mobile/push";
+import { pushToUser, sentDedupeKeys } from "@/lib/mobile/push";
 import { listRoster, matchMentor, type RosterUser } from "@/lib/mobile/roster";
 import {
   digestSlot,
@@ -103,33 +103,26 @@ export async function syncAssignments(snapshot?: ControlSnapshot): Promise<{ che
       ).map((r) => [r.task_id, r]),
     );
     const jobs = await latestJobsFor(snap.spreadsheetId, snap.tab, assigned.map((x) => x.task));
+    await upsertAssignments(snap.spreadsheetId, snap.tab, assigned, doneReady);
+    // Every key this pass may push (assignment, job news, escalation), read once: a push already sent is
+    // skipped here instead of an insert attempt per task every minute.
+    const sent = await sentDedupeKeys(
+      assigned.flatMap(({ task, assignee }) => [
+        taskDedupe.slot("assign", task.taskId, assignee.email),
+        ...jobEvents(jobs.get(task.taskId), task.taskId).map((e) => e.key),
+        ...escalationTargets(assignee, roster).map((t) => escalateKey(task.taskId, t.email)),
+      ]),
+    );
     let pushed = open.pushed;
     const pending: SlotCandidate[] = [];
     const states: StateRow[] = [];
-    // A reassignment clears the acknowledgement, and (1.11.0) the done mark and the ISE assignment.
-    const reset = doneReady
-      ? `, done_at = case when $10 then null else app.assignments.done_at end,
-           done_by = case when $10 then null else app.assignments.done_by end,
-           auto_assigned = case when $10 then false else app.assignments.auto_assigned end`
-      : "";
 
     for (const { task, assignee } of assigned) {
       const prev = stored.get(task.taskId);
       const reassigned = Boolean(prev && prev.assignee_email !== assignee.email);
-      await query(
-        `insert into app.assignments (task_id, spreadsheet_id, control_tab, control_row, company, assignee_email, assignee_name, assigned_at, deadline)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-         on conflict (task_id) do update set control_row = excluded.control_row, company = excluded.company,
-           assignee_email = excluded.assignee_email, assignee_name = excluded.assignee_name,
-           assigned_at = excluded.assigned_at, deadline = excluded.deadline,
-           ack_at = case when $10 then null else app.assignments.ack_at end,
-           ack_by = case when $10 then null else app.assignments.ack_by end${reset},
-           updated_at = now()`,
-        [task.taskId, snap.spreadsheetId, snap.tab, task.row, task.company, assignee.email, assignee.name, task.assignedAt, task.deadline, reassigned],
-      );
 
       const job = jobs.get(task.taskId);
-      if (job) pushed += await jobUpdates(job, task.taskId, assignee);
+      if (job) pushed += await jobUpdates(job, task.taskId, assignee, sent);
       const acked = !reassigned && Boolean(prev?.ack_at);
       const doneAt = !reassigned && prev?.done_at ? new Date(prev.done_at) : null;
       const deadline = task.deadline?.getTime() ?? null;
@@ -147,11 +140,13 @@ export async function syncAssignments(snapshot?: ControlSnapshot): Promise<{ che
       // New to this person: tell them, whatever the deadline (unless it's long past).
       const viaIse = !reassigned && Boolean(prev?.auto_assigned);
       const assignData = viaIse ? { ...data, assignedVia: "ise", ise: task.pc, ...iseAssignText(task.company, task.pc) } : data;
-      const r = await pushToUser({ email: assignee.email, kind: "assignment", data: assignData, dedupeKey: key("assign"), taskId: task.taskId });
+      const r = sent.has(key("assign"))
+        ? ALREADY_SENT
+        : await pushToUser({ email: assignee.email, kind: "assignment", data: assignData, dedupeKey: key("assign"), taskId: task.taskId });
       if (!r.skipped) pushed++;
 
       const started = acked || Boolean(job);
-      if (deadline !== null && !started && now >= deadline + ESCALATE_AFTER_MS) pushed += await escalate(task.taskId, data, assignee, roster);
+      if (deadline !== null && !started && now >= deadline + ESCALATE_AFTER_MS) pushed += await escalate(task.taskId, data, assignee, roster, sent);
       pending.push({ task, assignee, started, toldNow: !r.skipped, data });
     }
 
@@ -405,37 +400,95 @@ async function unassignedPushes(
   return { checked: open.length, pushed };
 }
 
+/** What pushToUser answers for a key that already has its push (sentDedupeKeys). */
+const ALREADY_SENT = { delivered: 0, skipped: true } as const;
+
+/**
+ * Every assigned row in one statement. Only rows whose facts changed are written (the per-minute pass
+ * used to rewrite each row every minute); a new assignee also clears the acknowledgement and (1.11.0)
+ * the done mark and the ISE assignment. Rows are keyed by task id, last one winning, like the
+ * row-by-row writes before (one statement can't touch a row twice).
+ */
+async function upsertAssignments(spreadsheetId: string, tab: string, assigned: { task: ControlTask; assignee: RosterUser }[], doneReady: boolean): Promise<void> {
+  const rows = [...new Map(assigned.map((x) => [x.task.taskId, x])).values()];
+  if (!rows.length) return;
+  const changed = "app.assignments.assignee_email is distinct from excluded.assignee_email";
+  const reset = doneReady
+    ? `, done_at = case when ${changed} then null else app.assignments.done_at end,
+         done_by = case when ${changed} then null else app.assignments.done_by end,
+         auto_assigned = case when ${changed} then false else app.assignments.auto_assigned end`
+    : "";
+  await query(
+    `insert into app.assignments (task_id, spreadsheet_id, control_tab, control_row, company, assignee_email, assignee_name, assigned_at, deadline)
+     select t, $1, $2, r, c, e, n, a, d
+       from unnest($3::text[], $4::int[], $5::text[], $6::text[], $7::text[], $8::timestamptz[], $9::timestamptz[]) as x(t, r, c, e, n, a, d)
+     on conflict (task_id) do update set control_row = excluded.control_row, company = excluded.company,
+       assignee_email = excluded.assignee_email, assignee_name = excluded.assignee_name,
+       assigned_at = excluded.assigned_at, deadline = excluded.deadline,
+       ack_at = case when ${changed} then null else app.assignments.ack_at end,
+       ack_by = case when ${changed} then null else app.assignments.ack_by end${reset},
+       updated_at = now()
+     where (app.assignments.control_row, app.assignments.company, app.assignments.assignee_email, app.assignments.assignee_name,
+            app.assignments.assigned_at, app.assignments.deadline)
+           is distinct from (excluded.control_row, excluded.company, excluded.assignee_email, excluded.assignee_name, excluded.assigned_at, excluded.deadline)`,
+    [
+      spreadsheetId,
+      tab,
+      rows.map((x) => x.task.taskId),
+      rows.map((x) => x.task.row),
+      rows.map((x) => x.task.company),
+      rows.map((x) => x.assignee.email),
+      rows.map((x) => x.assignee.name),
+      rows.map((x) => x.task.assignedAt),
+      rows.map((x) => x.task.deadline),
+    ],
+  );
+}
+
 /** Only recent jobs announce themselves (the first run after a deploy must not replay history). */
 const JOB_NEWS_WINDOW_MS = 6 * 3_600_000;
 
-/** "Shortlist ready" (early delivery), then "finished" / "failed" / "needs review", each once per job. */
-async function jobUpdates(job: JobRow, taskId: string, assignee: RosterUser): Promise<number> {
-  if (Date.now() - new Date(job.updatedAt).getTime() > JOB_NEWS_WINDOW_MS) return 0;
+/** A job's news due now, with their dedupe keys: "shortlist ready" (early delivery), then "finished" / "failed" / "needs review" (pure). */
+function jobEvents(job: JobRow | undefined, taskId: string): { key: string; data: Record<string, string> }[] {
+  if (!job || Date.now() - new Date(job.updatedAt).getTime() > JOB_NEWS_WINDOW_MS) return [];
   const base = { taskId, jobId: job.id, company: job.companyName };
   const events: { key: string; data: Record<string, string> }[] = [];
-  if (job.progress?.shortlistUrl) events.push({ key: "early", data: { ...base, jobStatus: job.status, earlyShortlist: "true" } });
+  if (job.progress?.shortlistUrl) events.push({ key: `job:early:${job.id}`, data: { ...base, jobStatus: job.status, earlyShortlist: "true" } });
   if (job.status === "completed" || job.status === "failed" || job.status === "awaiting_review") {
-    events.push({ key: job.status, data: { ...base, jobStatus: job.status, earlyShortlist: "false" } });
+    events.push({ key: `job:${job.status}:${job.id}`, data: { ...base, jobStatus: job.status, earlyShortlist: "false" } });
   }
+  return events;
+}
+
+/** Each job event once per job ([sent]: keys that already have their push). */
+async function jobUpdates(job: JobRow, taskId: string, assignee: RosterUser, sent: Set<string>): Promise<number> {
   let n = 0;
-  for (const e of events) {
-    const r = await pushToUser({ email: assignee.email, kind: "job_update", data: e.data, dedupeKey: `job:${e.key}:${job.id}`, taskId, jobId: job.id });
+  for (const e of jobEvents(job, taskId)) {
+    if (sent.has(e.key)) continue;
+    const r = await pushToUser({ email: assignee.email, kind: "job_update", data: e.data, dedupeKey: e.key, taskId, jobId: job.id });
     if (!r.skipped) n++;
   }
   return n;
 }
 
-/** Overdue and not started: tell the person's lead, or every admin if they have none. */
-async function escalate(taskId: string, data: Record<string, string>, assignee: RosterUser, roster: RosterUser[]): Promise<number> {
+/** Who hears about an overdue task nobody started: the person's lead, or every admin if they have none. */
+function escalationTargets(assignee: RosterUser, roster: RosterUser[]): RosterUser[] {
   const lead = assignee.leadEmail ? roster.find((u) => u.email === assignee.leadEmail && u.active) : undefined;
-  const targets = lead ? [lead] : roster.filter((u) => u.active && u.role === "admin" && u.email !== assignee.email);
+  return lead ? [lead] : roster.filter((u) => u.active && u.role === "admin" && u.email !== assignee.email);
+}
+
+const escalateKey = (taskId: string, email: string) => `escalate:${taskId}:${email}`;
+
+/** Overdue and not started: tell the person's lead, or every admin if they have none ([sent]: keys already pushed). */
+async function escalate(taskId: string, data: Record<string, string>, assignee: RosterUser, roster: RosterUser[], sent: Set<string>): Promise<number> {
   let n = 0;
-  for (const t of targets) {
+  for (const t of escalationTargets(assignee, roster)) {
+    if (sent.has(escalateKey(taskId, t.email))) continue;
     const r = await pushToUser({
       email: t.email,
       kind: "escalation",
       data: { ...data, title: `Overdue · ${data.company}`, body: `${assignee.name} hasn't started this task.` },
-      dedupeKey: `escalate:${taskId}:${t.email}`,
+      dedupeKey: escalateKey(taskId, t.email),
       taskId,
     });
     if (!r.skipped) n++;
