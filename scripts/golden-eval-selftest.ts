@@ -7,7 +7,7 @@
  * Run: npx tsx scripts/golden-eval-selftest.ts
  */
 import { auc, cohenKappa, groupedAuc, midranks, pairedBootstrap, seededRandom, spearman } from "../src/lib/evals/stats";
-import { calibrationMonotonic, computeGoldenMetrics, gate, metricOn, type GoldenLabels, type GoldenPrediction, type GoldenRow, type Thresholds } from "../src/lib/evals/golden-metrics";
+import { calibrationMonotonic, computeGoldenMetrics, gate, metricOn, stability, type GoldenLabels, type GoldenPrediction, type GoldenRow, type Thresholds } from "../src/lib/evals/golden-metrics";
 import { groupedAuc as ledgerGroupedAuc } from "../src/lib/screening-evals";
 import { rankCandidates, rankedOutcomes, type RankOptions } from "../src/lib/domain-ranking";
 import { MIN_DOMAIN_SCORE } from "../src/lib/domain-scoring";
@@ -161,6 +161,15 @@ const fl = gate(goldenItems, basePreds, failing, pins, T, { draws: 300 });
 ok("gate: failures above the limit fail", !fl.pass && fl.checks.some((c) => c.metric === "failRate" && !c.ok), fl.checks.filter((c) => !c.ok).map((c) => c.metric));
 const first = gate(goldenItems, null, basePreds, pins, T);
 ok("gate: first run (no baseline) checks limits only", first.pass && first.baseMetrics === null);
+
+// Stability between two runs on the same résumés.
+const st0 = stability(basePreds, basePreds);
+ok("stability: a run against itself never flips", st0.n === basePreds.length && st0.shortlistFlips === 0 && st0.mandatoryFlips === 0 && near(st0.scoreSpearman, 1) && st0.meanAbsScoreChange === 0, st0);
+const moved = basePreds.map((p, i) => (i < 10 ? { ...p, shortlisted: !p.shortlisted, meetsMandatory: !p.meetsMandatory, domainScore: (p.domainScore ?? 0) + 4 } : p));
+const st1 = stability(basePreds, moved);
+ok("stability: flips and score change counted", st1.shortlistFlips === 10 && st1.mandatoryFlips === 10 && near(st1.shortlistFlipRate, 10 / basePreds.length) && near(st1.meanAbsScoreChange, 40 / basePreds.length), st1);
+const partial = stability(basePreds, basePreds.slice(0, 5).map((p, i) => (i === 0 ? { ...p, status: "failed" as const } : p)));
+ok("stability: only résumés screened in both runs are paired", partial.n === 4, partial);
 
 // ── ranking (the production decision) ──────────────────────────────────────
 const C = (id: string, o: Partial<DomainCandidate> = {}): DomainCandidate =>

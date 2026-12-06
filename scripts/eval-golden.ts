@@ -132,7 +132,7 @@ function printGate(result: ReturnType<typeof import("../src/lib/evals/golden-met
 }
 
 async function main() {
-  const { gate } = await import("../src/lib/evals/golden-metrics");
+  const { gate, stability } = await import("../src/lib/evals/golden-metrics");
   const { items, jobs, version } = loadSet();
 
   if (flag("check")) {
@@ -166,6 +166,12 @@ async function main() {
     console.log(`Comparing ${A.label} (${A.code}, ${A.pinned}) → ${B.label} (${B.code}, ${B.pinned})\n`);
     const r = gate(items, A.predictions, B.predictions, { base: A.pinned, cand: B.pinned }, THRESHOLDS);
     printGate(r, true);
+    const s = stability(A.predictions, B.predictions);
+    const pct = (v: number | null) => (v === null ? "—" : `${(v * 100).toFixed(1)}%`);
+    console.log(
+      `\nStability (${s.n} screened in both): score ρ ${fmt(s.scoreSpearman)}, mean |change| ${fmt(s.meanAbsScoreChange, 1)} pts; ` +
+        `shortlist verdict flipped ${s.shortlistFlips} (${pct(s.shortlistFlipRate)}), meets-mandatory flipped ${s.mandatoryFlips} (${pct(s.mandatoryFlipRate)}).`,
+    );
     process.exit(r.pass ? 0 : 1);
   }
 

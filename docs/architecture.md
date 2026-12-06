@@ -508,8 +508,18 @@ before it ships: `npm run eval:golden -- --label "what changed"`.
   2.3 → 3.0 → 3.7 → 4.0 mean fit across the 0–54 / 55–69 / 70–84 / 85–100 bands.
 - **Noise:** an unchanged re-run passes the gate. Scores agree closely: test-retest ρ 0.94, mean change 4 points.
   - But between two identical runs, 15% of shortlist verdicts and 21% of "meets mandatory" verdicts flip.
-  - The cause: the judge runs at temperature 0.15 with the model's thinking on.
-  - This is the first change to put through the gate.
+  - The cause: the judge ran at temperature 0.15.
+- **Fix: temperature 0 and a fixed seed for the domain judge** (DOMAIN_SEED, part of the judgement cache key). It went through the gate:
+  - Two identical runs now agree completely: ρ 1.0 and 0 flips over 189 résumés.
+  - The complete run (198/198) passes against the baseline. Against the old settings:
+    - AUC vs fit ≥ 4: 0.83 (was 0.82);
+    - ρ: 0.71 (was 0.68);
+    - κ mandatory: 0.38 (was 0.33);
+    - precision: 0.77 (was 0.72);
+    - recall: 0.59 (was 0.55).
+  - AUC vs company is 0.67 (was 0.71): within tolerance and not significant with 120 decisions, but watch it as live decisions come in.
+  - This run is the accepted baseline.
+- `--compare <a> <b>` also prints stability: score ρ, mean change, and the shortlist / mandatory flip counts.
 
 ## 8. Known limits
 

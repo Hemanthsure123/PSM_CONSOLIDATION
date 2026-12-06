@@ -209,6 +209,8 @@ export interface GeminiGenOptions {
    * Gemini 3 takes a thinking level; Gemini 2.5 gets an equivalent token budget.
    */
   thinking?: "low" | "high";
+  /** Fixed sampling seed: with temperature 0 the same input gives the same answer far more often (omit = random). */
+  seed?: number;
   /** 1.17.0: what the call is for, in the usage meter (a surrounding llm context wins). */
   feature?: string;
 }
@@ -241,6 +243,7 @@ async function generateOnce(
         responseMimeType: "application/json",
         responseSchema: opts.schema,
         temperature: opts.temperature ?? 0.2,
+        ...(opts.seed !== undefined ? { seed: opts.seed } : {}),
         ...(opts.maxOutputTokens ? { maxOutputTokens: opts.maxOutputTokens } : {}),
         ...(opts.thinking ? { thinkingConfig: thinkingConfig(modelName, opts.thinking) } : {}),
       } as GenerationConfig,

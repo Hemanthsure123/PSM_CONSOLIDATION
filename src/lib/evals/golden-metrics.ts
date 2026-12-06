@@ -137,6 +137,45 @@ export function calibrationMonotonic(bands: CalibrationBand[], minN = 5): boolea
   return used.every((b, i) => i === 0 || (b.meanRefFit ?? 0) >= (used[i - 1].meanRefFit ?? 0) - 1e-9);
 }
 
+/**
+ * How stable two runs' verdicts are on the same résumés (both screened): run two identical runs to measure the
+ * pipeline's own noise, or a before / after pair to see how much a change moved. Flip rates are the share of
+ * résumés whose verdict differs between the runs.
+ */
+export interface Stability {
+  n: number;
+  scoreSpearman: number | null;
+  meanAbsScoreChange: number | null;
+  shortlistFlips: number;
+  shortlistFlipRate: number | null;
+  mandatoryFlips: number;
+  mandatoryFlipRate: number | null;
+}
+
+export function stability(a: GoldenPrediction[], b: GoldenPrediction[]): Stability {
+  const byId = new Map(b.map((p) => [p.id, p]));
+  const pairs = a
+    .filter((p) => p.status === "screened")
+    .map((p) => [p, byId.get(p.id)] as const)
+    .filter((x): x is readonly [GoldenPrediction, GoldenPrediction] => x[1]?.status === "screened");
+  const n = pairs.length;
+  const scored = pairs.filter(([x, y]) => x.domainScore !== null && y.domainScore !== null);
+  const shortlistFlips = pairs.filter(([x, y]) => x.shortlisted !== y.shortlisted).length;
+  const mandatoryFlips = pairs.filter(([x, y]) => x.meetsMandatory !== null && y.meetsMandatory !== null && x.meetsMandatory !== y.meetsMandatory).length;
+  return {
+    n,
+    scoreSpearman: spearman(
+      scored.map(([x]) => x.domainScore),
+      scored.map(([, y]) => y.domainScore),
+    ),
+    meanAbsScoreChange: scored.length ? scored.reduce((s, [x, y]) => s + Math.abs((x.domainScore ?? 0) - (y.domainScore ?? 0)), 0) / scored.length : null,
+    shortlistFlips,
+    shortlistFlipRate: share(shortlistFlips, n),
+    mandatoryFlips,
+    mandatoryFlipRate: share(mandatoryFlips, n),
+  };
+}
+
 export interface Thresholds {
   /** Largest allowed worsening vs the accepted baseline (absolute units of the metric). */
   maxDrop: Partial<Record<MetricKey, number>>;

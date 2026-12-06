@@ -568,12 +568,15 @@ const DOMAIN_SCHEMA: Schema = {
 const DOMAIN_SHAPE_HINT = `Return ONLY a JSON object with exactly this shape:
 {"domainScore":number,"coreSkills":[{"skill":string,"quote":string}],"evidence":string,"proofs":[{"source":"project"|"experience"|"achievement"|"certification","quote":string}],"meetsMandatory":boolean,"hasDomainExperience":boolean,"experience":string,"presentationScore":number,"presentationNotes":string}`;
 
+// Temperature 0 and a fixed seed (2026-12-07, golden-set gate): at 0.15 an identical re-run flipped 15% of shortlist
+// verdicts and 21% of "meets mandatory" verdicts. A screening verdict must not depend on the draw.
 const DOMAIN_TASK: LlmTask = {
   system: DOMAIN_SYSTEM,
   schema: DOMAIN_SCHEMA,
   shapeHint: DOMAIN_SHAPE_HINT,
-  temperature: 0.15,
+  temperature: 0,
 };
+const DOMAIN_SEED = 20261207;
 
 const PROOF_SOURCES = ["project", "experience", "achievement", "certification"] as const;
 
@@ -779,6 +782,7 @@ export async function analyzeCandidateForDomain(
           schema: DOMAIN_TASK.schema,
           shape: DOMAIN_TASK.shapeHint,
           temperature: DOMAIN_TASK.temperature,
+          seed: DOMAIN_SEED,
           visualInstruction,
           textInstruction,
           mime: resume.mimeType,
@@ -807,6 +811,7 @@ export async function analyzeCandidateForDomain(
             systemInstruction: DOMAIN_TASK.system,
             schema: DOMAIN_TASK.schema,
             temperature: DOMAIN_TASK.temperature,
+            seed: DOMAIN_SEED,
             timeoutMs: DOMAIN_GEMINI_TIMEOUT_MS,
             feature: "domain_screening",
           });
