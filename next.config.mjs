@@ -26,6 +26,10 @@ const nextConfig = {
   // No "X-Powered-By: Next.js", and the usual security headers on every response (the site holds
   // candidate data; it is never framed, never sniffed, and only reached over HTTPS).
   poweredByHeader: false,
+  // The app uses no next/image: the image optimizer (/_next/image, open without sign-in by design)
+  // is switched off so it answers 404 before any processing — it carries several Next.js
+  // advisories (remote code execution with SVG / AVIF, DoS, cache confusion) on the 14.x line.
+  images: { unoptimized: true },
   async headers() {
     return [
       {
