@@ -263,7 +263,8 @@ async function main() {
     check("picks: a fit far below the bar isn't picked", !picks.includes("h"), picks);
     check("picks: capped", secondOpinionPicks(Array.from({ length: 40 }, (_, i) => c(`n${i}`, 55 + (i % 5))), cfg).length === MAX_SECOND_OPINIONS);
     check("picks: candidates with an opinion already are skipped", !secondOpinionPicks([c("a", 56, { secondOpinion: { scoredBy: "x", domainScore: 56, meetsMandatory: true, agrees: true, difference: "", at: "" } })], null).length);
-    check("picks: assessed candidates use their own bar (40)", secondOpinionPicks([c("t", 44, { internal: tier(1) })], null).join() === "t");
+    check("picks: assessed candidates near the common bar (55) are picked", secondOpinionPicks([c("t", 50, { internal: tier(1) })], null).join() === "t");
+    check("picks: an assessed 44 is far below the common bar now", secondOpinionPicks([c("t", 44, { internal: tier(1) })], null).length === 0);
   }
   {
     const first = c("a", 70);

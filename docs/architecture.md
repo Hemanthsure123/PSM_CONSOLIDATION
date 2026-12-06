@@ -318,10 +318,22 @@ It then ranks by one of two policies (the Domain panel's "Put internally assesse
   everyone, by the rank score; internal standing is shown and only breaks exact ties. In the 6 Dec
   2026 review of 47 jobs, internal standing did not predict which profiles companies advanced; a
   relevant internship, relevant projects and must-haves shown in work did.
-- **Assessed first** (the older policy; the sheet automation still uses it):
-  1. **Assessed + good resume**: domain fit 55+, ordered by stage, then score.
-  2. **Assessed + average resume**: domain fit 40–54, same order.
-  3. **External**: domain fit 55+, ordered by score.
+- **Assessed first** (toggle; the sheet automation uses it):
+  1. **Assessed**: domain fit 55+, ordered by stage, then score.
+  2. **External**: domain fit 55+, ordered by score.
+
+  The **evidence floor** (2026-12-06, fix 3) retired "assessed + average resume (40–54)": companies
+  passed those sends at chance, so assessed people need fit 55 like everyone and internal-first only
+  orders (`ASSESSED_MIN_DOMAIN_SCORE = MIN_DOMAIN_SCORE`).
+
+**One model per run** (web, fix 7): after the main pass, candidates a fallback model scored with fit 45+
+are re-scored with the run's main model (at most 40; `lib/domain-model-pin.ts`), and identical inputs
+reuse the stored judgement, so a re-run gives the same scores. The automation keeps its scores (its early
+shortlist is exact by construction) and sends near-cut candidates to a second opinion instead.
+
+**Final-list check** (`lib/domain-crosscheck.ts`): the team's picks against the run — clear swaps (a pick
+dropped by a gate or under the bar while a left-out candidate with fit 80+ cleared every gate) and the
+share of picks inside the run's top N (target ≥ 70%).
 
 Either way it applies the gates the run sets (mandatory skills, experience, DSA, commits, presentation)
 to everyone, and treats a person who can't be found, or is tier 4, as external. The rank score adds a

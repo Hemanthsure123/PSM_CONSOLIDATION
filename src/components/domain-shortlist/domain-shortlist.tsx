@@ -50,7 +50,6 @@ import { useReportBusy } from "@/components/busy-context";
 import { cn, toCsv, formatDay } from "@/lib/utils";
 import {
   MIN_DOMAIN_SCORE,
-  ASSESSED_MIN_DOMAIN_SCORE,
   GITHUB_INSPECT_CAP,
   DEFAULT_MIN_PRESENTATION,
   GITHUB_BUDGET_FLOOR,
@@ -99,6 +98,7 @@ import { secondLook } from "@/lib/domain-crosscheck";
 import { interviewsShort, interviewsText, mergeInterviews, personKeys, type PastInterview } from "@/lib/past-interviews-text";
 import { ZERO_RUN_USAGE, addUsage, formatDuration, formatTokens, formatUsd, readCallUsage, type CallUsage, type RunUsage } from "@/lib/llm/run-usage";
 import type { LedgerInput, LedgerUnscored } from "@/lib/screening-ledger-rows";
+import { pinPlan } from "@/lib/domain-model-pin";
 import { detectDomainColumns, type DomainColumnKey } from "@/lib/domain-columns";
 import type { GithubInspectResult } from "@/lib/domain-screen";
 import type {
@@ -197,9 +197,10 @@ function PoolMatchNotice({ info }: { info: PoolInfo }) {
     <Notice tone="info" title={`${info.assessed} of ${info.rows} candidates are internally assessed`}>
       {info.assessed ? (
         <>
-          {info.byTier[1]} TR-2 / top level · {info.byTier[2]} TR-1 · {info.byTier[3]} assessment cleared. They&apos;re ranked first: a domain fit of{" "}
-          {MIN_DOMAIN_SCORE}+ is priority 1, {ASSESSED_MIN_DOMAIN_SCORE}–{MIN_DOMAIN_SCORE - 1} priority 2; external candidates with {MIN_DOMAIN_SCORE}+ follow
-          as priority 3. Matched by phone {info.byPhone}, by user id {info.byUserId}.
+          {info.byTier[1]} TR-2 / top level · {info.byTier[2]} TR-1 · {info.byTier[3]} assessment cleared. Like everyone, they need a domain fit
+          of {MIN_DOMAIN_SCORE}+. With &ldquo;Put internally assessed candidates first&rdquo; on, those who clear it are ranked ahead of external
+          candidates; off (the default), their standing is shown and everyone is ranked by the same score. Matched by phone {info.byPhone}, by user
+          id {info.byUserId}.
         </>
       ) : (
         "None of this sheet's candidates is in the eligible pool, so everyone was ranked on the resume alone."
@@ -361,7 +362,7 @@ interface RunConfig {
 type OnUsage = (usage: CallUsage | null) => void;
 
 /** Screen one row through /api/domain/analyze. Never throws. */
-async function postScreen(row: DomainCandidateRow, cfg: RunConfig, onUsage: OnUsage): Promise<ScreenReply> {
+async function postScreen(row: DomainCandidateRow, cfg: RunConfig, onUsage: OnUsage, chain = ""): Promise<ScreenReply> {
   try {
     const res = await fetch("/api/domain/analyze", {
       method: "POST",
@@ -377,6 +378,7 @@ async function postScreen(row: DomainCandidateRow, cfg: RunConfig, onUsage: OnUs
           checkPresentation: cfg.checkPresentation,
           remarks: cfg.remarks,
           companyLearning: cfg.companyLearning,
+          ...(chain ? { chain } : {}),
         },
       }),
     });
@@ -647,6 +649,9 @@ export function DomainShortlist(_props: DomainShortlistProps) {
   // Candidates already sent in an earlier batch that this run left out (listed in the complete CSV).
   const [sentRows, setSentRows] = React.useState<{ row: DomainCandidateRow; sent: BatchPerson }[]>([]);
   const sentRowsRef = React.useRef<{ row: DomainCandidateRow; sent: BatchPerson }[]>([]);
+  // Each scored candidate's sheet row (the model re-score needs it) and what that pass did.
+  const rowOfRef = React.useRef(new Map<DomainCandidate, DomainCandidateRow>());
+  const [pinNote, setPinNote] = React.useState("");
 
   const [running, setRunning] = React.useState(false);
   useReportBusy(running);
@@ -813,6 +818,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
           res.candidate.userId = row.userId ?? "";
           res.candidate.internal = standingsRef.current.get(row) ?? null;
           collectedRef.current.push(res.candidate);
+          rowOfRef.current.set(res.candidate, row);
           if (res.candidate.domainScore >= shortlistBar(res.candidate, cfg.internalFirst)) matchedRef.current += 1;
         } else {
           failedRef.current.push({ row, error: res.error, kind: res.kind, retryable: res.retryable });
@@ -823,6 +829,46 @@ export function DomainShortlist(_props: DomainShortlistProps) {
       },
       onActivity: (running, waiting) => setActivity({ running, waiting }),
     });
+  };
+
+  /**
+   * One model per run (2026-12-06 evals, fix 7): candidates a fallback model scored whose result could
+   * still change are re-scored with the run's main model, so the scores around the cut are on one scale.
+   * A re-score that can't be had (the main model still busy) keeps the fallback score; it never fails the run.
+   */
+  const pinToMainModel = async (cfg: RunConfig) => {
+    const plan = pinPlan(collectedRef.current, MIN_DOMAIN_SCORE);
+    if (!plan.targets.length) {
+      if (plan.left) setPinNote(`${plan.left} résumé${plan.left === 1 ? " was" : "s were"} scored by a fallback model, all well below the bar — left as they are.`);
+      return;
+    }
+    const jobs = plan.targets.map((c) => ({ c, row: rowOfRef.current.get(c) })).filter((j): j is { c: DomainCandidate; row: DomainCandidateRow } => Boolean(j.row));
+    setPinNote(`Re-scoring ${jobs.length} résumé${jobs.length === 1 ? "" : "s"} a fallback model scored, with ${plan.main}…`);
+    let replaced = 0;
+    await runQueue<{ c: DomainCandidate; row: DomainCandidateRow }, ScreenReply>({
+      items: jobs,
+      concurrency: () => Math.max(1, Math.min(4, concurrencyRef.current)),
+      stopped: () => abortRef.current,
+      run: ({ row }) => postScreen(row, cfg, (u) => noteUsage(u, row), plan.chain),
+      retryAfter: (res, attempt) => (!res.ok && res.retryable && attempt <= 1 ? RATE_RETRY_MS : null),
+      onDone: ({ c, row }, res) => {
+        if (!res.ok || res.candidate.scoredBy !== plan.main) return;
+        const at = collectedRef.current.indexOf(c);
+        if (at < 0) return;
+        const next = { ...res.candidate, phone: row.phone ?? "", userId: row.userId ?? "", internal: c.internal ?? null, rescoredFrom: c.scoredBy };
+        collectedRef.current[at] = next;
+        rowOfRef.current.delete(c);
+        rowOfRef.current.set(next, row);
+        replaced++;
+      },
+      onActivity: (running, waiting) => setActivity({ running, waiting }),
+    });
+    const kept = jobs.length - replaced;
+    setPinNote(
+      `${replaced} of ${jobs.length} fallback-scored résumé${jobs.length === 1 ? "" : "s"} near or above the bar re-scored with ${plan.main}` +
+        `${kept ? `; ${kept} kept the fallback score (the main model was busy)` : ""}` +
+        `${plan.left ? `; ${plan.left} more, well below the bar, left as they are` : ""}.`,
+    );
   };
 
   // GitHub's hourly budget: re-checked every minute while inspecting; when it runs low the
@@ -1093,6 +1139,8 @@ export function DomainShortlist(_props: DomainShortlistProps) {
     setPastState("");
     setSentRows([]);
     sentRowsRef.current = [];
+    rowOfRef.current = new Map();
+    setPinNote("");
 
     // A DSA gate needs the coding profiles; a min-commits gate needs GitHub —
     // so those gates force the relevant fetch on regardless of the toggles. The
@@ -1238,6 +1286,8 @@ export function DomainShortlist(_props: DomainShortlistProps) {
 
       // 2. Score every candidate for the domain — several in parallel.
       await screenRows(rows, cfg);
+      // 2b. One model per run: fallback-scored candidates near the cut re-scored with the main model.
+      if (!abortRef.current) await pinToMainModel(cfg);
       // 3. Deep GitHub inspection of the domain-fit candidates — several in parallel.
       if (cfg.fetchGithub && !abortRef.current) await inspectGithub(cfg);
       // 3b. File-level review of the strongest candidates' top domain projects.
@@ -1278,6 +1328,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
     setProgress({ done: processedRef.current.size, total: sheetRowsRef.current.length, matched: matchedRef.current });
     try {
       await screenRows(targets, cfg);
+      if (!abortRef.current) await pinToMainModel(cfg);
       if (cfg.fetchGithub && !abortRef.current) await inspectGithub(cfg);
       if (cfg.reviewProjects && !abortRef.current) await reviewTopProjects(cfg);
       await finish(cfg);
@@ -1691,11 +1742,11 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                   description="Off (default): best résumé first — one bar and one order for everyone; internal standing is shown, not used to rank."
                   info={
                     <>
-                      On: the older policy — internally assessed people are ranked ahead of everyone else, by stage, and an
-                      average résumé (domain fit 40–54) is enough for them. Off: everyone needs domain fit 55 and is ranked
-                      by the same evidence-based score. In the 6 Dec 2026 review of 47 jobs, internal standing did not
-                      predict which profiles companies advanced, while a relevant internship, relevant projects and
-                      must-haves shown in work did. The sheet automation still ranks internally assessed people first.
+                      Everyone needs domain fit 55 either way (an average résumé is no longer enough for internally assessed
+                      people). On: those who clear it are ranked ahead of everyone else, by stage. Off: everyone is ranked by
+                      the same evidence-based score. In the 6 Dec 2026 review of 47 jobs, internal standing did not predict
+                      which profiles companies advanced, while a relevant internship, relevant projects and must-haves shown
+                      in work did. The sheet automation still ranks internally assessed people first.
                     </>
                   }
                   checked={internalFirst}
@@ -2190,6 +2241,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
           </StatGrid>
 
           <RunCost usage={runUsage} ms={runMs} resumes={processedRef.current.size} />
+          {pinNote ? <p className="text-xs text-muted-foreground">One model per run: {pinNote}</p> : null}
 
           {sentRows.length ? (
             <Notice tone="info" title={`${sentRows.length} candidate${sentRows.length === 1 ? " was" : "s were"} already sent in ${batch.batches.join(", ") || "an earlier batch"}`}>

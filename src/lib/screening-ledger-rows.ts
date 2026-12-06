@@ -143,6 +143,7 @@ export function ledgerRows(outcomes: DomainCandidateOutcome[], input: Pick<Ledge
     if (c.mandatoryOverruled?.length) detail.mandatoryOverruled = c.mandatoryOverruled.slice(0, 10).map((t) => clip(t, 60));
     if (c.secondOpinion) detail.secondOpinion = { scoredBy: clip(c.secondOpinion.scoredBy, 80), domainScore: score100(c.secondOpinion.domainScore), agrees: c.secondOpinion.agrees };
     if (c.githubIdentity === "mismatch") detail.githubMismatch = true;
+    if (c.rescoredFrom) detail.rescoredFrom = clip(c.rescoredFrom, 80);
     rows.push({
       candidate_key: key,
       phone: phoneKey(c.phone),

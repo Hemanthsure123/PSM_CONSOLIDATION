@@ -1,4 +1,4 @@
-import { githubStrengthNotOnResume } from "@/lib/domain-scoring";
+import { MIN_DOMAIN_SCORE, githubStrengthNotOnResume } from "@/lib/domain-scoring";
 import { personKeys } from "@/lib/past-interviews-text";
 import type { DomainCandidateOutcome } from "@/lib/types";
 
@@ -23,7 +23,8 @@ export interface SecondLook {
   reason: string;
 }
 
-const name = (c: DomainCandidateOutcome) => c.name || c.phone || c.id;
+/** How a candidate is referred to inside reason texts: by rank, never by name or phone (CSVs can go out without names). */
+const ref = (c: DomainCandidateOutcome) => (c.rank > 0 ? `rank #${c.rank}` : "a candidate the run dropped");
 
 /** Everyone the run left out who deserves a manual look, most promising first. */
 export function secondLook(candidates: DomainCandidateOutcome[]): SecondLook[] {
@@ -106,9 +107,25 @@ export interface CrossCheck {
   /** How many of the run's shortlist the team also picked. */
   overlap: number;
   shortlistSize: number;
+  /**
+   * Clear swaps (eval D6): a weak pick — dropped by a gate or the domain-fit bar, or fit under the bar —
+   * paired with a strong candidate left out who cleared every gate with fit SWAP_STRONG_FIT+. Each
+   * strong candidate is offered once, weakest pick first. A list with swaps is not "best of all".
+   */
+  swaps: { out: DomainCandidateOutcome; in: DomainCandidateOutcome; why: string }[];
+  /** Picks ranked inside the run's top N, N = the number of matched picks (eval D4: target ≥ 70%). */
+  inTopN: number;
+  /** Matched picks (the denominator of inTopN). */
+  matched: number;
   /** One line for the panel. */
   verdict: string;
 }
+
+/** A left-out candidate this strong (and through every gate) makes a weak pick a clear swap. */
+export const SWAP_STRONG_FIT = 80;
+
+/** A pick a gate or the bar dropped, or whose fit is under the bar: it shouldn't go out over a strong one. */
+const weakPick = (c: DomainCandidateOutcome) => c.rank === 0 || c.domainScore < MIN_DOMAIN_SCORE;
 
 function concernsOf(c: DomainCandidateOutcome): string[] {
   const out: string[] = [];
@@ -139,7 +156,7 @@ export function crossCheck(candidates: DomainCandidateOutcome[], tokens: Selecti
       candidate: c,
       why: [
         `Rank #${c.rank}${c.shortlisted ? " (in the run's shortlist)" : ""}, fit ${c.domainScore}${typeof c.rankScore === "number" ? `, rank score ${c.rankScore}` : ""}`,
-        weakestPick && scoreOf(c) > weakest ? `stronger than the weakest pick (${name(weakestPick)}, ${weakest < 0 ? "not ranked" : `rank score ${weakest}`})` : "",
+        weakestPick && scoreOf(c) > weakest ? `stronger than the weakest pick (${ref(weakestPick)}${weakest < 0 ? "" : `, rank score ${weakest}`})` : "",
         c.signals?.[0] ?? "",
       ]
         .filter(Boolean)
@@ -148,11 +165,28 @@ export function crossCheck(candidates: DomainCandidateOutcome[], tokens: Selecti
   const overlap = shortlist.filter((c) => picked.has(c)).length;
   const unmatched = picks.filter((p) => !p.candidate).map((p) => p.token);
   const weakPicks = picks.filter((p) => p.candidate && !p.candidate.shortlisted).length;
+
+  // Clear swaps: weakest pick first against the strongest left-out candidate first (both lists are
+  // sorted once; pairing is a linear zip — O(n log n) overall).
+  const weak = [...picked].filter(weakPick).sort((a, b) => a.domainScore - b.domainScore || (a.rankScore ?? 0) - (b.rankScore ?? 0));
+  const strong = candidates.filter((c) => !picked.has(c) && c.rank > 0 && c.domainScore >= SWAP_STRONG_FIT).sort((a, b) => a.rank - b.rank);
+  const swaps = weak.slice(0, strong.length).map((out, i) => {
+    const inn = strong[i];
+    return {
+      out,
+      in: inn,
+      why: `Pick ${ref(out)} (${out.rank === 0 ? out.outcomeReason || "dropped by the run" : `fit ${out.domainScore}, under the ${MIN_DOMAIN_SCORE} bar`}) → rank #${inn.rank} (fit ${inn.domainScore}, every gate cleared)`,
+    };
+  });
+  const matchedPicks = [...picked];
+  const inTopN = matchedPicks.filter((c) => c.rank > 0 && c.rank <= matchedPicks.length).length;
+
   const verdict = !picks.length
     ? ""
     : `${overlap} of the ${picks.length} picks are in the run's shortlist of ${shortlist.length}` +
       `${weakPicks ? `; ${weakPicks} pick${weakPicks === 1 ? " isn't" : "s aren't"}` : ""}` +
+      `${swaps.length ? `; ${swaps.length} clear swap${swaps.length === 1 ? "" : "s"} (a weak pick while a strong profile is left out)` : ""}` +
       `${considerInstead.length ? `; ${considerInstead.length} stronger profile${considerInstead.length === 1 ? " wasn't" : "s weren't"} picked` : "; no stronger profile was left out"}` +
       `${unmatched.length ? `; ${unmatched.length} not found in this run` : ""}.`;
-  return { picks, unmatched, considerInstead, overlap, shortlistSize: shortlist.length, verdict };
+  return { picks, unmatched, considerInstead, overlap, shortlistSize: shortlist.length, swaps, inTopN, matched: matchedPicks.length, verdict };
 }

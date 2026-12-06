@@ -389,6 +389,8 @@ export interface DomainCandidate extends DomainCandidateRow {
   presentationNotes: string;
   /** The model that judged the resume, e.g. "openai/gpt-5.4-mini" (absent in older runs). */
   scoredBy?: string;
+  /** The fallback model whose score this replaced, when re-scored with the run's main model (domain-model-pin.ts). */
+  rescoredFrom?: string;
   /** Internal assessment standing from the eligible pool (null = external; absent = not looked up). */
   internal?: InternalStanding | null;
   /** Code review of the top domain repositories (absent = not reviewed). */

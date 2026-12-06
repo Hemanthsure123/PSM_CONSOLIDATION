@@ -42,7 +42,7 @@ export const GITHUB_STATUS_TEXT: Record<DomainGithubStatus, string> = {
 
 const PRIORITY_TEXT: Record<1 | 2 | 3, string> = {
   1: "priority 1 — internally assessed, good resume (domain fit 55+)",
-  2: "priority 2 — internally assessed, average resume (domain fit 40–54)",
+  2: "priority 2 — internally assessed, under the general bar (retired by the 2026-12-06 evidence floor)",
   3: "priority 3 — external candidate, good resume (domain fit 55+)",
 };
 

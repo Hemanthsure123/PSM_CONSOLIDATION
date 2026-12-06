@@ -34,9 +34,24 @@ export const TIER_RULES: { tier: Exclude<Tier, 4>; title: string; rules: Record<
   },
 ];
 
-/** Domain shortlisting's order. Gates the run sets (mandatory, experience, DSA, commits, presentation) apply to everyone. */
+/**
+ * Domain shortlisting's order (since the 2026-12-06 evals): one bar for everyone, then one of two
+ * orders. The "assessed + average resume (40–54)" group was retired — companies passed it at chance.
+ */
 export const SHORTLIST_ORDER: { group: 1 | 2 | 3; title: string; detail: string }[] = [
-  { group: 1, title: "Assessed + good resume", detail: "Internally assessed, domain fit 55+. Ranked TR-2 → TR-1 → assessment, then by score." },
-  { group: 2, title: "Assessed + average resume", detail: "Internally assessed, domain fit 40–54. Same order inside." },
-  { group: 3, title: "External, best resumes", detail: "Not in the pool, domain fit 55+. Ranked by score." },
+  {
+    group: 1,
+    title: "One bar for everyone",
+    detail: "Domain fit 55+ and every gate the run sets (must-haves used in projects / work, experience, DSA, commits, presentation).",
+  },
+  {
+    group: 2,
+    title: "Best résumé first (default)",
+    detail: "Ranked by the evidence-based rank score (fit, work-evidence bonus, GitHub, DSA). Internal standing is shown and only breaks exact ties.",
+  },
+  {
+    group: 3,
+    title: "Assessed first (toggle; sheet automation)",
+    detail: "Internally assessed people who clear the bar go first, TR-2 → TR-1 → assessment, then external candidates, each by score.",
+  },
 ];

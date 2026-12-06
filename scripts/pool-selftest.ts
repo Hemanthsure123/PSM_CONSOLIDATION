@@ -211,11 +211,11 @@ check("no match → external", standingFor(map, "9999999999", "zzz") === null);
 // ── Shortlist priority ──────────────────────────────────────────────────────
 const internal = (tier: 1 | 2 | 3 | 4): InternalStanding => ({ tier, label: "", product: "edge2", score: 50, eligible: tier <= 3, matchedBy: "phone", standings: [] });
 const cand = (name: string, domainScore: number, st: InternalStanding | null) => ({ name, domainScore, internal: st });
-check("assessed bar is 40", shortlistBar(cand("x", 0, internal(2))) === 40);
+check("assessed bar is the evidence floor (55, as for everyone)", shortlistBar(cand("x", 0, internal(2))) === 55);
 check("external bar is 55", shortlistBar(cand("x", 0, null)) === 55);
 check("not-eligible (tier 4) counts as external", shortlistBar(cand("x", 0, internal(4))) === 55 && !isAssessed(internal(4)));
 check("assessed 60 → priority 1", priorityGroup(cand("x", 60, internal(3))) === 1);
-check("assessed 45 → priority 2", priorityGroup(cand("x", 45, internal(1))) === 2);
+check("assessed 45 → dropped (evidence floor: no priority 2)", priorityGroup(cand("x", 45, internal(1))) === null);
 check("assessed 35 → dropped", priorityGroup(cand("x", 35, internal(1))) === null);
 check("external 90 → priority 3", priorityGroup(cand("x", 90, null)) === 3);
 check("external 50 → dropped", priorityGroup(cand("x", 50, null)) === null);
@@ -229,8 +229,8 @@ const people = [
 ];
 const order = [...people].sort((x, y) => comparePriority(x, y, (c) => c.domainScore)).map((c) => c.name);
 check(
-  "order: P1 by stage then score → P2 → external",
-  JSON.stringify(order) === JSON.stringify(["tr2-80", "tr2-56", "tr1-90", "asmt-60", "tr2-45", "ext-95"]),
+  "order: P1 by stage then score → external → under the bar",
+  JSON.stringify(order) === JSON.stringify(["tr2-80", "tr2-56", "tr1-90", "asmt-60", "ext-95", "tr2-45"]),
   order,
 );
 

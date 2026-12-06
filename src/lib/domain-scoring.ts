@@ -21,10 +21,16 @@ export const MIN_DOMAIN_SCORE = 55;
 
 /**
  * The bar for someone the eligible pool shows as internally assessed (Edge 2.0, Edge 1.0,
- * Academy — tiers 1-3): an "average" resume of 40-54 is still shortlistable for them,
- * because the assessment already vouches for them. Everyone else needs MIN_DOMAIN_SCORE.
+ * Academy — tiers 1-3) under the internal-first policy.
+ *
+ * Evidence floor (2026-12-06 evals, fix 3): it was 40, so an "average" resume (40-54) went out
+ * for assessed people as "priority 2". Companies passed those at chance or below (Academy sends
+ * 25% at the resume screen; résumés the reference rated fit ≤ 2 were 41% of Academy sends), and
+ * internal standing did not predict advancing (odds ratio 0.78-0.84). It is now the same bar as
+ * everyone's, so internal-first only ORDERS people who clear it and priority 2 no longer occurs.
+ * Kept as its own constant: one place to change if the policy is ever revisited.
  */
-export const ASSESSED_MIN_DOMAIN_SCORE = 40;
+export const ASSESSED_MIN_DOMAIN_SCORE = MIN_DOMAIN_SCORE;
 
 interface PriorityCandidate {
   domainScore: number;
@@ -33,14 +39,14 @@ interface PriorityCandidate {
 
 /**
  * Ranking policy. "Internal first" (the sheet automation, and the panel when ticked) puts internally
- * assessed people ahead and lets an average resume (40-54) through for them. Off ("best résumé
- * first", the Domain panel's default since 2026-12-06): one bar (55) for everyone and one order by
- * the evidence-based rank score, with internal standing shown for information only — the 2026-12-06
- * evals found internal standing didn't predict which profiles companies advance (odds ratio 0.84),
- * while what the résumé proves did.
+ * assessed people who clear the bar ahead of everyone else. Off ("best résumé first", the Domain
+ * panel's default since 2026-12-06): one order by the evidence-based rank score, with internal
+ * standing shown for information only — the 2026-12-06 evals found internal standing didn't predict
+ * which profiles companies advance (odds ratio 0.84), while what the résumé proves did. Both
+ * policies share one bar (the evidence floor, ASSESSED_MIN_DOMAIN_SCORE = MIN_DOMAIN_SCORE).
  */
 
-/** The domain-fit score this candidate must reach: 40 when internally assessed (internal first), 55 otherwise. */
+/** The domain-fit score this candidate must reach (ASSESSED_MIN_DOMAIN_SCORE when assessed and internal first). */
 export function shortlistBar(c: PriorityCandidate, internalFirst = true): number {
   return internalFirst && isAssessed(c.internal) ? ASSESSED_MIN_DOMAIN_SCORE : MIN_DOMAIN_SCORE;
 }
@@ -48,7 +54,8 @@ export function shortlistBar(c: PriorityCandidate, internalFirst = true): number
 /**
  * Shortlisting priority of a candidate (before the run's gates):
  *  1 — internally assessed, good resume (domain fit 55+);
- *  2 — internally assessed, average resume (40-54);
+ *  2 — internally assessed, under 55 but over ASSESSED_MIN_DOMAIN_SCORE (internal first only; can't
+ *      occur while the evidence floor makes the two bars equal);
  *  3 — external (or assessed but not eligible), good resume (55+);
  *  null — below their bar.
  */

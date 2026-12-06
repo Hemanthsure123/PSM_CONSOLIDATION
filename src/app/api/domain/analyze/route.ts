@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { screenDomainCandidate, type DomainScreenResult } from "@/lib/domain-screen";
 import { collectLlmUsage } from "@/lib/llm/context";
 import { callUsage } from "@/lib/llm/run-usage";
+import { PINNED_CHAIN } from "@/lib/domain-model-pin";
 import type { DomainCandidateRow } from "@/lib/types";
 
 /**
@@ -11,6 +12,11 @@ import type { DomainCandidateRow } from "@/lib/types";
  *
  * The reply carries the request's `usage`: tokens in / out, their list cost and the time taken
  * (src/lib/llm/run-usage.ts), which the page adds up into the run's cost.
+ *
+ * Identical inputs (resume, brief, must-haves, remarks, prompt, models) reuse the stored judgement,
+ * so re-running a job gives the same scores at no cost. `opts.chain` ("provider:model", one model)
+ * pins the judgement to the run's main model — the re-score of fallback-scored candidates
+ * (src/lib/domain-model-pin.ts).
  */
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -48,6 +54,9 @@ export async function POST(req: Request) {
     ctc: text(r.ctc, 100),
   };
 
+  const chain = text(o.chain, 80).trim();
+  if (chain && !PINNED_CHAIN.test(chain)) return NextResponse.json({ error: 'opts.chain must be one "provider:model".' }, { status: 400 });
+
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timedOut = new Promise<DomainScreenResult>((resolve) => {
     timer = setTimeout(
@@ -67,6 +76,8 @@ export async function POST(req: Request) {
       // The team's clarifications and what earlier batches taught (both filtered in the prompt builder).
       remarks: text(o.remarks, 1_500),
       companyLearning: text(o.companyLearning, 3_000),
+      cache: true,
+      ...(chain ? { chain } : {}),
     }),
   );
   const result = await Promise.race([done.finally(() => clearTimeout(timer)), timedOut]);

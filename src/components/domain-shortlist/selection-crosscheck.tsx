@@ -63,6 +63,18 @@ export function SelectionCrossCheck({ candidates, csvNames, fileDate }: { candid
         "Concerns / Why": p.concerns.join("\n"),
         Resume: p.candidate?.resumeUrl ?? "",
       })),
+      ...check.swaps.map(({ out, in: c, why }) => ({
+        Type: "Clear swap — send instead",
+        Pasted: out.phone ?? "",
+        Rank: c.rank ? String(c.rank) : "",
+        Phone: c.phone ?? "",
+        Name: c.name,
+        "In Run's Shortlist": c.shortlisted ? "Yes" : "No",
+        "Domain Score": String(c.domainScore),
+        "Rank Score": typeof c.rankScore === "number" ? String(c.rankScore) : "",
+        "Concerns / Why": why,
+        Resume: c.resumeUrl,
+      })),
       ...check.considerInstead.map(({ candidate: c, why }) => ({
         Type: "Consider instead",
         Pasted: "",
@@ -113,7 +125,39 @@ export function SelectionCrossCheck({ candidates, csvNames, fileDate }: { candid
 
         {check ? (
           <div className="space-y-3">
-            <Notice tone={check.considerInstead.length || check.picks.some((p) => p.concerns.length) ? "warning" : "success"}>{check.verdict}</Notice>
+            <Notice tone={check.swaps.length ? "danger" : check.considerInstead.length || check.picks.some((p) => p.concerns.length) ? "warning" : "success"}>
+              {check.verdict}
+            </Notice>
+            {check.matched ? (
+              <p className="text-xs text-muted-foreground">
+                {check.inTopN} of {check.matched} matched picks ({Math.round((check.inTopN / check.matched) * 100)}%) are inside the run&apos;s top{" "}
+                {check.matched} — the best-of-all target is 70% or more.
+              </p>
+            ) : null}
+            {check.swaps.length ? (
+              <div className="rounded-lg border border-destructive/30 bg-destructive-soft/40 px-3 py-2">
+                <p className="mb-1 text-[13px] font-medium text-destructive">Clear swaps — replace before sending</p>
+                <ul className="space-y-1">
+                  {check.swaps.map(({ out, in: inn }) => (
+                    <li key={`${out.id}>${inn.id}`} className="text-[13px]">
+                      <a href={out.resumeUrl} target="_blank" rel="noreferrer" className="font-medium hover:underline">
+                        {who(out, true)}
+                      </a>{" "}
+                      <span className="text-muted-foreground">
+                        ({out.rank === 0 ? out.outcomeReason || "dropped by the run" : `fit ${out.domainScore}, under the bar`})
+                      </span>{" "}
+                      →{" "}
+                      <a href={inn.resumeUrl} target="_blank" rel="noreferrer" className="font-medium text-primary hover:underline">
+                        {who(inn, true)}
+                      </a>{" "}
+                      <span className="text-muted-foreground">
+                        (rank #{inn.rank}, fit {inn.domainScore}, every gate cleared)
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
             <div className="overflow-x-auto">
               <table className="w-full text-[13px]">
                 <thead>

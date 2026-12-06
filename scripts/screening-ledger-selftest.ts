@@ -9,6 +9,8 @@ import { ledgerKeyOk, ledgerRows, ledgerTotals } from "../src/lib/screening-ledg
 import { companyKey, outcomeFromBatch, outcomeFromShare } from "../src/lib/screening-outcome-rules";
 import { computeScreeningEvals, groupedAuc, wilson, type EvalResultRow, type EvalRunRow } from "../src/lib/screening-evals";
 import { EXPERIENCE_POINTS, PROJECTS_POINTS, comparePriority, evidenceBonus, priorityGroup, rankParts, shortlistBar } from "../src/lib/domain-scoring";
+import { PINNED_CHAIN, chainFor, mainModel, pinPlan } from "../src/lib/domain-model-pin";
+import { crossCheck, parseSelection } from "../src/lib/domain-crosscheck";
 import type { DomainCandidateOutcome } from "../src/lib/types";
 import type { InternalStanding } from "../src/lib/pool/types";
 
@@ -225,15 +227,51 @@ const assessed: InternalStanding = { tier: 2, label: "TR-2 cleared", product: "e
 const internalAvg: P = { domainScore: 48, internal: assessed };
 const externalStrong: P = { domainScore: 82, internal: null };
 const internalGood: P = { domainScore: 60, internal: assessed };
-ok("policy: assessed-first bar 40 for assessed", shortlistBar(internalAvg, true) === 40);
+ok("policy: evidence floor — assessed-first bar is 55 too", shortlistBar(internalAvg, true) === 55);
 ok("policy: best-résumé-first bar 55 for everyone", shortlistBar(internalAvg, false) === 55 && shortlistBar(externalStrong, false) === 55);
-ok("policy: group 2 only when assessed-first", priorityGroup(internalAvg, true) === 2 && priorityGroup(internalAvg, false) === null);
+ok("policy: an average résumé is dropped under both policies (no priority 2)", priorityGroup(internalAvg, true) === null && priorityGroup(internalAvg, false) === null);
 type P = { domainScore: number; internal: InternalStanding | null };
 const byScore = (c: P) => c.domainScore;
 ok("policy: assessed-first puts an assessed 60 above an external 82", comparePriority(internalGood, externalStrong, byScore, true) < 0);
 ok("policy: best-résumé-first puts the external 82 first", comparePriority(internalGood, externalStrong, byScore, false) > 0);
 ok("policy: best-résumé-first keeps under-the-bar people last", comparePriority(internalAvg, { domainScore: 56, internal: null }, byScore, false) > 0);
 ok("policy: equal scores → internal standing breaks the tie", comparePriority({ domainScore: 70, internal: assessed }, { domainScore: 70, internal: null }, byScore, false) < 0);
+
+// ── One model per run (fix 7) ───────────────────────────────────────────────
+ok("main model: the preferred provider wins even when outnumbered", mainModel(["mistral/m", "mistral/m", "mistral/m", "gemini/g1"]) === "gemini/g1");
+ok("main model: commonest model of that provider", mainModel(["gemini/g2", "gemini/g1", "gemini/g1", "openai/o"]) === "gemini/g1");
+ok("main model: openai when no gemini", mainModel(["mistral/m", "openai/o"]) === "openai/o");
+ok("main model: empty", mainModel(["", ""]) === "");
+ok("chain: provider/model → provider:model", chainFor("gemini/gemini-3.6-flash") === "gemini:gemini-3.6-flash");
+ok("chain: unknown provider refused", chainFor("evil/x") === "" && chainFor("gemini/a b") === "");
+ok("pinned chain pattern", PINNED_CHAIN.test("openai:gpt-5.4-mini") && !PINNED_CHAIN.test("gemini:a,openai:b") && !PINNED_CHAIN.test("x:y"));
+const scored = (id: string, s: number, by: string) => ({ id, domainScore: s, scoredBy: by });
+const plan = pinPlan(
+  [scored("a", 90, "gemini/g"), scored("b", 70, "gemini/g"), scored("c", 60, "mistral/m"), scored("d", 46, "openai/o"), scored("e", 30, "mistral/m"), scored("f", 82, "mistral/m")],
+  55,
+);
+ok("pin plan: main and chain", plan.main === "gemini/g" && plan.chain === "gemini:g", plan);
+ok("pin plan: fallback rows within 10 of the bar or above, strongest first", plan.targets.map((t) => t.id).join() === "f,c,d", plan.targets);
+ok("pin plan: far below the bar left as is", plan.left === 1);
+ok("pin plan: limit", pinPlan([scored("a", 90, "gemini/g"), scored("b", 80, "mistral/m"), scored("c", 70, "mistral/m")], 55, 1).targets.length === 1);
+ok("pin plan: nothing to do when one model scored all", pinPlan([scored("a", 90, "gemini/g"), scored("b", 50, "gemini/g")], 55).targets.length === 0);
+
+// ── Clear swaps and top-N share (fix 4) ─────────────────────────────────────
+const xs = [
+  cand("s1", { name: "Sana Demo", phone: "9000000101", rank: 1, domainScore: 90, rankScore: 95, shortlisted: true }),
+  cand("s2", { name: "Ravi Demo", phone: "9000000102", rank: 2, domainScore: 85, rankScore: 88, shortlisted: true }),
+  cand("s3", { name: "Tara Demo", phone: "9000000103", rank: 3, domainScore: 82, rankScore: 84, shortlisted: false }),
+  cand("w1", { name: "Uday Demo", phone: "9000000104", rank: 0, domainScore: 48, outcomeReason: "Domain fit 48 is below the 55 bar" }),
+  cand("w2", { name: "Vani Demo", phone: "9000000105", rank: 0, domainScore: 70, meetsMandatory: false, outcomeReason: "Missing must-have: Kafka" }),
+  cand("m1", { name: "Wasim Demo", phone: "9000000106", rank: 4, domainScore: 66, rankScore: 66 }),
+];
+const xc = crossCheck(xs, parseSelection("9000000101\n9000000104\n9000000105\n9000000106"));
+ok("swaps: both weak picks paired with the strongest left out", xc.swaps.map((s) => `${s.out.id}>${s.in.id}`).join() === "w1>s2,w2>s3", xc.swaps.map((s) => s.why));
+ok("swaps: verdict counts them", xc.verdict.includes("2 clear swaps"), xc.verdict);
+ok("swaps: reason texts carry no names or phones", !/Demo|9000000/.test([...xc.swaps.map((s) => s.why), ...xc.considerInstead.map((c) => c.why)].join(" ")), xc.considerInstead.map((c) => c.why));
+ok("top-N share: the picks ranked #1 and #4 are inside the top 4", xc.inTopN === 2 && xc.matched === 4, [xc.inTopN, xc.matched]);
+const clean = crossCheck(xs, parseSelection("9000000101\n9000000102"));
+ok("no swaps for a strong list", clean.swaps.length === 0 && clean.inTopN === 2);
 
 console.log(`screening-ledger selftest: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
