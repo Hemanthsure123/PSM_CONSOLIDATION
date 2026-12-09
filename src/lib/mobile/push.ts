@@ -3,6 +3,8 @@ import { JWT } from "google-auth-library";
 import { query } from "@/lib/db/client";
 import { env } from "@/lib/env";
 import { normalizePrivateKey } from "@/lib/private-key";
+import { listRoster } from "@/lib/mobile/roster";
+import { copySubscribers } from "@/lib/mobile/user-settings";
 
 /**
  * FCM HTTP v1 pushes through the existing service account (it has "Firebase Cloud Messaging API
@@ -49,7 +51,8 @@ export type PushKind =
   | "pool_applied"
   | "pool_suggestion"
   | "recording_missing"
-  | "ai_budget";
+  | "ai_budget"
+  | "mentor_copy";
 
 const g = globalThis as unknown as { __fcmAuth?: JWT };
 
@@ -136,6 +139,7 @@ export function inboxText(kind: PushKind, d: Record<string, string>): { title: s
     pool_suggestion: ["Suggestions for your candidates", "Tap to see who fits which opening."],
     recording_missing: [`Submit the call recording · ${who || company}`, "Submit the call or say why it wasn't recorded."],
     ai_budget: ["Paid Gemini budget", d.percent ? `${d.percent}% of today's budget used.` : ""],
+    mentor_copy: ["Copy of a mentor's notification", ""],
   };
   const [title, body] = t[kind] ?? ["Notification", ""];
   return { title: clip(title, 200), body: clip(body, 1000) };
@@ -164,6 +168,64 @@ export async function sentDedupeKeys(keys: string[]): Promise<Set<string>> {
 /** Sends to every device of the user. Returns how many devices got it (0 = none signed in). */
 export async function pushToUser(p: PushRequest): Promise<{ delivered: number; skipped: boolean }> {
   const text = inboxText(p.kind, p.data);
+  const result = await deliver(p, text);
+  if (!result.skipped && COPYABLE(p.kind)) queueMentorCopies(p, text);
+  return result;
+}
+
+/**
+ * Admin copies (1.19.0): an admin who switched on "Copies of mentors' notifications" (Me screen, on by
+ * default for admins, migration 028) gets every notification a member or lead gets, as kind mentor_copy
+ * with the original's fields plus origType and "for" (the mentor's name). Copies are plain notifications
+ * on their own quiet channel: no alarms, no Start now, no acknowledgements.
+ *
+ * Not copied: broadcasts admins already get themselves (app updates, unassigned tasks, admin notices,
+ * team-account and budget alerts) and tests. A copy is never copied again.
+ */
+const NOT_COPIED = new Set<PushKind>(["mentor_copy", "test", "app_update", "task_unassigned", "admin_notice", "team_account", "ai_budget"]);
+export const COPYABLE = (kind: PushKind) => !NOT_COPIED.has(kind);
+
+/** The copy one admin gets of [p] (pure, so the self-test can check it). */
+export function mentorCopy(p: PushRequest, text: { title: string; body: string }, adminEmail: string, mentorName: string): PushRequest {
+  const data: Record<string, string> = { ...p.data, origType: p.kind, for: mentorName.slice(0, 80), title: text.title, body: text.body.slice(0, 600) };
+  return {
+    email: adminEmail,
+    kind: "mentor_copy",
+    data,
+    ...(p.dedupeKey ? { dedupeKey: `copy:${adminEmail}:${p.dedupeKey}`.slice(0, 500) } : {}),
+    ...(p.taskId ? { taskId: p.taskId } : {}),
+    ...(p.jobId ? { jobId: p.jobId } : {}),
+  };
+}
+
+/**
+ * Copies go out one after another off the caller's path: the minute tick that sent the original never
+ * waits for them, and a failed copy is logged, never thrown.
+ */
+const cq = globalThis as unknown as { __copyQueue?: Promise<void> };
+
+function queueMentorCopies(p: PushRequest, text: { title: string; body: string }): void {
+  const prev = cq.__copyQueue ?? Promise.resolve();
+  cq.__copyQueue = prev.then(() => sendMentorCopies(p, text)).catch((err) => {
+    console.warn("[push] mentor copy not sent:", err instanceof Error ? err.message.slice(0, 160) : err);
+  });
+}
+
+async function sendMentorCopies(p: PushRequest, text: { title: string; body: string }): Promise<void> {
+  const subs = await copySubscribers();
+  if (!subs.size) return;
+  const roster = await listRoster();
+  const to = p.email.trim().toLowerCase();
+  const mentor = roster.find((u) => u.email.toLowerCase() === to);
+  if (!mentor || mentor.role === "admin") return;
+  for (const admin of roster) {
+    if (!admin.active || admin.role !== "admin" || admin.email.toLowerCase() === to || !subs.has(admin.email.toLowerCase())) continue;
+    const copy = mentorCopy(p, text, admin.email, mentor.name);
+    await deliver(copy, inboxText(copy.kind, copy.data));
+  }
+}
+
+async function deliver(p: PushRequest, text: { title: string; body: string }): Promise<{ delivered: number; skipped: boolean }> {
   const data = JSON.stringify(inboxData(p.data));
   if (p.dedupeKey) {
     const claimed = await query<{ id: string }>(

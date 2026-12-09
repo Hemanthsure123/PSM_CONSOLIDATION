@@ -6,6 +6,7 @@ import { UserError } from "@/lib/mobile/http";
 import { refreshHubspotDeals } from "@/lib/hubspot/deals";
 import { mapLimit, poolLookup } from "@/lib/mobile/pool/applications";
 import { syncApplications } from "@/lib/mobile/pool/applications-sync";
+import { funnelRecorder } from "@/lib/mobile/pool/funnel-store";
 import { notifyShareEvents, type ShareNotice } from "@/lib/mobile/pool/notify";
 import { academySchemaReady, companiesSchemaReady, feedbackSchemaReady, hasRunBefore, MASTER_READ_MARK, STAMP_REFRESH } from "@/lib/mobile/pool/schema";
 import {
@@ -49,6 +50,8 @@ import { getSheets, withSheetsRetry } from "@/lib/sheets";
  *  4. Keeps only rows matched to the Academy assessed pool (phone, then email); upserts them into
  *     app.company_shares, marks the ones that left as removed, and turns what changed into pushes
  *     (notify.ts). A sheet's first read is a baseline: recorded, never pushed.
+ *  5. 1.19.0 (migration 028): counts every row of the sheet by source and round, counts only, into
+ *     app.drive_funnels (funnel-store.ts); internal sheets' applicants into app.job_applicant_counts.
  * Single-flight: one run per process, and a lease row in app.company_share_syncs across processes.
  */
 
@@ -77,6 +80,9 @@ export const SHARE_RULES_VERSION = "2026-11-27.status";
 // 1.14.0: platform exports and "SheetN" scratch tabs aren't shares; form dates by the sheet's locale —
 // every sheet is read again once, silently.
 export const SHARE_RULES_VERSION_RESUME = "2026-12-01.tabs";
+// 1.19.0: every company and internal sheet is read again once (silently) to count its funnel. Only used
+// once migration 028 has added the funnel tables, so a deploy before the migration doesn't use it up.
+export const SHARE_RULES_VERSION_FUNNEL = "2026-12-09.funnel";
 
 /** The master sheet and tab (ACADEMY_CRP_SHEET / ACADEMY_CRP_TAB override them). */
 export function crpMaster(): { spreadsheetId: string; tab: string } {
@@ -306,8 +312,11 @@ async function runSync(by: string): Promise<SharesSyncResult> {
     if (companies) {
       await saveRequirements(master.requirements, new Date(), { withInternal: feedback }).catch((err) => console.warn("[shares] requirements not saved:", short(err)));
     }
+    // 1.19.0: hiring funnels (counts only); null before migration 028. Never fails the run.
+    const funnel = feedback ? await funnelRecorder().catch(() => null) : null;
     // When the reading rules change, every sheet is read again once (silently, see SHARE_RULES_VERSION).
-    const rulesAt = companies ? await rulesChangedAt(feedback ? SHARE_RULES_VERSION_RESUME : SHARE_RULES_VERSION).catch(() => null) : null;
+    const rules = funnel ? SHARE_RULES_VERSION_FUNNEL : feedback ? SHARE_RULES_VERSION_RESUME : SHARE_RULES_VERSION;
+    const rulesAt = companies ? await rulesChangedAt(rules).catch(() => null) : null;
 
     const people = await query<{ uid: string; phone: string | null; email: string | null }>("select uid, phone, email from app.pool_candidates where removed_at is null");
     if (people.length < 10) throw new Error("The Academy pool has fewer than 10 candidates; the shares were left as they are.");
@@ -376,6 +385,7 @@ async function runSync(by: string): Promise<SharesSyncResult> {
         out.rowsMatched += built.academyRows;
         out.changes += written.changes;
         notices.push(...written.notices);
+        if (funnel) await funnel.companySheet(sheet, tabs);
       } catch (err) {
         out.errors++;
         const message = isNoAccess(err) ? NO_ACCESS : `Couldn't read the sheet: ${short(err)}`;
@@ -389,7 +399,14 @@ async function runSync(by: string): Promise<SharesSyncResult> {
     });
     // 1.13.0: the requirements' internal sheets (applications). Never fails the run.
     if (feedback) {
-      const apps = await syncApplications({ requirements: master.requirements, pool: poolLookup(people), pace, driveCheck: driveMeta, rulesAt });
+      const apps = await syncApplications({
+        requirements: master.requirements,
+        pool: poolLookup(people),
+        pace,
+        driveCheck: driveMeta,
+        rulesAt,
+        onRead: funnel ? (s, tabs) => funnel.internalSheet(s, tabs) : undefined,
+      });
       out.errors += apps.errors;
     }
     // HubSpot (GET only): the JD link / Nurturing Team Remarks of each requirement's deal. Never fails the run.

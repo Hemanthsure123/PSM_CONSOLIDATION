@@ -1,7 +1,7 @@
 import "server-only";
 import { google, type sheets_v4 } from "googleapis";
 import { query, transaction } from "@/lib/db/client";
-import { buildApplications, type BuiltApplications, findApplicationColumns, internalSheetsOf, mapLimit, type PoolLookup } from "@/lib/mobile/pool/applications";
+import { buildApplications, type BuiltApplications, findApplicationColumns, type InternalSheet, internalSheetsOf, mapLimit, type PoolLookup } from "@/lib/mobile/pool/applications";
 import { STAMP_REFRESH } from "@/lib/mobile/pool/schema";
 import { type MasterRequirement, pickTabs, type SheetTab, type TabInfo } from "@/lib/mobile/pool/shares";
 import { getSheets, withSheetsRetry } from "@/lib/sheets";
@@ -229,6 +229,8 @@ export async function syncApplications(input: {
   driveCheck: (fileId: string) => Promise<DriveCheck>;
   /** Read again even when unchanged (the reading rules changed). */
   rulesAt: Date | null;
+  /** 1.19.0: each sheet read, after its applications are stored (the funnel's applicant counts). Must not throw. */
+  onRead?: (sheet: InternalSheet, tabs: SheetTab[]) => Promise<void>;
 }): Promise<ApplicationsSyncResult> {
   const out: ApplicationsSyncResult = { sheetsChecked: 0, sheetsRead: 0, rowsMatched: 0, errors: 0 };
   try {
@@ -316,6 +318,7 @@ export async function syncApplications(input: {
         });
         out.sheetsRead++;
         out.rowsMatched += built.academyRows;
+        await input.onRead?.(sheet, tabs).catch(() => undefined);
       } catch (err) {
         out.errors++;
         const message = isNoAccess(err) ? NO_ACCESS : `Couldn't read the internal sheet: ${short(err)}`;

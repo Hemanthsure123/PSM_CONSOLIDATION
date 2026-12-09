@@ -285,7 +285,7 @@ const jobsOf = (inp: Inputs, period: { from: string; to: string }) =>
 // ── Reading ─────────────────────────────────────────────────────────────────
 
 function blockedReason(c: PoolCandidateAccess, team: { connected: boolean; account: string }): string | null {
-  if (!c.assigned) return "This candidate has no mentor yet. Feedback documents are for assigned candidates: assign a mentor in the Academy sheet first.";
+  if (!c.assigned) return "This candidate has no mentor yet. Feedback documents are for assigned candidates: assign a mentor first (candidate page, Mentor).";
   if (!c.canEdit) return c.notYours ?? "Only the assigned mentor, leads and admins can create feedback documents.";
   if (!team.connected) return `Connect the team Google account (${team.account || "not set"}) first: an admin can do it in Me → Team.`;
   return null;

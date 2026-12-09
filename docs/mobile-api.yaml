@@ -246,6 +246,27 @@ paths:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/User" } } } }
         "401": { $ref: "#/components/responses/Unauthorized" }
 
+  /me/settings:
+    get:
+      tags: [auth]
+      x-phase: P8
+      summary: "1.19.0: this person's settings. { copyMentorNotifications, canCopyMentorNotifications } (only admins can copy)."
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/UserSettings" } } } }
+    put:
+      tags: [auth]
+      x-phase: P8
+      summary: "1.19.0: admins switch copies of mentors' notifications on or off. Body { copyMentorNotifications: boolean }; returns UserSettings."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [copyMentorNotifications], properties: { copyMentorNotifications: { type: boolean } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/UserSettings" } } } }
+        "403": { description: "admin_only" }
+        "503": { description: "not_ready (migration 028 not applied yet)" }
+
   /me/device:
     put:
       tags: [auth]
@@ -1653,6 +1674,26 @@ paths:
         "409": { description: "version_conflict: someone else changed the candidate first (refresh and retry)" }
         "422": { description: "invalid_priority / invalid_track / invalid_tags" }
 
+  /pool/{uid}/mentor:
+    put:
+      tags: [pool]
+      x-phase: P8
+      summary: "1.19.0: leads and admins assign an Academy candidate's mentor ({ email }) or unassign ({ email: null }). The server writes the Academy sheet's MENTOR cell (the exact dropdown option), syncs the pool and returns PoolDetail; the new mentor gets pool_assigned. History gets a 'mentor' line (Rakesh (was Faraaz))."
+      parameters:
+        - { name: uid, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [email], properties: { email: { type: [string, "null"] } } }
+      responses:
+        "200": { description: "PoolDetail" }
+        "403": { description: "lead_only" }
+        "404": { description: "not_found" }
+        "409": { description: "row_moved (the row left the Academy sheet)" }
+        "422": { description: "not_on_roster / not_in_dropdown" }
+        "503": { description: "sheet_not_writable (the service account lost edit access)" }
+
   /pool/{uid}/contact:
     post:
       tags: [pool]
@@ -1833,6 +1874,37 @@ paths:
         "400": { description: "invalid_file: not an .xlsx, or no Tentative start date / Ref columns" }
         "413": { description: too_large }
         "503": { description: not_ready }
+
+  /pool/companies/{companyId}/funnel:
+    get:
+      tags: [pool]
+      x-phase: P8
+      summary: "1.19.0. The company's hiring funnel: everyone who applied, split by source (Academy assessed / non-assessed, Edge 2.0 / 1.0, External), and what happened at each round until hired or rejected. Counts only (no names). Anyone signed in. Counted by the hourly shares sync from the company sheet's candidate tabs (every row, not only Academy) and the requirements' internal sheets; asOf says when."
+      description: |
+        Sources, per person (first that applies): in the Academy assessed pool (phone / email) →
+        the row's Product / Source / Stage cell or the tab's title says Academy (assessed /
+        non-assessed as written; plain Academy: assessed when the person has Academy marks in our
+        records, else non-assessed) → Academy marks in our records → External / NIAT / other source
+        → Edge 2.0 / Edge 1.0 records (phone or user id) → "external job portal" → the cell says Edge
+        (2.0, 1.0 or version unknown) → Source unknown.
+
+        Rounds: the round columns someone filled, in sheet order (screening first). reached = got
+        to the round; cleared / rejected / noShow (did not attend, or left: backed out, not
+        interested …) / onHold / pending (no result yet). final: hired = selected in the last round;
+        dropped = the candidate left; a requirement the CRPs master calls closed counts its people
+        still open as rejected (a note says how many).
+
+        applied: from the internal sheet (each person once per job), else the company sheet's own
+        applications tab, else null (unknown; coverage.notes says why). Shared counts people on the
+        company sheet's candidate tabs (applications tabs: only those with a result).
+      parameters:
+        - { name: companyId, in: path, required: true, schema: { type: string }, description: "Company.id (sheet id, or req:<key>)" }
+        - { name: role, in: query, schema: { type: string, pattern: "^[gt][0-9a-f]{1,24}$" }, description: "A key from roles[] (one company-sheet tab); omit for all roles added up" }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/CompanyFunnel" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { description: "not_found: the company isn't in Companies, or the role isn't in its sheet any more" }
+        "503": { description: "not_ready: migration 028 (or 022) isn't applied on the server" }
 
   /pool/{uid}/feedback-documents:
     get:
@@ -3218,11 +3290,89 @@ components:
         minSupported: { type: integer, description: "Phones below this version code must update first (0 = never forced)" }
         publishedAt: { type: string, format: date-time }
         downloadPath: { type: string, description: "Relative to /api/mobile/v1, e.g. /app/releases/15/apk" }
+    UserSettings:
+      type: object
+      required: [copyMentorNotifications, canCopyMentorNotifications]
+      properties:
+        copyMentorNotifications: { type: boolean, description: "Admins: a copy of every notification a mentor gets (mentor_copy)." }
+        canCopyMentorNotifications: { type: boolean, description: "True for admins (the Me screen shows the switch)." }
+    FunnelSourceKey:
+      type: string
+      enum: [academy_assessed, academy_non_assessed, edge2, edge1, edge, external, unknown]
+      description: "1.19.0. Labels: Academy assessed, Academy non-assessed, Edge 2.0, Edge 1.0, Edge (version unknown), External, Source unknown. edge: the sheet says Edge but our records don't say which."
+    CompanyFunnel:
+      type: object
+      description: "1.19.0. GET /pool/companies/{companyId}/funnel. Counts only."
+      required: [companyId, company, asOf, roles, role, sources, views, coverage]
+      properties:
+        companyId: { type: string }
+        company: { type: string }
+        asOf: { type: [string, "null"], format: date-time, description: "When the newest counts used were made (null: nothing counted yet)" }
+        roles:
+          type: array
+          description: "The company sheet's candidate tabs, sheet order (the role picker)"
+          items: { type: object, required: [key, label], properties: { key: { type: string }, label: { type: string } } }
+        role: { type: [string, "null"], description: "The role asked for; null = all roles added up" }
+        sources:
+          type: array
+          description: "The sources with anyone in them, in enum order (the chips)"
+          items: { type: object, required: [key, label], properties: { key: { $ref: "#/components/schemas/FunnelSourceKey" }, label: { type: string } } }
+        views:
+          type: object
+          description: "all plus every FunnelSourceKey, always (a source without anyone is all zeros)"
+          required: [all, academy_assessed, academy_non_assessed, edge2, edge1, edge, external, unknown]
+          additionalProperties: { $ref: "#/components/schemas/FunnelView" }
+        coverage:
+          type: object
+          required: [sheets, sheetsRead, appliedKnown, unknownSource, notes]
+          properties:
+            sheets: { type: integer, description: "The company sheet (if any) + the requirements' internal sheets" }
+            sheetsRead: { type: integer, description: "Of those, how many have been counted" }
+            appliedKnown: { type: boolean, description: "False: applied is null everywhere" }
+            unknownSource: { type: integer, description: "People counted under unknown (shared + applied)" }
+            notes: { type: array, items: { type: string }, description: "Plain sentences for the screen: where applied comes from, why it is unknown, closed requirement, rounds lined up by position, roles added up" }
+    FunnelView:
+      type: object
+      required: [applied, shared, rounds, final]
+      properties:
+        applied: { type: [integer, "null"], description: "null: not known (see coverage.notes)" }
+        shared: { type: integer, description: "On the company sheet's candidate tabs (applications tabs: those with a result)" }
+        rounds:
+          type: array
+          description: "Same labels and order in every view. Several roles: lined up by round name, else by position (Round 1, Round 2 …)."
+          items: { $ref: "#/components/schemas/FunnelRound" }
+        final:
+          type: object
+          required: [hired, rejected, dropped, inProcess]
+          properties:
+            hired: { type: integer }
+            rejected: { type: integer }
+            dropped: { type: integer, description: "The candidate left (no show, backed out, not interested …)" }
+            inProcess: { type: integer }
+    FunnelRound:
+      type: object
+      required: [label, reached, cleared, rejected, noShow, onHold, pending]
+      properties:
+        label: { type: string }
+        reached: { type: integer }
+        cleared: { type: integer }
+        rejected: { type: integer }
+        noShow: { type: integer, description: "Did not attend, or left at this round" }
+        onHold: { type: integer }
+        pending: { type: integer, description: "Reached, no result yet" }
     PushMessage:
       description: |
         FCM **data** message (not a notification message), so the app always builds the notification
         itself: sticky assignment with countdown, re-post on swipe. High priority for assignment,
         reminder and overdue; normal for job updates.
+
+        1.19.0:
+        - `mentor_copy` → admins with copies switched on (GET/PUT /me/settings; on by default for
+          admins), for every push a member or lead gets except broadcasts admins get themselves
+          (app_update, task_unassigned, admin_notice, team_account, ai_budget) and tests. Data: every
+          field of the original plus origType (the original kind), for (the mentor's name), title and
+          body. The app shows it on the quiet "Mentors' notifications" channel (no alarm, no Start
+          now) and a tap opens what the original opens. Dedupe `copy:<adminEmail>:<original key>`.
 
         1.17.0 (also in the inbox; older apps keep them in the inbox only):
         - `pool_applied` → the candidate's mentor (unassigned: admins) when one of their candidates

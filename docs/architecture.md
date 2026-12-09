@@ -389,7 +389,16 @@ so.
 | `/api/domain/batches/outcomes` | POST `{company, people[]}` | The company's decisions on earlier batches → the screening history (matched by user id, then phone; no names) |
 | `/api/evals/screening` | GET `?days=90` | Screening accuracy from the screening history (aggregates only); `{ready:false}` until migration 027 |
 
-The other routes are listed in the README.
+The other routes are listed in the README; the Android app's routes (`/api/mobile/v1`) are specified
+in [`mobile-api.yaml`](./mobile-api.yaml).
+
+**Company funnel** (`GET /api/mobile/v1/pool/companies/{companyId}/funnel`, migration 028). The hourly
+shares sync counts every row of each company sheet's candidate tabs and each internal sheet's
+applicants, by source (Academy assessed / non-assessed, Edge 2.0 / 1.0, External) and round, and
+replaces the sheet's rows in `app.drive_funnels` and `app.job_applicant_counts`. Only counts are
+stored, never names, phones or emails. The rules are in `src/lib/mobile/pool/funnel.ts` (pure,
+`scripts/company-funnel-selftest.ts`); storage in `funnel-store.ts`, which does nothing until
+migration 028 is applied; the endpoint answers 503 `not_ready` until then.
 
 ## 7. Deployment
 

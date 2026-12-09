@@ -54,8 +54,8 @@ const USER_ID_HEAD = /^(user ?id|userid|uid)$/;
 const APPLIED_HEAD =
   /^(applied ?(date ?time|datetime|date|on|at|time)|application (date|date ?time|datetime|time)|date of application|creation (date ?time|datetime|date|time)|created (at|on|date|datetime|date ?time)|submitted (at|on))$/;
 const TIMESTAMP_HEAD = /^timestamp$/;
-/** Our shortlisting automation's output tabs (ranked copies of the applicants). */
-const SCREENING_OUTPUT = /^(not shortlisted because|rank score|delivered at|source tab|domain score|review flags|shortlist rank|overall rank|final score|mandatory score)( \d+)?$/;
+/** Our shortlisting automation's output tabs (ranked copies of the applicants). Also skipped by funnel.ts. */
+export const SCREENING_OUTPUT =/^(not shortlisted because|rank score|delivered at|source tab|domain score|review flags|shortlist rank|overall rank|final score|mandatory score)( \d+)?$/;
 /** An application / registration form's own questions (header text after normHead). */
 const FORM_SIGNATURE = /enter a 10 digit mobile|highest graduation|highest qualifica|have you applied for the job|upload your (updated )?(resume|cv)/;
 const FORM_TITLE = /\bappl(y|ied|ication|ications|icants?)\b|\bregist(er|ered|ration|rations)\b|\bdrive\b/i;
@@ -63,7 +63,7 @@ const FORM_TITLE = /\bappl(y|ied|ication|ications|icants?)\b|\bregist(er|ered|ra
 const NOT_FORM_TITLE = /availab|\bslots?\b|assign|submission|\btasks?\b|feedback|attendance|confirm|interest(ed)? check|rsvp/i;
 
 /** A header cell for matching: camelCase / snake_case split first ("registeredMobileNumber" → "registered mobile number"). */
-const headOf = (v: unknown) => normHead(String(v ?? "").replace(/([a-z0-9])([A-Z])/g, "$1 $2"));
+export const headOf = (v: unknown) => normHead(String(v ?? "").replace(/([a-z0-9])([A-Z])/g, "$1 $2"));
 
 const indexes = (head: string[], test: (h: string, i: number) => boolean) => head.map((h, i) => (h && test(h, i) ? i : -1)).filter((i) => i >= 0);
 const first = (head: string[], test: (h: string) => boolean) => {
