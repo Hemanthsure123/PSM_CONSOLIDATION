@@ -452,6 +452,18 @@ export async function saveEvaluated(
   );
 }
 
+/** Many candidates' saved state at once (no state change), in statements of up to 500 rows. */
+export async function saveEvaluatedMany(jobId: string, items: { key: string; candidate: DomainCandidate }[]): Promise<void> {
+  for (let i = 0; i < items.length; i += 500) {
+    const chunk = items.slice(i, i + 500);
+    await query(
+      `update automation.job_candidates c set candidate = x.cand, updated_at = now()
+         from unnest($2::text[], $3::jsonb[]) as x(key, cand) where c.job_id = $1 and c.key = x.key`,
+      [jobId, chunk.map((x) => x.key), chunk.map((x) => JSON.stringify(x.candidate))],
+    );
+  }
+}
+
 /** Mark candidates for the next evaluation pass (planned once, so a restart keeps the same set). */
 export async function markPending(jobId: string, keys: string[], field: "github_state" | "review_state"): Promise<void> {
   if (!keys.length) return;

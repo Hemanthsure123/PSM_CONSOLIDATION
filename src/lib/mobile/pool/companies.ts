@@ -21,6 +21,7 @@ import {
   type StartRecord,
 } from "@/lib/mobile/pool/companies-model";
 import { loadRequirements } from "@/lib/mobile/pool/requirements-store";
+import { poolApplications } from "@/lib/mobile/pool/applying";
 import { normRound, phone10 } from "@/lib/mobile/preps/parse";
 import { readPrepSnapshot } from "@/lib/mobile/preps/sheet";
 import { companiesSchemaReady, MASTER_READ_MARK } from "@/lib/mobile/pool/schema";
@@ -33,8 +34,9 @@ import { hubspotFactsReady } from "@/lib/hubspot/deals";
 /**
  * Companies (PSM 1.12.0): what GET /pool/companies, the Excel export and the Calendar's tentative
  * starts read, and the tentative start writes. Everything comes from the database (written by the
- * hourly company-sheet sync, shares-sync.ts); nothing here reads a sheet or HubSpot. The built list
- * is kept 60 s per process (without the caller's "mine"), and dropped when a start changes.
+ * hourly company-sheet sync, shares-sync.ts, and since 1.20.0 the applications by the hourly HubSpot
+ * read, hubspot/applications.ts); nothing here reads a sheet or HubSpot. The built list is kept 60 s
+ * per process (without the caller's "mine"), and dropped when a start changes.
  */
 
 const CACHE_MS = 60_000;
@@ -136,8 +138,15 @@ async function loadAll(): Promise<{ list: CompanyFull[]; meta: CompaniesMeta }> 
       },
     ]),
   );
-  const interviews = await interviewFacts(people);
-  const list = buildCompanies({ requirements, shares, people: persons, deals, starts, interviews });
+  const [interviews, applications] = await Promise.all([
+    interviewFacts(people),
+    // 1.20.0: "applied" is HubSpot's (none before migration 026, or when it can't be read right now).
+    poolApplications().catch((err) => {
+      console.warn("[companies] HubSpot applications unavailable:", err instanceof Error ? err.message.slice(0, 160) : err);
+      return null;
+    }),
+  ]);
+  const list = buildCompanies({ requirements, shares, people: persons, deals, starts, interviews, applications: applications ?? [] });
   const meta: CompaniesMeta = {
     sharesSyncedAt: synced?.toISOString() ?? null,
     masterReadAt: times?.master?.toISOString() ?? null,
@@ -342,27 +351,104 @@ export async function importStarts(user: RosterUser, bytes: Buffer): Promise<Imp
       "invalid_file",
     );
   }
-  const out: ImportResult = { applied: 0, unchanged: read.empty, unknown: 0, invalid: [...read.invalid] };
+  // The whole file in a fixed number of statements (it may hold 5,000 rows): the requirements and the
+  // stored starts it names are read once, every change is written in one upsert, audited in one insert.
+  const keys = [...new Set(read.rows.map((r) => r.ref).filter((k) => REQ_KEY.test(k)))];
+  const [reqRows, startRows] = keys.length
+    ? await Promise.all([
+        query<StartRequirement>("select key, job_id, company, role, crp_month from app.crp_requirements where key = any($1::text[])", [keys]),
+        query<{ key: string; day: string }>("select key, to_char(start_date, 'YYYY-MM-DD') as day from app.requirement_starts where key = any($1::text[])", [keys]),
+      ])
+    : [[], []];
+  const { result, writes } = planStartImport(
+    read.rows,
+    new Map(reqRows.map((r) => [r.key, r])),
+    new Map(startRows.map((r) => [r.key, r.day])),
+    { empty: read.empty, invalid: read.invalid },
+  );
+  if (writes.length) {
+    await query(
+      `insert into app.requirement_starts (key, job_id, company, role, crp_month, start_date, set_by, set_at, source)
+       select k, j, c, r, m, d::date, $7, now(), 'import'
+         from unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[]) as x(k, j, c, r, m, d)
+       on conflict (key) do update set job_id = excluded.job_id, company = excluded.company, role = excluded.role, crp_month = excluded.crp_month,
+         start_date = excluded.start_date, set_by = excluded.set_by, set_at = now(), source = excluded.source`,
+      [
+        writes.map((w) => w.req.key),
+        writes.map((w) => w.req.job_id),
+        writes.map((w) => w.req.company.slice(0, 200)),
+        writes.map((w) => w.req.role.slice(0, 200)),
+        writes.map((w) => w.req.crp_month.slice(0, 40)),
+        writes.map((w) => w.day),
+        user.email,
+      ],
+    );
+    forgetCompanies();
+    await query(
+      `insert into app.audit_log (actor_email, action, target, detail)
+       select $1, 'tentative_start_set', t, d::jsonb from unnest($2::text[], $3::text[]) as x(t, d)`,
+      [
+        user.email,
+        writes.map((w) => w.req.key),
+        writes.map((w) => JSON.stringify({ company: w.req.company, role: w.req.role, date: w.day, was: w.was, source: "import" })),
+      ],
+    ).catch((err) => console.warn("[companies] import audit not written:", err instanceof Error ? err.message.slice(0, 160) : err));
+  }
+  return result;
+}
+
+/** The requirement fields a tentative start copies (app.crp_requirements). */
+export interface StartRequirement {
+  key: string;
+  job_id: string;
+  company: string;
+  role: string;
+  crp_month: string;
+}
+
+/**
+ * What an import does with each row, decided without the database (pure; scripts/perf-selftest.ts):
+ * the same answer setTentativeStart gave row by row. A Ref seen before is reported once per repeat;
+ * an unknown requirement counts as unknown (before the date is checked); a date more than two years
+ * away is invalid; the stored date again is unchanged; anything else is written.
+ */
+export function planStartImport(
+  rows: { row: number; ref: string; day: string }[],
+  requirements: Map<string, StartRequirement>,
+  stored: Map<string, string>,
+  read: { empty: number; invalid: { row: number; reason: string }[] },
+  today = new Date(),
+): { result: ImportResult; writes: { req: StartRequirement; day: string; was: string | null }[] } {
+  const result: ImportResult = { applied: 0, unchanged: read.empty, unknown: 0, invalid: [...read.invalid] };
+  const writes: { req: StartRequirement; day: string; was: string | null }[] = [];
   const seen = new Set<string>();
-  for (const r of read.rows) {
+  for (const r of rows) {
     if (seen.has(r.ref)) {
-      out.invalid.push({ row: r.row, reason: "The same requirement is in the file twice (the first row was used)" });
+      result.invalid.push({ row: r.row, reason: "The same requirement is in the file twice (the first row was used)" });
       continue;
     }
     seen.add(r.ref);
-    try {
-      const res = await setTentativeStart(user, r.ref, r.day, "import");
-      if (res.changed) out.applied++;
-      else out.unchanged++;
-    } catch (err) {
-      if (err instanceof UserError && err.code === "not_found") out.unknown++;
-      else if (err instanceof UserError && err.code === "invalid_date") out.invalid.push({ row: r.row, reason: `${r.day} is more than two years away` });
-      else throw err;
+    const req = REQ_KEY.test(r.ref) ? requirements.get(r.ref) : undefined;
+    if (!req) {
+      result.unknown++;
+      continue;
     }
+    const valid = validStartDay(r.day, today);
+    if (!valid) {
+      result.invalid.push({ row: r.row, reason: `${r.day} is more than two years away` });
+      continue;
+    }
+    const was = stored.get(r.ref) ?? null;
+    if (was === valid) {
+      result.unchanged++;
+      continue;
+    }
+    writes.push({ req, day: valid, was });
+    result.applied++;
   }
-  out.invalid.sort((a, b) => a.row - b.row);
-  out.invalid = out.invalid.slice(0, 200);
-  return out;
+  result.invalid.sort((a, b) => a.row - b.row);
+  result.invalid = result.invalid.slice(0, 200);
+  return { result, writes };
 }
 
 /** 1.17.0: one drive by its id (the company's WhatsApp group screen); 503 before 022, null when unknown. */

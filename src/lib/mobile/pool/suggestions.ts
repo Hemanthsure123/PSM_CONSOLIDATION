@@ -183,22 +183,25 @@ async function poolCandidates(): Promise<Cand[]> {
   }));
 }
 
-/** Pairs that can't be suggested: applied (sheets / HubSpot), shared with the company, selected anywhere, already suggested. */
+/** Pairs that can't be suggested: applied (HubSpot, 1.20.0: the only source of applications), shared with the company, selected anywhere, already suggested. */
 async function blocked(): Promise<{
   applied: Set<string>;
   companies: Map<string, string[]>;
   selected: Set<string>;
   suggested: Set<string>;
 }> {
-  const [apps, hs, shares, sugg] = await Promise.all([
-    query<{ uid: string; job_id: string }>("select uid, lower(job_id) as job_id from app.job_applications where removed_at is null"),
+  const [hs, shares, sugg] = await Promise.all([
+    // A HubSpot application blocks its own job id and every job id of its job deal's requirements.
     query<{ uid: string; job_id: string }>(
-      "select uid, lower(job_id) as job_id from app.hubspot_applications where uid is not null and job_id is not null",
+      `select h.uid, lower(h.job_id) as job_id from app.hubspot_applications h where h.uid is not null and h.job_id is not null
+       union
+       select h.uid, lower(r.job_id) from app.hubspot_applications h join app.crp_requirements r on r.hubspot_deal_id = h.job_deal_id
+        where h.uid is not null and r.job_id <> ''`,
     ).catch(() => []),
     query<{ uid: string; company: string; outcome: string }>("select uid, company, outcome from app.company_shares where removed_at is null"),
     query<{ uid: string; requirement_key: string }>("select uid, requirement_key from app.suggestions").catch(() => []),
   ]);
-  const applied = new Set([...apps, ...hs].map((a) => `${a.uid}|${a.job_id}`));
+  const applied = new Set(hs.map((a) => `${a.uid}|${a.job_id}`));
   const companies = new Map<string, string[]>();
   const selected = new Set<string>();
   for (const s of shares) {
@@ -448,12 +451,14 @@ export async function runSuggestions(day = istDay(), opts: { notify?: boolean } 
     [reqs.map((r) => r.key)],
   );
   out.expired = exp.length;
-  // Applications that appeared for open suggestions (any source) → applied.
+  // Applications that appeared in HubSpot for open suggestions (the job id, or the requirement's job deal) → applied.
   await query(
     `update app.suggestions s set status = 'applied', applied_at = now(), updated_at = now()
-      where s.status in ('new', 'asked') and (
-        exists (select 1 from app.job_applications j where j.uid = s.uid and lower(j.job_id) = s.job_id and j.removed_at is null)
-        or exists (select 1 from app.hubspot_applications h where h.uid = s.uid and lower(h.job_id) = s.job_id))`,
+      where s.status in ('new', 'asked') and exists (
+        select 1 from app.hubspot_applications h
+         where h.uid = s.uid
+           and (lower(h.job_id) = s.job_id
+                or h.job_deal_id = (select r.hubspot_deal_id from app.crp_requirements r where r.key = s.requirement_key)))`,
   );
 
   const poolAverage = average(cands.map((c) => c.internalScore));

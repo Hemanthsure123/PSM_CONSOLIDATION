@@ -22,7 +22,8 @@ import { assessmentInfo, type AssessmentScore } from "@/lib/pool/scores/catalogu
 import { scoresFor } from "@/lib/pool/scores/queries";
 import { rsaDocumentsForPhone } from "@/lib/rsa/list";
 import { feedbackDocsForDetail } from "@/lib/feedback-docs/docs";
-import { applicationsOf, applyingFor } from "@/lib/mobile/pool/applying";
+import { type AppliedCompany, appliedCompaniesByUid, applicationsOf, applyingFor } from "@/lib/mobile/pool/applying";
+import { sameCompany } from "@/lib/mobile/pool/companies-model";
 import { candidateCompanies } from "@/lib/mobile/pool/candidate-companies";
 import { companyRefs } from "@/lib/mobile/pool/companies";
 import type { ApplyingDto } from "@/lib/mobile/pool/applying-model";
@@ -337,12 +338,13 @@ export interface PoolItemDto {
   lastContact: { at: string; channel: string; by: string } | null;
   /**
    * Company sheets the candidate is in (null: the shares were never synced). 1.12.0: count / active
-   * count profiles we shared only; applied = rows in applications tabs (the candidate applied).
+   * count profiles we shared only. applied: companies the candidate applied to and wasn't shared with,
+   * from HubSpot only since 1.20.0 (before: applications-tab rows).
    */
   shares: { count: number; active: number; applied: number; companies: string[]; latest: ShareDto | null; best: ShareDto | null } | null;
   /** The most advanced outcome across companies (1.10 enum); null when never shared. */
   stage: ShareOutcome | null;
-  /** 1.12.0: the most advanced status across companies (shared rows, else applications); null when in no company sheet. */
+  /** 1.12.0: the most advanced status across companies (shared rows, else HubSpot applications since 1.20.0); null when neither. */
   status: ShareStatus | null;
   /** 1.14.0: actively applying this month (applied to ≥ 50% of this month's companies they could apply to); null before migration 023. */
   applying: Omit<ApplyingDto, "appliedTo"> | null;
@@ -373,37 +375,38 @@ const isSharedRow = (r: ShareRow) => r.dto.kind === "shared" || r.own !== "share
 
 /**
  * The list card's share summary: shared rows (count, still active), applications, up to 5 companies
- * (newest first, shared ones before applications), the latest share.
+ * (newest first, shared ones before applications), the latest share. 1.20.0: applications are
+ * HubSpot's only ([applied], one per company, newest first); an applications-tab row with no round is
+ * no longer read as one (with a round it is a shared row, as before).
  */
-function shareSummary(rows: ShareRow[]): NonNullable<PoolItemDto["shares"]> {
+function shareSummary(rows: ShareRow[], applied: AppliedCompany[]): NonNullable<PoolItemDto["shares"]> {
   const shared = rows.filter(isSharedRow);
   const companies: string[] = [];
-  for (const r of [...shared, ...rows.filter((x) => !isSharedRow(x))]) {
-    if (companies.length < 5 && !companies.some((c) => c.toLowerCase() === r.dto.company.toLowerCase())) companies.push(r.dto.company);
+  for (const name of [...shared.map((r) => r.dto.company), ...applied.map((a) => a.company)]) {
+    if (companies.length < 5 && !companies.some((c) => c.toLowerCase() === name.toLowerCase() || sameCompany(c, name))) companies.push(name);
   }
   // Counted per company, not per tab: one sheet with "Applied Users" and "Academy Applied" is one company.
   const companyOf = (r: ShareRow) => r.dto.company.trim().toLowerCase();
   const sharedCos = new Set(shared.map(companyOf));
   const activeCos = new Set(shared.filter((r) => isActiveStatus(r.dto.status)).map(companyOf));
-  const appliedOnly = new Set(rows.filter((r) => !isSharedRow(r)).map(companyOf).filter((c) => !sharedCos.has(c)));
+  const appliedOnly = applied.filter((a) => !shared.some((r) => companyOf(r) === a.company.trim().toLowerCase() || sameCompany(r.dto.company, a.company)));
   // The row that holds the candidate's best status (what the card's chip shows), newest first on ties.
-  const pool = shared.length ? shared : rows;
   let best: ShareRow | null = null;
-  for (const r of pool) if (!best || STATUS_RANK[r.dto.status] > STATUS_RANK[best.dto.status]) best = r;
+  for (const r of shared) if (!best || STATUS_RANK[r.dto.status] > STATUS_RANK[best.dto.status]) best = r;
   return {
     count: sharedCos.size,
     active: activeCos.size,
-    applied: appliedOnly.size,
+    applied: appliedOnly.length,
     companies,
-    latest: shared[0]?.dto ?? rows[0]?.dto ?? null,
+    latest: shared[0]?.dto ?? null,
     best: best?.dto ?? null,
   };
 }
 
-/** The candidate's best status: across shared rows when any, else across applications. */
-function candidateStatus(rows: ShareRow[]): ShareStatus | null {
+/** The candidate's best status: across shared rows when any, else (1.20.0) across HubSpot applications. */
+function candidateStatus(rows: ShareRow[], applied: AppliedCompany[]): ShareStatus | null {
   const shared = rows.filter(isSharedRow);
-  return bestStatus((shared.length ? shared : rows).map((r) => r.dto.status));
+  return shared.length ? bestStatus(shared.map((r) => r.dto.status)) : bestStatus(applied.map((a) => a.status));
 }
 
 export async function listPool(user: RosterUser): Promise<{ body: PoolListDto; etag: string }> {
@@ -419,11 +422,16 @@ export async function listPool(user: RosterUser): Promise<{ body: PoolListDto; e
     lastSharesSync(),
   ]);
   const ids = rows.map((r) => Number(r.candidate_id)).filter((n) => n > 0);
-  const [scores, interviews, applying] = await Promise.all([
+  const [scores, interviews, applying, appliedCos] = await Promise.all([
     scoresFor(ids),
     interviewsByPhone(rows.map((r) => r.phone ?? "")),
     applyingFor(rows.map((r) => ({ uid: r.uid, yog: r.yog })), { all: true }).catch((err) => {
       console.warn("[pool] applying tags unavailable:", err instanceof Error ? err.message.slice(0, 160) : err);
+      return null;
+    }),
+    // 1.20.0: "Applied to N" is HubSpot's (every matched application; the pool is everyone's since 1.10.0).
+    appliedCompaniesByUid().catch((err) => {
+      console.warn("[pool] HubSpot applications unavailable:", err instanceof Error ? err.message.slice(0, 160) : err);
       return null;
     }),
   ]);
@@ -467,9 +475,9 @@ export async function listPool(user: RosterUser): Promise<{ body: PoolListDto; e
       lastContact: r.last_contact_at
         ? { at: r.last_contact_at.toISOString(), channel: r.last_contact_action ?? "", by: roster2.get(r.last_contact_by ?? "")?.name ?? r.last_contact_by ?? "" }
         : null,
-      shares: own ? shareSummary(own) : null,
+      shares: own ? shareSummary(own, appliedCos?.get(r.uid) ?? []) : null,
       stage: own ? bestOutcome(own.filter(isSharedRow).map((x) => x.dto.outcome)) : null,
-      status: own ? candidateStatus(own) : null,
+      status: own ? candidateStatus(own, appliedCos?.get(r.uid) ?? []) : null,
       // The company names stay in the detail: the list carries the numbers only.
       applying: (() => {
         const a = applying?.get(r.uid);
@@ -704,8 +712,13 @@ export async function updatePoolCandidate(user: RosterUser, uid: string, input: 
     if (has("priority") && next.priority !== (cur?.priority ?? null)) events.push(["priority", next.priority ? next.priority.toUpperCase() : "cleared"]);
     if (has("track") && next.track !== (cur?.track ?? null)) events.push(["track", next.track ? TRACK_LABEL[next.track] : "cleared"]);
     if (tags && JSON.stringify(tags) !== JSON.stringify(cur?.tags ?? [])) events.push(["tags", tags.join(", ").slice(0, 500) || "cleared"]);
-    for (const [action, value] of events) {
-      await tx.query("insert into app.pool_events (uid, actor_email, action, value) values ($1, $2, $3, $4)", [uid, user.email, action, value]);
+    if (events.length) {
+      await tx.query("insert into app.pool_events (uid, actor_email, action, value) select $1, $2, a, v from unnest($3::text[], $4::text[]) as x(a, v)", [
+        uid,
+        user.email,
+        events.map((e) => e[0]),
+        events.map((e) => e[1]),
+      ]);
     }
   });
   return poolDetail(user, uid);

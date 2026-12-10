@@ -1,11 +1,11 @@
-import { NextResponse } from "next/server";
 import { query } from "@/lib/db/client";
 import { toJob } from "@/lib/automation/store";
 import { withUser } from "@/lib/mobile/http";
+import { cachedJson } from "@/lib/mobile/http-cache";
 import { toMobileJob } from "@/lib/mobile/jobs";
 import { listTasks } from "@/lib/mobile/tasks";
 
-/** GET /jobs?scope=mine|team: the latest screening of each of my tasks, newest first. */
+/** GET /jobs?scope=mine|team: the latest screening of each of my tasks, newest first. ETag-aware: unchanged → 304. */
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
@@ -19,5 +19,5 @@ export const GET = withUser(async (req, { user }) => {
   const rows = ids.length
     ? await query("select * from automation.jobs where id = any($1::uuid[]) order by created_at desc limit $2", [ids, limit])
     : [];
-  return NextResponse.json({ jobs: rows.map(toJob).map((j) => toMobileJob(j, taskOf.get(j.id) ?? null)) });
+  return cachedJson(req, { jobs: rows.map(toJob).map((j) => toMobileJob(j, taskOf.get(j.id) ?? null)) });
 });

@@ -1,14 +1,16 @@
 import "server-only";
 import { query, transaction } from "@/lib/db/client";
 import type { SheetJob } from "@/lib/mobile/pool/applications";
-import { buildApplicantCounts, buildFunnelTabs, type ApplicantCounts, type FunnelTab, type SourceIndex, sourceIndex } from "@/lib/mobile/pool/funnel";
+import { buildFunnelTabs, type FunnelTab, type SourceIndex, sourceIndex } from "@/lib/mobile/pool/funnel";
 import type { SheetTab } from "@/lib/mobile/pool/shares";
 
 /**
  * Hiring funnels (PSM 1.19.0, migration 028) — storage. The hourly company-sheet run (shares-sync.ts)
- * hands every sheet it reads to a recorder, which counts it (funnel.ts) and replaces that sheet's rows
- * in app.drive_funnels (company sheets) or app.job_applicant_counts (internal sheets) in one
- * transaction. COUNTS ONLY: no phone, email, name or row of anyone is written.
+ * hands every company sheet it reads to a recorder, which counts it (funnel.ts) and replaces that
+ * sheet's rows in app.drive_funnels in one transaction. COUNTS ONLY: no phone, email, name or row of
+ * anyone is written. Since 1.20.0 the Applied stage comes from HubSpot (funnel-service.ts), so the
+ * internal sheets are no longer counted: app.job_applicant_counts is kept (no migration) but no longer
+ * written or read.
  *
  * Before migration 028 the tables don't exist: funnelRecorder() returns null and nothing is counted
  * (the sync carries on as before). Checked at most every 5 minutes; once present it stays present.
@@ -98,25 +100,10 @@ export async function saveCompanyFunnel(sheetId: string, tabs: FunnelTab[]): Pro
   });
 }
 
-/** Replaces one internal sheet's applicant counts (delete + insert, one transaction). */
-export async function saveApplicantCounts(sheetId: string, rows: ApplicantCounts[]): Promise<void> {
-  await transaction(async (tx) => {
-    await tx.query("delete from app.job_applicant_counts where sheet_id = $1", [sheetId]);
-    if (!rows.length) return;
-    await tx.query(
-      `insert into app.job_applicant_counts (sheet_id, tab, job_id, counts, rows_seen, computed_at)
-       select $1, x.tab, x.job_id, x.counts, x.rows_seen, now()
-         from jsonb_to_recordset($2::jsonb) as x(tab text, job_id text, counts jsonb, rows_seen integer)
-       on conflict (sheet_id, tab, job_id) do nothing`,
-      [sheetId, JSON.stringify(rows.map((r) => ({ tab: r.tab.slice(0, 200), job_id: r.jobId.slice(0, 80), counts: r.counts, rows_seen: r.rowsSeen })))],
-    );
-  });
-}
-
 export interface FunnelRecorder {
   /** A company sheet just read (the tabs readSheet returned). */
   companySheet(sheet: { sheetId: string; roles: string[] }, tabs: SheetTab[]): Promise<void>;
-  /** An internal sheet just read (the tabs readInternalSheet returned). */
+  /** An internal sheet just read. 1.20.0: nothing is counted (Applied comes from HubSpot); kept so the sync's hook stays as it is. */
   internalSheet(sheet: { sheetId: string; jobIds: string[]; jobs: SheetJob[] }, tabs: SheetTab[]): Promise<void>;
 }
 
@@ -144,6 +131,6 @@ export async function funnelRecorder(): Promise<FunnelRecorder | null> {
   };
   return {
     companySheet: (sheet, tabs) => guard("company sheet", (i) => saveCompanyFunnel(sheet.sheetId, buildFunnelTabs(sheet, tabs, i))),
-    internalSheet: (sheet, tabs) => guard("internal sheet", (i) => saveApplicantCounts(sheet.sheetId, buildApplicantCounts(sheet, tabs, i))),
+    internalSheet: async () => undefined,
   };
 }

@@ -242,15 +242,18 @@ async function deliver(p: PushRequest, text: { title: string; body: string }): P
     const { token: accessToken } = await auth().getAccessToken();
     if (!accessToken) throw new Error("FCM: no access token for the service account");
     const data = { ...p.data, type: p.kind };
+    const dead: string[] = [];
     for (const d of devices) {
       const outcome = await sendOne(d.fcm_token, data, accessToken);
       if (outcome === "ok") delivered++;
       else failed++;
-      if (outcome === "dead") {
-        // Logged so a person who stops getting notifications can be traced (their phone re-registers on next open).
-        await query("delete from app.devices where fcm_token = $1", [d.fcm_token]);
-        console.warn(`[push] removed a device Firebase no longer knows (${p.email}); ${devices.length - 1} left for that person`);
-      }
+      if (outcome === "dead") dead.push(d.fcm_token);
+    }
+    if (dead.length) {
+      // One delete for every token Firebase no longer knows. Logged so a person who stops getting
+      // notifications can be traced (their phone re-registers on next open).
+      await query("delete from app.devices where fcm_token = any($1::text[])", [dead]);
+      console.warn(`[push] removed ${dead.length} device(s) Firebase no longer knows (${p.email}); ${devices.length - dead.length} left for that person`);
     }
   }
   if (p.dedupeKey) {

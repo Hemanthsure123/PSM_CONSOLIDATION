@@ -243,11 +243,14 @@ export async function syncRecordingRequests(now = Date.now()): Promise<{ opened:
         }).catch(() => ({ delivered: 0, skipped: true }));
         if (!r.skipped) out.pushed++;
       }
-      await query(
-        "update app.recording_requests set reminders = $3, last_reminded_at = now(), updated_at = now() where prep_key = $1 and medium = $2 and state = 'missing'",
-        [d.prep_key, d.medium, n],
-      );
     }
+    // Every reminded request's counter in one statement (each push above claimed its own dedupe key,
+    // so a pass that stops half-way never sends a reminder twice).
+    await query(
+      `update app.recording_requests r set reminders = x.n, last_reminded_at = now(), updated_at = now()
+         from unnest($1::text[], $2::text[], $3::int[]) as x(k, m, n) where r.prep_key = x.k and r.medium = x.m and r.state = 'missing'`,
+      [due.map((d) => d.prep_key), due.map((d) => d.medium), due.map((d) => d.reminders + 1)],
+    );
     if (out.pushed || out.opened || out.closed) console.log(`[recordings] requests: ${out.opened} opened, ${out.closed} closed, ${out.pushed} reminders`);
     return out;
   } catch (err) {

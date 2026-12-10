@@ -616,8 +616,9 @@ async function syncArtifacts(now: Date): Promise<number> {
     [now],
   );
   let done = 0;
+  // Every picked meeting is stamped in one statement before the (slow, Google) checks start.
+  if (rows.length) await query("update app.meetings set artifacts_checked_at = now() where id = any($1::uuid[])", [rows.map((r) => r.id)]);
   for (const r of rows) {
-    await query("update app.meetings set artifacts_checked_at = now() where id = $1", [r.id]);
     try {
       if (await collect(r, now)) done++;
     } catch (err) {

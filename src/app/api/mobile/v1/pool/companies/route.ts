@@ -1,5 +1,5 @@
-import { NextResponse } from "next/server";
 import { withUser } from "@/lib/mobile/http";
+import { cachedJson } from "@/lib/mobile/http-cache";
 import { listCompanies } from "@/lib/mobile/pool/companies";
 
 /**
@@ -13,6 +13,5 @@ export const dynamic = "force-dynamic";
 
 export const GET = withUser(async (req, { user }) => {
   const { body, etag } = await listCompanies(user);
-  if (req.headers.get("if-none-match") === etag) return new Response(null, { status: 304, headers: { ETag: etag } });
-  return NextResponse.json(body, { headers: { ETag: etag, "Cache-Control": "private, no-store" } });
+  return cachedJson(req, body, { etag, pii: true });
 });

@@ -1,9 +1,9 @@
-import { NextResponse } from "next/server";
 import { openNotices } from "@/lib/admin/notices";
 import { withUser } from "@/lib/mobile/http";
+import { cachedJson } from "@/lib/mobile/http-cache";
 
-/** GET /me/notices — the signed-in person's sticky notifications not acknowledged yet. */
+/** GET /me/notices — the signed-in person's sticky notifications not acknowledged yet. ETag-aware: unchanged → 304. */
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export const GET = withUser(async (_req, { user }) => NextResponse.json({ items: await openNotices(user.email) }, { headers: { "Cache-Control": "no-store" } }));
+export const GET = withUser(async (req, { user }) => cachedJson(req, { items: await openNotices(user.email) }));

@@ -7,11 +7,11 @@ import { pushToUser } from "@/lib/mobile/push";
 import { listRoster, matchMentor, type RosterUser } from "@/lib/mobile/roster";
 
 /**
- * "Your candidate applied" (PSM 1.17.0, push `pool_applied`). Two sources call this with the
- * applications they saw for the first time: the internal sheets (applications-sync.ts, hourly) and
- * HubSpot's application records (hubspot/applications.ts, GET only, hourly). One alert per candidate and
- * job whichever source sees it first; an application the company sheet's applications tab already told
- * the mentor about (pool_shared "Applied to …") is not told again.
+ * "Your candidate applied" (PSM 1.17.0, push `pool_applied`). Called with the applications seen for
+ * the first time in HubSpot's application records (hubspot/applications.ts, GET only, hourly); since
+ * 1.20.0 HubSpot is the only source (neither the internal sheets nor the company sheets' applications
+ * tabs push "applied" any more). One alert per candidate and job; a candidate the team just shared
+ * with the same company (pool_shared in the last 21 days) is not told again.
  *
  * Only applications made in the last 72 hours alert: a backfill (a sheet or a job read for the first
  * time) never floods anyone. More than MAX_EACH for one mentor in one run come as one summary push.
@@ -45,6 +45,24 @@ function whenText(at: Date | null, now = Date.now()): string {
   if (h < 24) return `${h} h ago`;
   const d = Math.round(h / 24);
   return d === 1 ? "yesterday" : `${d} days ago`;
+}
+
+/**
+ * Claims the dedupe keys of applications told in a summary push, all in one statement (rows without a
+ * title: not in the inbox), so no source tells them again one by one. Never throws.
+ */
+async function claimQuietly(email: string, claims: { key: string; e: AppliedEvent }[]): Promise<void> {
+  if (!claims.length) return;
+  await query(
+    `insert into app.notifications (user_email, kind, dedupe_key, data, delivered)
+     select $1, 'pool_applied', k, d::jsonb, 0 from unnest($2::text[], $3::text[]) as x(k, d)
+     on conflict (dedupe_key) do nothing`,
+    [
+      email,
+      claims.map((c) => c.key),
+      claims.map(({ e }) => JSON.stringify({ uid: e.uid, jobId: e.jobId, company: e.company, summarised: "true" })),
+    ],
+  ).catch(() => undefined);
 }
 
 /** Sends the alerts for one run; returns how many pushes went out. Never throws. */
@@ -124,21 +142,10 @@ export async function notifyApplied(events: AppliedEvent[], run: string, now = D
       } else {
         // Each one still claims its own key (a row without a title: not in the inbox), so another
         // source seeing the same application later never repeats it one by one.
-        for (const { e } of items) {
-          await query(
-            "insert into app.notifications (user_email, kind, dedupe_key, data, delivered) values ($1, 'pool_applied', $2, $3, 0) on conflict (dedupe_key) do nothing",
-            [
-              user.email,
-              `applied:${e.uid}:${e.jobId}:${user.email}`.slice(0, 200),
-              JSON.stringify({
-                uid: e.uid,
-                jobId: e.jobId,
-                company: e.company,
-                summarised: "true",
-              }),
-            ],
-          ).catch(() => undefined);
-        }
+        await claimQuietly(
+          user.email,
+          items.map(({ e }) => ({ key: `applied:${e.uid}:${e.jobId}:${user.email}`.slice(0, 200), e })),
+        );
         const names = items.slice(0, 3).map((x) => `${x.name} → ${x.e.company}`);
         await send(
           user.email,
@@ -153,21 +160,10 @@ export async function notifyApplied(events: AppliedEvent[], run: string, now = D
       }
     }
     if (unassigned.length && admins.length) {
-      for (const { e } of unassigned) {
-        await query(
-          "insert into app.notifications (user_email, kind, dedupe_key, data, delivered) values ($1, 'pool_applied', $2, $3, 0) on conflict (dedupe_key) do nothing",
-          [
-            admins[0].email,
-            `applied:${e.uid}:${e.jobId}:unassigned`.slice(0, 200),
-            JSON.stringify({
-              uid: e.uid,
-              jobId: e.jobId,
-              company: e.company,
-              summarised: "true",
-            }),
-          ],
-        ).catch(() => undefined);
-      }
+      await claimQuietly(
+        admins[0].email,
+        unassigned.map(({ e }) => ({ key: `applied:${e.uid}:${e.jobId}:unassigned`.slice(0, 200), e })),
+      );
       const names = unassigned.slice(0, 3).map((x) => `${x.name} → ${x.e.company}`);
       for (const a of admins) {
         await send(

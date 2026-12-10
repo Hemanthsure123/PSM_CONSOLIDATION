@@ -12,6 +12,7 @@ import assert from "node:assert/strict";
 import ExcelJS from "exceljs";
 import { dealFacts } from "@/lib/hubspot/deals";
 import {
+  type ApplicationFact,
   attachStarts,
   buildCompanies,
   checkText,
@@ -304,7 +305,23 @@ async function main() {
     // Its key changed (the row was edited): found again by job id + month.
     { key: "f".repeat(24), jobId: "job-2", company: "Acme Labs", role: "Frontend Intern", crpMonth: "Nov", date: "2026-12-05", by: "Mentor Two", at: at("2026-11-27"), source: "import" },
   ];
-  const companies = buildCompanies({ requirements, shares, people, deals, starts });
+  // 1.20.0: applications come from HubSpot. u3 applied to Acme's Backend deal; u1 too, but u1 is in a
+  // shared tab (that row wins); "nobody" isn't in the pool and deal 9999999 is no requirement's.
+  const hs = (uid: string, jobDealId: string, jobId: string | null, day: string, stage: string | null = "Applied"): ApplicationFact => ({
+    uid,
+    jobDealId,
+    jobId,
+    stage,
+    appliedAt: at(day),
+    firstSeen: at(day),
+  });
+  const applications: ApplicationFact[] = [
+    hs("u3", "1111111", "job-1", "2026-11-12"),
+    hs("u1", "1111111", "job-1", "2026-11-11"),
+    hs("nobody", "1111111", "job-1", "2026-11-12"),
+    hs("u2", "9999999", "job-9", "2026-11-12"),
+  ];
+  const companies = buildCompanies({ requirements, shares, people, deals, starts, applications });
 
   await test("companies: one drive per sheet, requirements without a sheet on their own, nothing sent → left out", () => {
     assert.equal(companies.length, 1);
@@ -319,7 +336,11 @@ async function main() {
     const byUid = new Map(acme.candidates.map((c) => [c.uid, c]));
     assert.equal(byUid.get("u1")!.status, "awaiting"); // the shared tab wins over Applied Users
     assert.equal(byUid.get("u2")!.status, "closed"); // Frontend requirement: No candidate selected
-    assert.equal(byUid.get("u3")!.status, "applied");
+    assert.equal(byUid.get("u3")!.status, "applied"); // HubSpot (1.20.0), not the round-less Applied Users row
+    assert.equal(byUid.get("u3")!.kind, "applied");
+    assert.equal(byUid.get("u3")!.stage, "Applied");
+    assert.equal(byUid.get("u3")!.role, "Backend Intern");
+    assert.equal(byUid.get("u3")!.sharedOn, "2026-11-12");
     assert.equal(byUid.has("gone"), false);
     assert.equal(acme.counts.shared, 2);
     assert.equal(acme.counts.applied, 1);
@@ -364,6 +385,43 @@ async function main() {
     assert.equal(acme.requirements[0].verifiedAssessed, null);
     assert.match(acme.requirements[0].check, /serves 2 requirements and has 1 Academy assessed/);
   });
+  await test("1.20.0 applied is HubSpot's: a round-less applications-tab row isn't applied; one with a round still counts", () => {
+    // Without HubSpot applications the round-less Applied Users row (u3) is no longer listed.
+    const noHs = buildCompanies({ requirements, shares, people, deals, starts }).find((c) => c.company === "Acme Labs")!;
+    assert.equal(noHs.candidates.some((c) => c.uid === "u3"), false);
+    assert.equal(noHs.counts.applied, 0);
+    // An applications-tab row with a round filled in is the company sheet's round: sent, not "applied only".
+    const round = buildCompanies({ requirements, shares: [...shares, fact("u3", "Applied Users", "in_process", "TR Round 1 · Cleared")], people, deals, starts, applications });
+    const r3 = round.find((c) => c.company === "Acme Labs")!.candidates.find((c) => c.uid === "u3")!;
+    assert.equal(r3.status, "in_process");
+    assert.equal(r3.stage, "TR Round 1 · Cleared");
+    assert.equal(round.find((c) => c.company === "Acme Labs")!.counts.applied, 0);
+    // The newest HubSpot application wins, with HubSpot's stage; it is "applied only", never "sent".
+    const two = buildCompanies({
+      requirements,
+      shares: shares.filter((x) => x.uid !== "u3"),
+      people,
+      deals,
+      starts,
+      applications: [hs("u3", "1111111", "job-1", "2026-11-12"), hs("u3", "1111111", "job-1", "2026-11-15", "Resume Screening Rejected")],
+    }).find((c) => c.company === "Acme Labs")!;
+    const u3 = two.candidates.find((c) => c.uid === "u3")!;
+    assert.equal(u3.stage, "Resume Screening Rejected");
+    assert.equal(u3.status, "applied");
+    assert.equal(two.counts.applied, 1);
+    assert.equal(two.requirements[0].verifiedAssessed, 1);
+    // A closed requirement closes the application, as it did an applications-tab row.
+    const closed = buildCompanies({
+      requirements: requirements.map((r, i) => (i === 0 ? { ...r, finalStatus: "Closed", stage: "Requirement Closed" } : r)),
+      shares,
+      people,
+      deals,
+      starts: [],
+      applications,
+    });
+    const c3 = closed.find((c) => c.company === "Acme Labs")?.candidates.find((c) => c.uid === "u3");
+    assert.equal(c3?.status, "closed");
+  });
   // ── 1.15.0: the interview schedule ─────────────────────────────────────────
   await test("1.15.0 company names match across spellings", () => {
     assert.equal(sameCompany("Acme Labs Pvt. Ltd.", "acme labs"), true);
@@ -394,8 +452,9 @@ async function main() {
       deals,
       starts,
       now,
+      applications,
       interviews: [
-        // u3 is only in Applied Users at Acme; her TR 1 on 3 Dec is in the drill-down already.
+        // u3 only applied to Acme (HubSpot); her TR 1 on 3 Dec is in the drill-down already.
         iv("u3", "p1", "Acme Labs Pvt Ltd", "TR 1", "2026-12-03", "scheduled"),
         // u1's sheet row last changed on 20 Nov; the schedule is newer: cleared, next round.
         iv("u1", "p2", "ACME LABS", "TR 2", "2026-11-25", "next_round"),
@@ -442,7 +501,7 @@ async function main() {
     assert.equal(companyDto(delta).requirements.length, 0);
     // Without interviews nothing changes.
     assert.deepEqual(
-      buildCompanies({ requirements, shares, people, deals, starts, now }).map((c) => [c.company, c.state, c.counts.candidates]),
+      buildCompanies({ requirements, shares, people, deals, starts, now, applications }).map((c) => [c.company, c.state, c.counts.candidates]),
       [["Acme Labs", "in_progress", 3]],
     );
   });

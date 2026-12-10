@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { findApplicationColumns, headOf, jobOfTitle, readApplicationRows, SCREENING_OUTPUT, type SheetJob } from "@/lib/mobile/pool/applications";
+import { headOf, SCREENING_OUTPUT } from "@/lib/mobile/pool/applications";
 import {
   cellSignal,
   cellText,
@@ -27,8 +27,10 @@ import {
  * Hiring funnels by candidate source (PSM 1.19.0) — the pure part. For every company-sheet tab: how
  * many people of each source (Academy assessed / non-assessed, Edge 2.0 / 1.0, External …) are in it,
  * how many reached, cleared or left each round, and how each ended (hired, rejected, dropped, still in
- * process); for every internal-sheet applications tab: how many applied per job and source. Then the
- * company page's answer (GET /pool/companies/{id}/funnel), merging tabs for "all roles".
+ * process). Then the company page's answer (GET /pool/companies/{id}/funnel), merging tabs for "all
+ * roles". Since 1.20.0 the Applied stage comes from HubSpot only (the requirements' job deals: every
+ * application listed; Academy assessed = the Academy pool's among them, everyone else External); the
+ * internal sheets are no longer counted.
  *
  * COUNTS ONLY: nothing here returns a phone, email, name or row of anyone. Everyone in a sheet is
  * counted (not just the Academy pool), so nothing about a person may leave this module but a count.
@@ -490,61 +492,6 @@ export function buildFunnelTabs(sheet: { roles: string[] }, tabs: SheetTab[], id
   });
 }
 
-// ── Counting an internal sheet's applicants ─────────────────────────────────
-
-export interface ApplicantCounts {
-  tab: string;
-  /** Lower case; "" when the row's job couldn't be told (a form in a sheet serving several jobs). */
-  jobId: string;
-  counts: Partial<Record<SourceKey, number>>;
-  /** Rows of this tab and job naming someone, before de-duplication. */
-  rowsSeen: number;
-}
-
-/**
- * How many applied, per tab, job and source, in one internal sheet (the tabs buildApplications reads).
- * Each person counts once per job in the whole sheet ("Applied Users", "Need to Shortlist" and a copy of
- * a form tab overlap): portal tabs first (they carry the job id), then forms; a form row whose job can't
- * be told counts only when the person isn't counted for any job yet.
- */
-export function buildApplicantCounts(sheet: { jobIds: string[]; jobs?: SheetJob[] }, tabs: SheetTab[], idx: SourceIndex, now = Date.now()): ApplicantCounts[] {
-  const jobIds = [...new Set(sheet.jobIds.map((j) => j.trim().toLowerCase()).filter(Boolean))];
-  const only = jobIds.length === 1 ? jobIds[0] : "";
-  const read = tabs
-    .map((t) => ({ t, cols: findApplicationColumns(t.rows, t.info.title) }))
-    .filter((x): x is { t: SheetTab; cols: NonNullable<ReturnType<typeof findApplicationColumns>> } => x.cols !== null && !(x.cols.source === "form" && x.t.info.hidden));
-  read.sort((a, b) => Number(a.cols.source === "form") - Number(b.cols.source === "form"));
-  const seenJob = new Set<string>();
-  const seenAny = new Set<string>();
-  const out = new Map<string, ApplicantCounts>();
-  for (const { t, cols } of read) {
-    const tab = t.info.title.slice(0, 200);
-    const tabJob = only || (cols.source === "form" ? jobOfTitle(t.info.title, sheet.jobs ?? []) : "");
-    const head = (t.rows[cols.headerRow] ?? []).map(headOf);
-    const labelAt = labelColumns(head);
-    const tabLabel = titleLabel(t.info.title);
-    for (const row of readApplicationRows(t.rows, cols, now, t.info.locale)) {
-      const jobId = (row.jobId || tabJob).slice(0, 80);
-      const key = `${tab}\u0000${jobId}`;
-      const entry = out.get(key) ?? { tab, jobId, counts: {}, rowsSeen: 0 };
-      out.set(key, entry);
-      entry.rowsSeen++;
-      const userId = userKey(row.userId);
-      const keys = identityKeys(row.phones, row.email, userId);
-      if (jobId ? keys.some((k) => seenJob.has(`${k}|${jobId}`)) : keys.some((k) => seenAny.has(k))) continue;
-      for (const k of keys) {
-        seenJob.add(`${k}|${jobId}`);
-        seenAny.add(k);
-      }
-      const raw = t.rows[row.sheetRow - 1] ?? [];
-      const label = rowLabel(raw, labelAt, tabLabel);
-      const source = classifySource({ phones: row.phones, email: row.email, userId }, label, idx);
-      entry.counts[source] = (entry.counts[source] ?? 0) + 1;
-    }
-  }
-  return [...out.values()];
-}
-
 // ── Stored rows → the company page's answer ─────────────────────────────────
 
 const nonNeg = (v: unknown) => {
@@ -575,14 +522,6 @@ export function parseFunnelCounts(raw: unknown, steps: number): FunnelCounts {
   return out;
 }
 
-/** A job_applicant_counts counts column, defensively. */
-export function parseApplicantCounts(raw: unknown): Partial<Record<SourceKey, number>> {
-  const out: Partial<Record<SourceKey, number>> = {};
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) if (isSourceKey(k) && nonNeg(v) > 0) out[k] = nonNeg(v);
-  return out;
-}
-
 export interface StoredFunnelTab {
   tab: string;
   gid: number | null;
@@ -593,12 +532,18 @@ export interface StoredFunnelTab {
   computedAt: Date;
 }
 
-export interface StoredApplicantCount {
-  sheetId: string;
-  tab: string;
-  jobId: string;
-  counts: Partial<Record<SourceKey, number>>;
-  computedAt: Date;
+/** 1.20.0: HubSpot's applications on one job deal (app.hubspot_job_scans + app.hubspot_applications). */
+export interface FunnelDealApplicants {
+  /** When the deal's applications were last listed (null: never). */
+  scannedAt: Date | null;
+  /** The last listing failed. */
+  error: boolean;
+  /** Applications HubSpot lists on the deal. */
+  applications: number;
+  /** Distinct Academy assessed pool candidates among those read. */
+  academy: number;
+  /** Applications not read yet (the Academy count may still rise). */
+  unread: number;
 }
 
 export interface FunnelRequirement {
@@ -606,7 +551,8 @@ export interface FunnelRequirement {
   role: string;
   crpMonth: string;
   jobId: string;
-  internalSheetId: string | null;
+  /** 1.20.0: the requirement's HubSpot Jobs Pipeline deal (null: none in the CRPs master). */
+  dealId: string | null;
   state: MasterState;
 }
 
@@ -637,7 +583,17 @@ export interface CompanyFunnelDto {
   sources: { key: SourceKey; label: string }[];
   /** Every key, always: a source without anyone is all zeros (applied null when unknown). */
   views: Record<"all" | SourceKey, FunnelView>;
-  coverage: { sheets: number; sheetsRead: number; appliedKnown: boolean; unknownSource: number; notes: string[] };
+  coverage: {
+    /** The company sheet (if any) + the requirements' HubSpot job deals. */
+    sheets: number;
+    /** Of those: the company sheet when counted, the job deals whose applications HubSpot shows. */
+    sheetsRead: number;
+    appliedKnown: boolean;
+    unknownSource: number;
+    notes: string[];
+    /** 1.20.0: where Applied comes from (null: unknown). */
+    appliedFrom: "hubspot" | null;
+  };
 }
 
 /** A role's key in the URL: the tab's gid (stable across renames), else a hash of its title. URL-safe. */
@@ -714,10 +670,8 @@ export interface FunnelInput {
   /** The company sheet's stored tabs (drive_funnels), sheet order. */
   tabs: StoredFunnelTab[];
   requirements: FunnelRequirement[];
-  /** job_applicant_counts rows of the company's internal sheets. */
-  applicants: StoredApplicantCount[];
-  /** Every requirement key (whole master) that lists each internal sheet: rows without a job count only where the sheet is the company's (or the role's) alone. */
-  internalLinks: Map<string, string[]>;
+  /** 1.20.0: HubSpot per job deal of the requirements (null: the HubSpot tables aren't there). */
+  hubspot: Map<string, FunnelDealApplicants> | null;
   /** A role key from roles[], or null for all roles. */
   role: string | null;
 }
@@ -732,10 +686,13 @@ interface Acc {
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 /**
- * The company page's funnel. Null when [input.role] isn't one of the company's roles. Applied counts:
- * the requirement's internal sheet (job_applicant_counts) when read, else the company sheet's own
- * applications tabs, else null. A requirement the master calls closed turns its tab's "in process"
- * people into rejected (the sheet often isn't updated once a drive ends).
+ * The company page's funnel. Null when [input.role] isn't one of the company's roles. Applied counts
+ * (1.20.0, HubSpot only): every application HubSpot lists on the requirements' job deals in scope
+ * (all roles, or the role's requirement), Academy assessed = the Academy pool's among them, everyone
+ * else External; null when HubSpot shows none of them (not listed yet, failed, no deal, or a deal with
+ * no applications, which usually means HubSpot doesn't track that job). A requirement the master calls
+ * closed turns its tab's "in process" people into rejected (the sheet often isn't updated once a drive
+ * ends).
  */
 export function companyFunnelDto(input: FunnelInput): CompanyFunnelDto | null {
   const roles = input.tabs.map((t) => ({ key: roleKey(t), label: (t.role || t.tab).slice(0, 200) }));
@@ -758,18 +715,15 @@ export function companyFunnelDto(input: FunnelInput): CompanyFunnelDto | null {
   };
   let closedMoved = 0;
   const reqOf = (t: StoredFunnelTab) => (reqs.length ? pickRequirement({ tab: t.tab, role: t.role }, reqs) : null);
-  const tabApplied = new Map<SourceKey, number>();
-  let appliedTabs = 0;
   picked.forEach((t, ti) => {
     const req = reqOf(t);
     const state: MasterState = req ? req.state : combinedState(reqs.map((r) => r.state));
-    if (t.kind === "applied") appliedTabs++;
     for (const s of SOURCE_KEYS) {
       const c = t.counts[s];
       if (!c) continue;
       const a = acc(s);
+      // An applications tab's rows with a result were sent to the company; its untouched rows aren't counted (Applied is HubSpot's).
       a.shared += t.kind === "shared" ? c.rows : c.acted;
-      if (t.kind === "applied") tabApplied.set(s, (tabApplied.get(s) ?? 0) + c.rows);
       c.rounds.forEach((tuple, j) => {
         const step = merged.map[ti]?.[j];
         if (step === undefined || step < 0 || step >= steps) return;
@@ -785,10 +739,7 @@ export function companyFunnelDto(input: FunnelInput): CompanyFunnelDto | null {
     }
   });
 
-  // Applied: the internal sheets' counts for the requirements in scope.
-  const companyKeys = new Set(reqs.map((r) => r.key));
-  const bySheet = new Map<string, StoredApplicantCount[]>();
-  for (const a of input.applicants) bySheet.set(a.sheetId, [...(bySheet.get(a.sheetId) ?? []), a]);
+  // Applied (1.20.0): HubSpot's applications on the job deals of the requirements in scope.
   const scopeReqs: FunnelRequirement[] = [];
   let roleUnmapped = false;
   if (input.role === null) scopeReqs.push(...reqs);
@@ -797,35 +748,36 @@ export function companyFunnelDto(input: FunnelInput): CompanyFunnelDto | null {
     if (r) scopeReqs.push(r);
     else if (reqs.length) roleUnmapped = true;
   }
-  const internalRows: StoredApplicantCount[] = [];
-  const sheetsInScope = [...new Set(scopeReqs.map((r) => r.internalSheetId).filter((s): s is string => Boolean(s)))];
-  let internalRead = 0;
-  let jobMismatch = 0;
-  for (const sid of sheetsInScope) {
-    const rows = bySheet.get(sid) ?? [];
-    if (!rows.length) continue;
-    internalRead++;
-    const linked = input.internalLinks.get(sid) ?? [];
-    const mine = scopeReqs.filter((r) => r.internalSheetId === sid);
-    const jobs = new Set(mine.map((r) => r.jobId.trim().toLowerCase()).filter(Boolean));
-    // The sheet is ours alone: the role's only requirement, or (all roles) only this company's requirements.
-    const alone = input.role === null ? linked.every((k) => companyKeys.has(k)) : linked.length <= 1 && mine.length === 1;
-    const take = rows.filter((r) => jobs.has(r.jobId) || (alone && (r.jobId === "" || !jobs.size)));
-    // Rows, but none for these job ids: the CRPs sheet's Job Id doesn't match the export (unknown, not zero).
-    if (!take.length && rows.some((r) => Object.keys(r.counts).length > 0)) jobMismatch++;
-    internalRows.push(...take);
-  }
-  const appliedFromInternal = !roleUnmapped && internalRead > jobMismatch;
-  let appliedFrom: "internal" | "company" | null = null;
-  if (appliedFromInternal) {
-    appliedFrom = "internal";
-    for (const s of SOURCE_KEYS) {
-      const n = internalRows.reduce((sum, r) => sum + (r.counts[s] ?? 0), 0);
-      if (n > 0) acc(s).applied = n;
+  const hs = input.hubspot;
+  const dealOf = (r: FunnelRequirement) => (r.dealId ?? "").trim() || null;
+  const shows = (d: string) => {
+    const x = hs?.get(d);
+    return Boolean(x && x.scannedAt && !x.error && x.applications > 0);
+  };
+  const scopeDeals = [...new Set(scopeReqs.map(dealOf).filter((d): d is string => d !== null))];
+  const counted = scopeDeals.filter(shows);
+  const notListed = scopeDeals.filter((d) => !hs?.get(d)?.scannedAt).length;
+  const failed = scopeDeals.filter((d) => hs?.get(d)?.scannedAt && hs.get(d)!.error).length;
+  const empty = scopeDeals.filter((d) => {
+    const x = hs?.get(d);
+    return Boolean(x && x.scannedAt && !x.error && x.applications === 0);
+  }).length;
+  const noDeal = scopeReqs.filter((r) => !dealOf(r)).length;
+  let appliedFrom: "hubspot" | null = null;
+  let unread = 0;
+  if (!roleUnmapped && counted.length) {
+    appliedFrom = "hubspot";
+    let academy = 0;
+    let other = 0;
+    for (const d of counted) {
+      const x = hs!.get(d)!;
+      const a = Math.min(Math.max(0, x.academy), x.applications);
+      academy += a;
+      other += x.applications - a;
+      unread += Math.max(0, x.unread);
     }
-  } else if (appliedTabs > 0) {
-    appliedFrom = "company";
-    for (const [s, n] of tabApplied) acc(s).applied = n;
+    if (academy > 0) acc("academy_assessed").applied = academy;
+    if (other > 0) acc("external").applied = other;
   }
   if (appliedFrom) for (const a of accs.values()) a.applied ??= 0;
 
@@ -859,34 +811,34 @@ export function companyFunnelDto(input: FunnelInput): CompanyFunnelDto | null {
   for (const s of SOURCE_KEYS) views[s] = toView(accs.get(s) ?? acc(s));
 
   // Coverage and notes (plain sentences for the screen).
-  const allInternal = [...new Set(reqs.map((r) => r.internalSheetId).filter((s): s is string => Boolean(s)))];
-  const internalCounted = allInternal.filter((sid) => (bySheet.get(sid) ?? []).length > 0).length;
-  const sheets = (input.companySheetId ? 1 : 0) + allInternal.length;
-  const sheetsRead = (input.companySheetId && input.tabs.length ? 1 : 0) + internalCounted;
+  const allDeals = [...new Set(reqs.map(dealOf).filter((d): d is string => d !== null))];
+  const sheets = (input.companySheetId ? 1 : 0) + allDeals.length;
+  const sheetsRead = (input.companySheetId && input.tabs.length ? 1 : 0) + allDeals.filter(shows).length;
   const unknown = accs.get("unknown");
   const unknownSource = unknown ? unknown.shared + (appliedFrom ? unknown.applied ?? 0 : 0) : 0;
   if (input.companySheetId && !input.tabs.length) notes.push("The company sheet hasn't been counted yet (it is read within the hour), or it has no candidate tabs.");
   if (!input.companySheetId) notes.push("This drive has no company sheet, so nothing shared is known.");
-  if (appliedFrom === "internal") {
-    const inScope = scopeReqs.length;
-    const covered = scopeReqs.filter((r) => r.internalSheetId && (bySheet.get(r.internalSheetId) ?? []).length > 0).length;
-    notes.push(
-      inScope > 1 && covered < inScope
-        ? `Applied counts come from the internal sheet; ${covered} of ${inScope} roles have one.`
-        : "Applied counts come from the internal sheet (each person once per role).",
-    );
-    if (jobMismatch > 0) notes.push("An internal sheet's Job Id doesn't match the CRPs sheet, so its applicants aren't counted.");
-  } else if (appliedFrom === "company") notes.push("Applied counts come from the company sheet's applications tab (no internal sheet was read).");
-  else if (roleUnmapped) notes.push("Applied counts can't be split by role here: the company sheet's tab doesn't name one of the requirements. Choose all roles to see them.");
-  else if (jobMismatch > 0) notes.push("The internal sheet's Job Id doesn't match the CRPs sheet: applied is unknown.");
-  else if (sheetsInScope.length && !internalRead) notes.push("The internal sheet hasn't been counted yet, or the server can't open it: applied is unknown.");
-  else notes.push("No internal sheet with the applicants is linked in the CRPs sheet: applied is unknown.");
+  if (appliedFrom === "hubspot") {
+    notes.push("Applied comes from HubSpot: Academy assessed are the applicants in the Academy assessed pool; everyone else who applied is counted as External.");
+    const covered = scopeReqs.filter((r) => counted.includes(dealOf(r) ?? "")).length;
+    if (scopeReqs.length > 1 && covered < scopeReqs.length) notes.push(`HubSpot has the applications of ${covered} of ${scopeReqs.length} roles.`);
+    if (unread > 0) notes.push(`HubSpot details of ${plural(unread, "application")} are still being read, so the Academy assessed count may still rise.`);
+  } else if (roleUnmapped) notes.push("Applied counts can't be split by role here: the company sheet's tab doesn't name one of the requirements. Choose all roles to see them.");
+  else if (!hs) notes.push("Applied counts come from HubSpot, which isn't available on this server yet: applied is unknown.");
+  else if (!scopeDeals.length) notes.push("No HubSpot deal is linked to this drive in the CRPs sheet: applied is unknown.");
+  else notes.push("HubSpot doesn't show this drive's applications yet: applied is unknown.");
+  if (!roleUnmapped && hs) {
+    if (notListed > 0) notes.push(`HubSpot hasn't listed the applications of ${plural(notListed, "job deal")} yet (it is read every hour).`);
+    if (failed > 0) notes.push(`HubSpot couldn't be read for ${plural(failed, "job deal")}.`);
+    if (empty > 0) notes.push(`HubSpot has no applications on ${plural(empty, "job deal")} (it may not track that job's applications).`);
+    if (noDeal > 0 && scopeDeals.length > 0) notes.push(`${plural(noDeal, "role")} ${noDeal === 1 ? "has" : "have"} no HubSpot deal in the CRPs sheet.`);
+  }
   if (unknownSource > 0) notes.push(`${plural(unknownSource, "person", "people")} couldn't be matched to a source (no Product cell and not in our records).`);
   if (closedMoved > 0) notes.push(`The requirement is closed: ${plural(closedMoved, "person", "people")} still open in the sheet ${closedMoved === 1 ? "is" : "are"} counted as rejected.`);
   if (merged.byPosition) notes.push("The roles use different rounds, so rounds are lined up by position (Round 1, Round 2 …).");
   if (input.role === null && picked.length > 1) notes.push("All roles adds the roles up: someone shared for two roles counts twice.");
 
-  const times = [...picked.map((t) => t.computedAt.getTime()), ...internalRows.map((r) => r.computedAt.getTime())].filter((n) => Number.isFinite(n));
+  const times = [...picked.map((t) => t.computedAt.getTime()), ...(appliedFrom ? counted.map((d) => hs!.get(d)!.scannedAt!.getTime()) : [])].filter((n) => Number.isFinite(n));
   return {
     companyId: input.companyId,
     company: input.company,
@@ -895,6 +847,6 @@ export function companyFunnelDto(input: FunnelInput): CompanyFunnelDto | null {
     role: input.role,
     sources: sources.map((key) => ({ key, label: SOURCE_LABEL[key] })),
     views,
-    coverage: { sheets, sheetsRead, appliedKnown: appliedFrom !== null, unknownSource, notes },
+    coverage: { sheets, sheetsRead, appliedKnown: appliedFrom !== null, unknownSource, notes, appliedFrom },
   };
 }

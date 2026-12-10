@@ -242,6 +242,42 @@ refuses to run if one does. Every change is a new numbered file.
 | `004_assessment_scores.sql` | Assessment marks and profiles: `assessments`, `assessment_scores`, `candidate_profiles`, `score_imports` (RLS on all four) |
 | `005_recordings_and_eligibility.sql` | `assessment_scores.recording_url` (http/https, ≤ 500 chars); the view `assessed_people` with the job-eligibility tag (`security_invoker`) |
 
+### 3.7 Performance (server and mobile API)
+
+- **No query per item.** Request paths and jobs read and write sets: `= any($1::text[])`, `unnest(…)`
+  and `jsonb_to_recordset(…)` instead of a statement per row. Examples: the tentative-start import
+  (one read of the requirements and the stored dates, one upsert, one audit insert for up to 5,000
+  rows), the roster save, a candidate's history lines, push clean-up of dead devices, recording
+  reminders, meeting artifact checks, applied-alert claims and the automation's "not inspected" notes.
+  Calls to rate-limited outside services (FCM, Google, GitHub, Gemini) stay one per item; their
+  database writes are batched where that is simple.
+- **Indexes only where the planner uses them** (EXPLAIN in a read-only transaction, row counts from
+  `pg_stat_user_tables`, calls from `pg_stat_statements`). `029_performance_indexes.sql` adds the
+  inbox index `notifications (user_email, id desc) where title is not null` and lists what was checked
+  and left out, with why.
+- **Small in-memory caches** (`src/lib/ttl-cache.ts`: per name on `globalThis`, at most `max` keys,
+  every entry expires, one load shared by callers asking at the same time, failures not kept, cleared
+  at once by this server's own writes). Each process has its own; a change made elsewhere (SQL by
+  hand, a CLI script) shows within the TTL.
+
+  | Data | TTL | Dropped at once by |
+  |---|---|---|
+  | Roster (`app.users`), also the per-request sign-in check | 60 s | roster save, bootstrap admin |
+  | CRP requirements (`app.crp_requirements`) | 60 s | the hourly master sync |
+  | Eligible-pool dashboard counts (`poolSummary`) | 60 s | a pool sync's start and end |
+  | Companies, pool people, user settings / admin copies | as before | their own writes |
+
+  Never cached in memory: per-person answers, candidates' data, and the latest app release (published
+  by a separate script, so a stale copy could contradict the update push).
+- **HTTP revalidation** (`src/lib/mobile/http-cache.ts`, `docs/mobile-api.yaml` "Caching"). Every
+  mobile answer has Cache-Control, `private, no-store` by default (set by `withUser` / `publicRoute`).
+  The busy GET endpoints add a strong ETag and answer 304 to a matching If-None-Match, after the access
+  check: `private, no-cache` for team data, `private, no-store` where candidates are named.
+- **Images.** The web UI has none (no `<img>`, `next/image`, CSS `url(…)` or files in `public/`); the
+  Next.js image optimizer stays off (`images.unoptimized`).
+- `npm test -- perf` covers the cache, the ETag / 304 rules, the no-store default, the access check
+  before a 304 and the batched start-import plan.
+
 ## 4. Keeping the pool current
 
 ```mermaid
@@ -285,6 +321,42 @@ sequenceDiagram
   `npm run scores:import`), and the readable tabs by refetch. Each export replaces only its own scores.
   Everyone assessed keeps their marks; who is eligible for job opportunities follows the pool (the
   view `assessed_people`); see [`assessment-scores.md`](./assessment-scores.md).
+
+### 4.1 Application facts come from HubSpot (1.20.0)
+
+Every application fact the mobile app shows comes from HubSpot, read with GET only
+(`src/lib/hubspot/client.ts` holds the key and allows only three read paths):
+
+- **The hourly run** (`src/lib/hubspot/applications.ts`, plan in `applications-plan.ts`). Single-flight,
+  in the background, paced at 4 requests a second and stopped after 9 minutes.
+  - **Listing.** It lists the "User Job Application Deal" associations of each CRPs requirement's Jobs
+    Pipeline deal into `app.hubspot_applications`, and records each listing in `app.hubspot_job_scans`.
+  - **Schedule.** This CRP month's deals and open deals are listed every hour, last month's daily, and
+    older deals once (the candidate's history).
+  - **Reading.** It reads each new application deal once, this and last month's first. Only the user id,
+    job id, stage and date are kept; the phone and email are used to match the Academy pool and are
+    never stored.
+  - **Stage refresh.** The pool's applications on this and last month's deals are read again daily, so
+    their stage stays current.
+  - **Writes.** They are batched: one statement per 10 deals listed and per 50 deals read.
+- **Readers:**
+  - Actively applying: `pool/applying.ts` and the pure rule in `applying-model.ts`. A company counts
+    only when its deal was listed without an error and has at least one application. Some jobs'
+    applications aren't tracked in HubSpot (11 of 77 listed deals had none on 2026-12-10).
+  - A candidate's applications: `applicationsOf`, one per job deal, with HubSpot's stage.
+  - The funnel's Applied stage (`funnel.ts` and `funnel-service.ts`). Academy assessed = the pool's
+    applicants; everyone else counts as External.
+  - The pool card's "Applied to N" (`service.ts` `shareSummary`, via `appliedCompaniesByUid`): the
+    companies applied to in HubSpot and not shared with.
+  - Companies (`companies-model.ts` `buildCompanies`, fed by `poolApplications`): a HubSpot
+    application on the drive's job deal is an "applied" candidate (`counts.applied`), unless the
+    company sheet has a row with a round for them. An applications-tab row with no round is no longer
+    read as an application anywhere.
+  - Also: suggestions, WhatsApp groups, feedback documents, and the `pool_applied` alerts. These alerts
+    are the only "applied" push: the shares sync no longer sends `pool_shared` for a new
+    applications-tab row (round changes there still send `pool_status`).
+- **The internal sheets** (`applications-sync.ts`) are still read, only for the resume each candidate
+  applied with (`job_applications.resume_url`). HubSpot doesn't have it.
 
 ## 5. Standing rules and the shortlist order
 
@@ -538,5 +610,9 @@ before it ships: `npm run eval:golden -- --label "what changed"`.
   have no track. They rank as TR-2 cleared, labelled "Combined interview Strong / Medium hire".
 - **Untrusted section layouts.** When a resume's headings can't be trusted (side-by-side columns read row
   by row), only labelled "Skills:" lines are removed. The model's rule still applies.
+- **HubSpot application matching.** An application is matched to the Academy pool when it is first
+  read. Someone who joins the pool later isn't matched to their earlier applications, because nothing
+  about non-pool applicants is kept. Applications that leave a job deal's association list are not
+  removed.
 - **Project review cost.** It needs one model call per reviewed repository, and the free model tiers
   have small daily quotas. That is why it is capped to the strongest candidates and cached.

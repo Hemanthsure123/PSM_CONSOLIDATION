@@ -22,7 +22,8 @@ import { listRoster, matchMentor, type RosterUser } from "@/lib/mobile/roster";
 /**
  * The Academy candidates' pushes (PSM 1.10.0), each at most once (dedupe keys, shares.ts poolDedupe):
  *   pool_assigned   a candidate's MENTOR set to a roster mentor (pool sync, every 10 min);
- *   pool_shared     a candidate newly listed in a company sheet (shares sync, hourly);
+ *   pool_shared     a candidate newly listed in a company sheet's shared tab (shares sync, hourly; 1.20.0:
+ *                   never for an applications tab: applications are HubSpot's pool_applied alerts);
  *   pool_status     a round or the final status changed there (one push per candidate per company per run);
  *   pool_interview  a drill-down interview row for the candidate appears, or its date / time changes (every minute);
  *   pool_meeting    someone else scheduled a mock interview / guidance meet with the candidate;
@@ -165,7 +166,7 @@ export interface ShareNotice {
   text: string;
   /** The final status changed (sent first). */
   finalChanged: boolean;
-  /** 1.12.0: "applied" when the row is in an applications tab (the candidate applied; we didn't share them). */
+  /** 1.12.0: "applied" when the row is in an applications tab. 1.20.0: such a row only pushes its round changes (type "status"). */
   kind?: "shared" | "applied";
 }
 
@@ -179,7 +180,8 @@ export async function notifyShareEvents(events: ShareNotice[], run: string): Pro
   const shared: ShareNotice[] = [];
   for (const e of events) {
     if (e.type === "new") {
-      shared.push(e);
+      // 1.20.0: "Applied to …" is HubSpot's pool_applied alert (applied-alerts.ts), never a second push here.
+      if (e.kind !== "applied") shared.push(e);
       continue;
     }
     const k = `${e.uid}|${e.company.toLowerCase()}`;
@@ -222,13 +224,8 @@ export async function notifyShareEvents(events: ShareNotice[], run: string): Pro
         name,
         company: e.company,
         role: e.role,
-        title: clip(e.kind === "applied" ? `Applied to ${e.company} · ${name}` : `Shared with ${e.company} · ${name}`, 200),
-        body: clip(
-          e.kind === "applied"
-            ? "In the company sheet's applications. Not shared by the team yet."
-            : `${e.role && e.role !== "—" ? `${e.role}. ` : ""}Follow the rounds in the app.`,
-          1000,
-        ),
+        title: clip(`Shared with ${e.company} · ${name}`, 200),
+        body: clip(`${e.role && e.role !== "—" ? `${e.role}. ` : ""}Follow the rounds in the app.`, 1000),
       },
     }));
   }

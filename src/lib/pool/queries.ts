@@ -21,6 +21,7 @@ import {
   type Verdict,
 } from "@/lib/pool/types";
 import { recordDetails } from "@/lib/pool/details";
+import { ttlCache } from "@/lib/ttl-cache";
 
 /** Read side of the eligible pool: dashboard counts and standings by phone / user id. */
 
@@ -33,7 +34,24 @@ const sources = () =>
     return { product, sheetUrl: sheetUrl(s), tab: s.tab };
   });
 
+/**
+ * The dashboard's counts change only when a sync writes (sync.ts calls forgetPoolSummary as a sync
+ * starts and ends), yet the home card and the Eligible pool screen read them on every visit: about
+ * 180 ms of database time each. Kept for a minute; a sync from the CLI (another process) shows
+ * within that minute.
+ */
+const summaryCache = ttlCache<PoolSummary>("pool-summary", { ttlMs: 60_000, max: 1 });
+
+export function forgetPoolSummary(): void {
+  summaryCache.clear();
+}
+
 export async function poolSummary(): Promise<PoolSummary> {
+  if (!databaseConfigured()) return readPoolSummary();
+  return summaryCache.get("all", readPoolSummary);
+}
+
+async function readPoolSummary(): Promise<PoolSummary> {
   if (!databaseConfigured()) {
     return {
       configured: false,

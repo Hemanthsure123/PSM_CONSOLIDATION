@@ -133,7 +133,7 @@ export interface FbJob {
   period: { from: string; to: string } | null;
   appliedAt: Date | null;
   firstSeen: Date | null;
-  /** An application is on record (internal sheet, or the company sheet's applications tab). */
+  /** An application is on record (HubSpot since 1.20.0, or the company sheet's applications tab). */
   applied: boolean;
   /** In a shared tab of the company sheet: the team sent the profile. */
   shared: boolean;
@@ -1215,7 +1215,7 @@ export function buildContent(jobs: FbJob[], meta: BuildMeta): FeedbackContent {
   const fallback = sorted.filter((j) => factsOf(j)?.fallback).length;
   if (fallback) notes.push(`${fallback} ${plural(fallback, "job was", "jobs were")} checked against the job's tech stack only (the review model wasn't available): read those reasons carefully.`);
   for (const s of meta.sourcesMissing) notes.push(s);
-  if (!meta.applicationsReadAt) notes.push("The internal sheets (applications) haven't been read yet: only the profiles shared with companies are counted.");
+  if (!meta.applicationsReadAt) notes.push("HubSpot's applications haven't been read yet: only the profiles shared with companies are counted.");
 
   const facts = sorted.map(factsOf).filter((x): x is JobFacts => Boolean(x));
   return {

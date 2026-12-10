@@ -1,6 +1,6 @@
-import { NextResponse } from "next/server";
 import { syncAssignments } from "@/lib/mobile/assignments";
 import { withUser } from "@/lib/mobile/http";
+import { cachedJson } from "@/lib/mobile/http-cache";
 import { listTasks, type TaskScope } from "@/lib/mobile/tasks";
 
 /**
@@ -18,6 +18,6 @@ export const GET = withUser(async (req, { user }) => {
   const scope: TaskScope = asked === "team" || asked === "unassigned" ? asked : "mine";
   const { tasks, syncedAt, etag, snapshot } = await listTasks(user, scope, url.searchParams.get("fresh") === "1");
   void syncAssignments(snapshot).catch((err) => console.warn("[mobile] sync after refresh failed:", err instanceof Error ? err.message : err));
-  if (req.headers.get("if-none-match") === etag) return new Response(null, { status: 304, headers: { ETag: etag } });
-  return NextResponse.json({ tasks, syncedAt }, { headers: { ETag: etag, "Cache-Control": "no-store" } });
+  // The ETag covers the tasks, not syncedAt: a re-read that changed nothing still answers 304.
+  return cachedJson(req, { tasks, syncedAt }, { etag });
 });

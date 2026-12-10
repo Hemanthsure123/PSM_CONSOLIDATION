@@ -1,7 +1,8 @@
 import "server-only";
 import { query } from "@/lib/db/client";
+import { lastHubspotApplicationsRead } from "@/lib/hubspot/applications";
 import { UserError } from "@/lib/mobile/http";
-import { lastApplicationsRead } from "@/lib/mobile/pool/applications-sync";
+import { requirementOfApplication } from "@/lib/mobile/pool/applying-model";
 import { loadRequirements } from "@/lib/mobile/pool/requirements-store";
 import { feedbackSchemaReady } from "@/lib/mobile/pool/schema";
 import { poolCandidateAccess, type PoolCandidateAccess } from "@/lib/mobile/pool/service";
@@ -141,10 +142,16 @@ interface ReviewRow {
 }
 
 async function loadInputs(candidate: PoolCandidateAccess): Promise<Inputs> {
-  const [reqs, apps, shareRows, deals, appsAt, sharesAt, reviewRows] = await Promise.all([
+  const [reqs, hsApps, sheetResumes, shareRows, deals, appsAt, sharesAt, reviewRows] = await Promise.all([
     loadRequirements(),
-    query<{ job_id: string; applied_at: Date | null; resume_url: string | null; source: "portal" | "form" }>(
-      "select job_id, applied_at, resume_url, source from app.job_applications where uid = $1 and removed_at is null",
+    // 1.20.0: which jobs the candidate applied to, and when, come from HubSpot only (empty before migration 026).
+    query<{ job_deal_id: string; job_id: string | null; applied_at: Date | null }>(
+      "select job_deal_id, job_id, applied_at from app.hubspot_applications where uid = $1",
+      [candidate.uid],
+    ).catch(() => []),
+    // The resume they applied with: only the internal sheets have it.
+    query<{ job_id: string; applied_at: Date | null; resume_url: string }>(
+      "select lower(job_id) as job_id, applied_at, resume_url from app.job_applications where uid = $1 and removed_at is null and resume_url is not null",
       [candidate.uid],
     ),
     query<{ id: string; sheet_id: string; tab: string; role: string; company: string; rounds: unknown; final_status: string; status: string | null; outcome: string; first_seen_at: Date; resume_url: string | null }>(
@@ -153,7 +160,7 @@ async function loadInputs(candidate: PoolCandidateAccess): Promise<Inputs> {
       [candidate.uid],
     ),
     query<{ deal_id: string; jd_url: string | null }>("select deal_id, jd_url from app.hubspot_deals where jd_url is not null"),
-    lastApplicationsRead(),
+    lastHubspotApplicationsRead(),
     lastSharesSync(),
     // The newest imported review per job (a later review replaces an earlier one).
     query<ReviewRow>(
@@ -163,6 +170,18 @@ async function loadInputs(candidate: PoolCandidateAccess): Promise<Inputs> {
     ),
   ]);
   const dealJd = new Map(deals.map((d) => [d.deal_id, d.jd_url]));
+  // HubSpot's applications as the job ids of the CRPs master (by their job deal), each with the resume
+  // the internal sheet has for that job (the earliest application's), when it has one.
+  const reqKeys = reqs.map((r) => ({ jobId: r.jobId, dealId: r.hubspotDealId, rowIndex: r.rowIndex }));
+  const resumeOf = new Map<string, string>();
+  for (const r of [...sheetResumes].sort((a, b) => (a.applied_at?.getTime() ?? 0) - (b.applied_at?.getTime() ?? 0))) if (!resumeOf.has(r.job_id)) resumeOf.set(r.job_id, r.resume_url);
+  const apps = hsApps
+    .map((h) => {
+      const req = requirementOfApplication({ jobDealId: h.job_deal_id, jobId: h.job_id }, reqKeys);
+      const jobId = (req?.jobId || h.job_id || "").trim().toLowerCase();
+      return { job_id: jobId, applied_at: h.applied_at, resume_url: resumeOf.get(jobId) ?? null, source: "portal" as const };
+    })
+    .filter((a) => a.job_id);
   const requirements: FbRequirement[] = reqs.map((r) => ({
     key: r.key,
     sheetId: r.sheetId,
@@ -295,7 +314,7 @@ export async function feedbackOverview(user: RosterUser, uid: string) {
   await requireSchema();
   const roster = await listRoster();
   const c = await poolCandidateAccess(user, uid, roster);
-  const [docs, run, team, appsAt] = await Promise.all([docsOf(uid), latestRun(uid), teamStatus().catch(() => null), lastApplicationsRead()]);
+  const [docs, run, team, appsAt] = await Promise.all([docsOf(uid), latestRun(uid), teamStatus().catch(() => null), lastHubspotApplicationsRead()]);
   const google = team ? { connected: team.connected, account: team.account, status: team.status } : { connected: false, account: "", status: "not_configured" };
   const blocked = blockedReason(c, google);
   const names = namesOf(roster);

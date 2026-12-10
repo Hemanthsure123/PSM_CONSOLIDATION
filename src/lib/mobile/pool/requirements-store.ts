@@ -3,6 +3,7 @@ import { query } from "@/lib/db/client";
 import type { RequirementRecord } from "@/lib/mobile/pool/companies-model";
 import { companiesSchemaReady } from "@/lib/mobile/pool/schema";
 import { combinedState, type MasterState, masterClosed, pickRequirement, requirementState, type ShareCompany } from "@/lib/mobile/pool/shares";
+import { ttlCache } from "@/lib/ttl-cache";
 
 /**
  * The CRPs master's requirement rows as stored by the hourly sync (migration 022), and the company
@@ -76,10 +77,25 @@ const toReq = (r: ReqRow): RequirementRecord => ({
   idYear: r.id_year ?? null,
 });
 
+/**
+ * The rows change once an hour (the master read in shares-sync.ts, which calls forgetRequirements()
+ * after writing them) and are read by Companies, the Calendar's starts, a drive's funnel and the
+ * feedback documents: one read is kept REQ_TTL_MS (one key, so bounded). Every caller gets its own
+ * copies of the rows.
+ */
+const REQ_TTL_MS = 60_000;
+const reqCache = ttlCache<RequirementRecord[]>("crp-requirements", { ttlMs: REQ_TTL_MS, max: 1 });
+
 export async function loadRequirements(): Promise<RequirementRecord[]> {
-  return (await query<ReqRow>("select * from app.crp_requirements order by row_index")).map(toReq);
+  const rows = await reqCache.get("all", async () => (await query<ReqRow>("select * from app.crp_requirements order by row_index")).map(toReq));
+  return rows.map((r) => ({ ...r }));
 }
 
+/** After the master's requirement rows were written: the next read goes to the database. */
+export function forgetRequirements(): void {
+  reqCache.clear();
+  g.__reqBySheet = undefined;
+}
 
 const g = globalThis as unknown as { __reqBySheet?: { at: number; map: Map<string, RequirementRecord[]> | null } };
 

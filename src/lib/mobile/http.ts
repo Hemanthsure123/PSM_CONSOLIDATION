@@ -1,7 +1,8 @@
 import "server-only";
 import { NextResponse } from "next/server";
-import { databaseConfigured, describeDbError, query } from "@/lib/db/client";
+import { databaseConfigured, describeDbError } from "@/lib/db/client";
 import { env } from "@/lib/env";
+import { withDefaultNoStore } from "@/lib/mobile/http-cache";
 import { type AccessClaims, verifyAccessToken } from "@/lib/mobile/jwt";
 import type { RosterUser } from "@/lib/mobile/roster";
 import { TeamAccountError } from "@/lib/team/google";
@@ -45,7 +46,8 @@ export function withUser<P = Record<string, string>>(handler: Handler<P>, opts: 
     const startedAt = Date.now();
     const res = await inner(req, route);
     logRequest(req, res.status, startedAt);
-    return res;
+    // private, no-store unless the route chose otherwise (cachedJson): never cached on disk or shared.
+    return withDefaultNoStore(res);
   };
 }
 
@@ -57,11 +59,7 @@ function withUserInner<P = Record<string, string>>(handler: Handler<P>, opts: { 
     const claims = token ? verifyAccessToken(token, env.mobile.jwtSecret) : null;
     if (!claims) return fail(401, "Your session ended. Sign in again.", "unauthorized");
     try {
-      const rows = await query<RosterUser>(
-        "select email, name, aliases, role, active, lead_email as \"leadEmail\" from app.users where email = $1",
-        [claims.sub],
-      );
-      const user = rows[0];
+      const user = await signedInUser(claims.sub);
       if (!user || !user.active) return fail(401, "Your access was removed. Ask your admin.", "not_on_roster");
       if (opts.admin && user.role !== "admin") return fail(403, "Only admins can do this.", "admin_only");
       return await handler(req, { user, claims }, await route.params);
@@ -71,14 +69,30 @@ function withUserInner<P = Record<string, string>>(handler: Handler<P>, opts: { 
   };
 }
 
+/**
+ * The roster person a request's access token names, from the roster cache (roster.ts: one read a
+ * minute, dropped at once when this server edits the roster) instead of a query per request. A
+ * person removed or deactivated in the app is refused at once; a change made by hand in SQL shows
+ * within the cache's minute. Same fields as before (linked sign-in accounts are left out).
+ * Imported when first used: roster.ts imports UserError from this file.
+ */
+async function signedInUser(email: string): Promise<RosterUser | null> {
+  const { listRoster } = await import("@/lib/mobile/roster");
+  const found = (await listRoster()).find((u) => u.email === email);
+  if (!found) return null;
+  const { signInEmails: _linked, ...user } = found;
+  return user;
+}
+
 /** For the routes that run before sign-in. */
 export function publicRoute<P = Record<string, string>>(handler: (req: Request, params: P) => Promise<Response>) {
   return async (req: Request, route: { params: P | Promise<P> }): Promise<Response> => {
-    if (!databaseConfigured()) return fail(503, "The server's database isn't configured.", "db_unavailable");
+    if (!databaseConfigured()) return withDefaultNoStore(fail(503, "The server's database isn't configured.", "db_unavailable"));
     try {
-      return await handler(req, await route.params);
+      // Sign-in answers carry tokens: private, no-store (RFC 6749 5.1) unless the route chose otherwise.
+      return withDefaultNoStore(await handler(req, await route.params));
     } catch (err) {
-      return serverError(err);
+      return withDefaultNoStore(serverError(err));
     }
   };
 }

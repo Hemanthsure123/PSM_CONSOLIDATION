@@ -5,6 +5,46 @@ info:
   description: |
     The contract between the Android app (private repo `psm-android`) and this server.
 
+    Caching (every endpoint; server side, no migration; shapes unchanged):
+    - Every answer carries Cache-Control. The default is "private, no-store": answers are per person,
+      many name candidates, and sign-in answers carry tokens. Nothing may be kept by a shared cache.
+    - The GET endpoints below also send a strong ETag. Send it back as If-None-Match and an unchanged
+      answer is 304 Not Modified with no body (same ETag and Cache-Control headers): reuse the copy you
+      have. The access token and the roster are checked first, so a 401 / 403 is never a 304. W/ and
+      lists are accepted; only GET (and HEAD) answer 304.
+    - ETag + "private, no-cache" (the app may store the answer, and asks before reusing it): GET /me,
+      /me/settings, /me/notices, /app/releases/latest, /tasks, /tasks/{taskId}, /jobs, /jobs/{jobId},
+      /analytics, /pool/companies/starts, /admin/roster. GET /tasks was "no-store" before.
+    - ETag + "private, no-store" (candidates' names, phones or emails: keep it in memory only, never
+      on disk): GET /me/notifications, /analytics/calls, /pool, /pool/{uid}, /pool/companies, /preps,
+      /preps/{prepId}, /suggestions, /meetings.
+
+    1.20.0 (server side; migration 029 adds one index and nothing reads it as a requirement;
+    response shapes unchanged, optional fields added; ETag on read-only lists, 304 when unchanged):
+    - HubSpot is the only source of application facts (the lead's rule). "Actively applying"
+      (ApplyingSummary), a candidate's applications (PoolDetail.applications and so
+      PoolDetail.companies), the funnel's Applied stage (CompanyFunnel), who applied in a WhatsApp
+      group, the suggestions' "already applied" check and the `pool_applied` alerts all come from
+      HubSpot's application records (read hourly with GET only). The internal sheets are still read,
+      for the resume each candidate applied with only.
+    - Application.source is "hubspot" (new value; older apps show it as "Applied") and
+      Application.stage is HubSpot's stage label. ApplyingSummary.source is "hubspot".
+    - CompanyFunnel: views[*].applied = every application HubSpot lists on the requirements' job deals;
+      Academy assessed = the Academy assessed pool's, everyone else External. coverage.appliedFrom
+      ("hubspot" | null) is new; coverage.sheets / sheetsRead count the company sheet and the job deals.
+    - Pool card (PoolItem.shares): applied ("Applied to N") counts the companies the candidate applied
+      to in HubSpot and wasn't shared with; companies lists shared ones, then HubSpot's. An
+      applications-tab row with no round is no longer read as an application (with a round filled in it
+      is a shared row, as before), so latest / best are null when nothing was shared, and
+      PoolItem.status falls back to the HubSpot applications' status (applied, or closed / on_hold when
+      the requirement is).
+    - Companies (GET /pool/companies, the Excel export): a candidate with kind "applied" and no round
+      is a HubSpot application on the drive's job deal (stage = HubSpot's stage label); counts.applied
+      counts them. An applications-tab row with a round filled in is still listed as before.
+    - Pushes: `pool_shared` is no longer sent for a new applications-tab row ("Applied to …"); the
+      `pool_applied` alert (HubSpot) is the only "applied" push. Round changes in an applications tab
+      still send `pool_status`.
+
     1.17.0 (server side; migration 026, which the server detects: before it, suggestions, WhatsApp
     groups and recording requests answer 503 not_ready and nothing else changes):
     - Suggestions: every day at 09:30 IST the server matches the open requirements (CRPs master, listed
@@ -18,7 +58,7 @@ info:
     - Applied alerts: push `pool_applied` to the candidate's mentor when one of their candidates
       applies, from the internal sheets (hourly) and from HubSpot's application records (read with GET
       only). An application first seen more than 72 h after it was made never alerts (backfills).
-      One alert per candidate and job whichever source sees it first.
+      One alert per candidate and job whichever source sees it first. 1.20.0: HubSpot only.
     - Call recordings: PrepItem.recording says whether a given prep has its recording. 30 minutes
       after a prep is marked given without a phone recording or a recorded Meet, its mentors get
       `recording_missing` (then 10:00 IST the next day and the day after; at most 3). A Meet that was
@@ -1879,7 +1919,7 @@ paths:
     get:
       tags: [pool]
       x-phase: P8
-      summary: "1.19.0. The company's hiring funnel: everyone who applied, split by source (Academy assessed / non-assessed, Edge 2.0 / 1.0, External), and what happened at each round until hired or rejected. Counts only (no names). Anyone signed in. Counted by the hourly shares sync from the company sheet's candidate tabs (every row, not only Academy) and the requirements' internal sheets; asOf says when."
+      summary: "1.19.0. The company's hiring funnel: everyone who applied, split by source (Academy assessed / non-assessed, Edge 2.0 / 1.0, External), and what happened at each round until hired or rejected. Counts only (no names). Anyone signed in. Counted by the hourly shares sync from the company sheet's candidate tabs (every row, not only Academy); 1.20.0: Applied from HubSpot's applications on the requirements' job deals (read hourly, GET only); asOf says when."
       description: |
         Sources, per person (first that applies): in the Academy assessed pool (phone / email) →
         the row's Product / Source / Stage cell or the tab's title says Academy (assessed /
@@ -1894,9 +1934,15 @@ paths:
         dropped = the candidate left; a requirement the CRPs master calls closed counts its people
         still open as rejected (a note says how many).
 
-        applied: from the internal sheet (each person once per job), else the company sheet's own
-        applications tab, else null (unknown; coverage.notes says why). Shared counts people on the
-        company sheet's candidate tabs (applications tabs: only those with a result).
+        applied (1.20.0, HubSpot only): every application HubSpot lists on the job deals of the
+        requirements in scope (all roles, or the role's requirement; a job deal two roles share counts
+        once). academy_assessed = the applicants in the Academy assessed pool; everyone else is counted
+        under external (HubSpot doesn't say whether they are Edge, NIAT or non-assessed Academy); the
+        other sources' applied is 0. null (unknown; coverage.notes says why) when HubSpot shows none of
+        those deals: not listed yet (hourly), the listing failed, no deal in the CRPs sheet, or a deal
+        with no applications (HubSpot doesn't track every job's applications). Before 1.20.0: the
+        internal sheet, else the company sheet's applications tab. Shared counts people on the company
+        sheet's candidate tabs (applications tabs: only those with a result).
       parameters:
         - { name: companyId, in: path, required: true, schema: { type: string }, description: "Company.id (sheet id, or req:<key>)" }
         - { name: role, in: query, schema: { type: string, pattern: "^[gt][0-9a-f]{1,24}$" }, description: "A key from roles[] (one company-sheet tab); omit for all roles added up" }
@@ -2767,21 +2813,22 @@ components:
             count: { type: integer, description: "1.14.0: distinct companies the profile was shared with (was: rows / tabs)" }
             active: { type: integer, description: "Distinct companies still going: outcome in_process / on_hold / unknown, and the master doesn't mark the requirement closed (1.14.0: companies, was rows)" }
             companies: { type: array, maxItems: 5, items: { type: string }, description: "Distinct companies, newest activity first" }
-            latest: { oneOf: [{ $ref: "#/components/schemas/Share" }, { type: "null" }], description: "The newest activity" }
-            best: { oneOf: [{ $ref: "#/components/schemas/Share" }, { type: "null" }], description: "1.14.0. The share holding the candidate's best status (PoolItem.status) — the card's status chip and its company come from this, not from latest" }
-            applied: { type: integer, description: "1.12.0. Companies where the candidate is only in an applications tab (1.14.0: distinct companies, not counted in count / active)" }
+            latest: { oneOf: [{ $ref: "#/components/schemas/Share" }, { type: "null" }], description: "The newest activity (1.20.0: shared rows only; null when nothing was shared)" }
+            best: { oneOf: [{ $ref: "#/components/schemas/Share" }, { type: "null" }], description: "1.14.0. The share holding the candidate's best status (PoolItem.status) — the card's status chip and its company come from this, not from latest (1.20.0: shared rows only)" }
+            applied: { type: integer, description: "1.12.0. Companies the candidate applied to and wasn't shared with (1.14.0: distinct companies, not counted in count / active). 1.20.0: HubSpot's applications only (before: applications-tab rows with no round)" }
         stage: { oneOf: [{ $ref: "#/components/schemas/ShareOutcome" }, { type: "null" }], description: "1.10.0. The most advanced outcome across companies (selected > in_process > on_hold > unknown > no_show > rejected); null when never shared" }
-        status: { oneOf: [{ $ref: "#/components/schemas/ShareStatus" }, { type: "null" }], description: "1.12.0. The most advanced status across shared rows (else applications): selected > in_process > awaiting > on_hold > shared > applied > closed > no_show > rejected; null when in no company sheet" }
+        status: { oneOf: [{ $ref: "#/components/schemas/ShareStatus" }, { type: "null" }], description: "1.12.0. The most advanced status across shared rows (else applications; 1.20.0: HubSpot's, applied / closed / on_hold): selected > in_process > awaiting > on_hold > shared > applied > closed > no_show > rejected; null when neither (or the company sheets were never synced)" }
         applying: { oneOf: [{ $ref: "#/components/schemas/ApplyingSummary" }, { type: "null" }], description: "1.14.0. Actively applying this month; null before migration 023" }
         updatedAt: { type: string, format: date-time }
     ApplyingSummary:
       type: object
       description: >
         1.14.0. Actively applying this month (IST). The month's companies are the CRPs master's requirements with
-        this CRP month. A company counts when its applications can be read (an internal sheet, an applications tab
-        in its company sheet, or a reviewed analysis) and the candidate applied, or could have: their year of passing
-        is in the requirement's Pass Out Year (or either is blank) and it isn't limited to particular colleges.
-        active = applied to at least 50% of the counted companies; unknown = nothing could be counted.
+        this CRP month. 1.20.0: from HubSpot only. A company counts when HubSpot shows its applications (one of its
+        requirements' job deals was listed without an error and has at least one application) and the candidate
+        applied (a HubSpot application on one of its job deals, or with one of its job ids), or could have: their
+        year of passing is in the requirement's Pass Out Year (or either is blank) and it isn't limited to particular
+        colleges. active = applied to at least 50% of the counted companies; unknown = nothing could be counted.
       required: [month, monthLabel, status, applied, companies, unknownCompanies]
       properties:
         month: { type: string, description: "\"2026-11\"" }
@@ -2790,7 +2837,8 @@ components:
         applied: { type: integer, description: "Companies applied to this month" }
         companies: { type: integer, description: "Companies counted (the denominator)" }
         percent: { type: [integer, "null"], description: "applied / companies, whole percent; null when nothing was counted" }
-        unknownCompanies: { type: integer, description: "This month's companies whose applications couldn't be read (not counted)" }
+        unknownCompanies: { type: integer, description: "This month's companies whose applications HubSpot doesn't show (not counted)" }
+        source: { type: string, enum: [hubspot], description: "1.20.0. Where the applications come from (optional; always hubspot)" }
     ApplyingDetail:
       allOf:
         - { $ref: "#/components/schemas/ApplyingSummary" }
@@ -2799,16 +2847,17 @@ components:
             appliedTo: { type: array, items: { type: string }, description: "The companies applied to this month, A–Z" }
     Application:
       type: object
-      description: "1.14.0. One application of a candidate (one job; a company sheet's applications tab when the job isn't known)."
+      description: "1.14.0. One application of a candidate. 1.20.0: one per HubSpot job deal, from HubSpot only (company and role from the CRPs requirement of that deal)."
       required: [company, role, source]
       properties:
         company: { type: string }
         role: { type: string }
         jobId: { type: [string, "null"] }
-        appliedAt: { type: [string, "null"], format: date-time, description: "When they applied (the export's / form's own time); null when the source has none" }
-        seenAt: { type: [string, "null"], format: date-time, description: "When our sync first saw it; null for a reviewed analysis" }
+        appliedAt: { type: [string, "null"], format: date-time, description: "When they applied (1.20.0: HubSpot's created date of the application); null when the source has none" }
+        seenAt: { type: [string, "null"], format: date-time, description: "When our sync first saw it (1.20.0: the HubSpot read); null for a reviewed analysis" }
         crpMonth: { type: [string, "null"], description: "The job's CRP month, \"Nov 2026\"" }
-        source: { type: string, enum: [internal_sheet, company_sheet, review], description: "internal_sheet: the platform export / application form; company_sheet: the company sheet's applications tab; review: a reviewed analysis. Unknown values: show as an application" }
+        source: { type: string, enum: [hubspot, internal_sheet, company_sheet, review], description: "1.20.0: always hubspot (HubSpot's application records). Before: internal_sheet (the platform export / application form), company_sheet (the company sheet's applications tab), review (a reviewed analysis). Unknown values: show as an application" }
+        stage: { type: [string, "null"], description: "1.20.0 (optional). The application's stage in HubSpot as labelled there (Applied, Resume Screening Round Rejected …); refreshed daily for this and last CRP month's jobs; null when not read yet" }
     PoolList:
       type: object
       properties:
@@ -2903,7 +2952,7 @@ components:
           properties:
             candidates: { type: integer }
             shared: { type: integer }
-            applied: { type: integer }
+            applied: { type: integer, description: "Applied, nothing more yet. 1.20.0: HubSpot applications on the drive's job deals that the company sheet has no row with a round for (before: applications-tab rows with no round)" }
             inProcess: { type: integer }
             awaiting: { type: integer }
             selected: { type: integer }
@@ -2930,7 +2979,7 @@ components:
               mine: { type: boolean }
               status: { $ref: "#/components/schemas/ShareStatus" }
               stage: { type: string }
-              kind: { type: string, enum: [shared, applied, interview], description: "1.15.0 interview: known only from the interview schedule (older apps read an unknown kind as shared)" }
+              kind: { type: string, enum: [shared, applied, interview], description: "1.15.0 interview: known only from the interview schedule (older apps read an unknown kind as shared). applied: an applications-tab row with a round filled in, or (1.20.0) a HubSpot application on the drive's job deal with no company-sheet round (stage = HubSpot's stage label)" }
               role: { type: string }
               sharedOn: { type: [string, "null"], format: date }
               updatedAt: { type: [string, "null"], format: date-time }
@@ -3326,11 +3375,12 @@ components:
           type: object
           required: [sheets, sheetsRead, appliedKnown, unknownSource, notes]
           properties:
-            sheets: { type: integer, description: "The company sheet (if any) + the requirements' internal sheets" }
-            sheetsRead: { type: integer, description: "Of those, how many have been counted" }
+            sheets: { type: integer, description: "The company sheet (if any) + the requirements' HubSpot job deals (1.20.0; before: internal sheets)" }
+            sheetsRead: { type: integer, description: "Of those: the company sheet when counted, the job deals whose applications HubSpot shows" }
             appliedKnown: { type: boolean, description: "False: applied is null everywhere" }
             unknownSource: { type: integer, description: "People counted under unknown (shared + applied)" }
-            notes: { type: array, items: { type: string }, description: "Plain sentences for the screen: where applied comes from, why it is unknown, closed requirement, rounds lined up by position, roles added up" }
+            notes: { type: array, items: { type: string }, description: "Plain sentences for the screen: where applied comes from, why it is unknown (HubSpot not listed yet, failed, no deal, no applications on a deal), details still being read, closed requirement, rounds lined up by position, roles added up" }
+            appliedFrom: { type: [string, "null"], enum: [hubspot, null], description: "1.20.0 (optional). Where applied comes from; null when unknown" }
     FunnelView:
       type: object
       required: [applied, shared, rounds, final]
@@ -3377,7 +3427,7 @@ components:
         1.17.0 (also in the inbox; older apps keep them in the inbox only):
         - `pool_applied` → the candidate's mentor (unassigned: admins) when one of their candidates
           applies. Channel "Academy candidates". Data: uid, name, company, role, jobId, companyId,
-          source (sheet|hubspot), title "<name> applied · <company>", body "<role> · applied <time>".
+          source (sheet|hubspot; 1.20.0: always hubspot), title "<name> applied · <company>", body "<role> · applied <time>".
           More than 5 for one mentor in a run come as one push with summary "true", count, no uid
           ("6 of your candidates applied"). Tapping opens the candidate (or the Pool tab). Dedupe
           `applied:<uid>:<jobId>:<email>`.
@@ -3451,7 +3501,8 @@ components:
           `pool:assigned:<uid>:<email>`.
         - `pool_shared` → the candidate's mentor (unassigned: nobody; it's in the digest), when the
           candidate first appears in a company sheet. Data: uid, name, company, role. Dedupe
-          `pool:shared:<shareId>:<email>`.
+          `pool:shared:<shareId>:<email>`. 1.20.0: not for an applications tab (no more "Applied to …";
+          applications are `pool_applied`, from HubSpot).
         - `pool_status` → the candidate's mentor, when a round or the final status changed; one push
           per candidate per company per run (body like "TR Round 1: Cleared · Final status:
           Selected"). Data: uid, name, company, role, stage, outcome. Dedupe

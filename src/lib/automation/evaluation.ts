@@ -10,7 +10,7 @@ import { secondOpinionChain } from "@/lib/automation/engine";
 import { compareOpinions, secondOpinionPicks } from "@/lib/automation/second-opinion";
 import { logEvent } from "@/lib/automation/store";
 import { clearsGates, contenders, type BoundsConfig } from "@/lib/automation/ranking-bounds";
-import { loadCandidates, markPending, saveEvaluated, type CandidateCheckpoint } from "@/lib/automation/store";
+import { loadCandidates, markPending, saveEvaluated, saveEvaluatedMany, type CandidateCheckpoint } from "@/lib/automation/store";
 import type { RunContext } from "@/lib/automation/context";
 import type { DomainCandidate, DomainProjectReviewResult } from "@/lib/types";
 
@@ -226,6 +226,7 @@ export async function noteUninspected(ctx: RunContext): Promise<void> {
   if (ctx.plan.github === "off") return;
   const all = screened(await loadCandidates(ctx.job.id));
   const cfg = { topN: 0, useGithub: true, useDsa: ctx.plan.dsa.use, mandatoryActive: ctx.plan.mandatory.trim().length > 0, dsaGates: ctx.plan.dsa.gates };
+  const noted: { key: string; candidate: DomainCandidate }[] = [];
   for (const cp of all) {
     const c = cp.candidate!;
     if (c.githubStatus !== "not-inspected" || c.githubNote) continue;
@@ -235,8 +236,10 @@ export async function noteUninspected(ctx: RunContext): Promise<void> {
       : cand.domainScore < shortlistBar(cand)
         ? `${BELOW_BAR_NOTE} — not inspected`
         : "Not inspected — misses a must-have, so GitHub can't change the result";
-    await saveEvaluated(ctx.job.id, cp.key, c, {});
+    noted.push({ key: cp.key, candidate: c });
   }
+  // One statement for all of them (there can be hundreds), not one per candidate.
+  await saveEvaluatedMany(ctx.job.id, noted);
 }
 
 const secondOpinionParallel = () => ioConcurrency(3, 4);

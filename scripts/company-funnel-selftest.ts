@@ -3,24 +3,23 @@
  *   npx tsx scripts/company-funnel-selftest.ts
  * Source labels and the classification priority, each round's outcome and how a row ended, unused round
  * columns, counting a company sheet (de-duplication, applications tabs, tabs that aren't counted),
- * counting an internal sheet's applicants (once per person and job across tabs), lining tabs' rounds up,
- * and the company page's answer (roles, applied, closed requirements, notes, coverage). Every person here
- * is made up ("Test Person", phones 90000000xx).
+ * lining tabs' rounds up, and the company page's answer (roles, applied from HubSpot since 1.20.0,
+ * closed requirements, notes, coverage). Every person here is made up ("Test Person", phones
+ * 90000000xx); the HubSpot deal ids are made up too.
  */
 import "./server-only-shim";
 import assert from "node:assert/strict";
 import {
-  buildApplicantCounts,
   buildFunnelTabs,
   candidateLeft,
   cellState,
   classifySource,
   combineLabels,
   companyFunnelDto,
+  type FunnelDealApplicants,
   type FunnelInput,
   type FunnelTab,
   mergeSteps,
-  parseApplicantCounts,
   parseFunnelCounts,
   parseSourceLabel,
   roleKey,
@@ -304,37 +303,6 @@ test("company sheet: one counted tab takes the master's role", () => {
   assert.equal(out[0].role, "SDE Intern");
 });
 
-// ── An internal sheet ───────────────────────────────────────────────────────
-
-test("internal sheet: once per person and job across tabs; forms by title; labels from Product or the tab", () => {
-  const portalHead = ["Applied Datetime", "User Id", "Job Id", "Product", "Name", "Phone Number", "Email", "Resume Link"];
-  const portal = [
-    portalHead,
-    ["2026-11-20 10:00:00", "user-a", "JOB-A", "CCBP_ACADEMY_SMART", "Test Person 20", P(20), "", ""],
-    ["2026-11-20 10:01:00", "user-b", "JOB-A", "NXTWAVE_EDGE", "Test Person 5", P(5), "", ""],
-    ["2026-11-20 10:02:00", "user-c", "JOB-B", "EXTERNAL", "Test Person 21", P(21), "", ""],
-    ["2026-11-20 10:03:00", "user-a", "JOB-B", "CCBP_ACADEMY_SMART", "Test Person 20", P(20), "", ""], // same person, other job: counts
-  ];
-  const shortlist = [portalHead, portal[1], portal[2]]; // a copy: counted already
-  const form = [
-    ["Timestamp", "Your Name", "Mobile Number 👉 Enter a 10-digit mobile", "Mail ID"],
-    ["11/20/2026 10:00:00", "Test Person 22", P(22), ""], // no job (two job ids, title names neither): ""
-    ["11/20/2026 10:01:00", "Test Person 5", P(5), ""], // already counted for JOB-A: skipped
-  ];
-  const tabs = [tab("Edge Applied", 3, form), tab("Applied Users", 1, portal), tab("Need to Shortlist", 2, shortlist)];
-  const out = buildApplicantCounts({ jobIds: ["job-a", "JOB-B"], jobs: [] }, tabs, IDX);
-  const get = (t: string, j: string) => out.find((x) => x.tab === t && x.jobId === j);
-  assert.deepEqual(get("Applied Users", "job-a")!.counts, { academy_non_assessed: 1, edge2: 1 });
-  assert.deepEqual(get("Applied Users", "job-b")!.counts, { external: 1, academy_non_assessed: 1 });
-  assert.deepEqual(get("Need to Shortlist", "job-a")!.counts, {}, "a copy adds nobody");
-  assert.equal(get("Need to Shortlist", "job-a")!.rowsSeen, 2);
-  assert.deepEqual(get("Edge Applied", "")!.counts, { edge: 1 }, "the tab title labels its rows");
-  assert.equal(get("Edge Applied", "")!.rowsSeen, 2);
-  const one = buildApplicantCounts({ jobIds: ["job-a"] }, [tab("Edge Applied", 3, form)], IDX);
-  assert.deepEqual(one.map((x) => [x.jobId, x.counts]), [["job-a", { edge: 1, edge2: 1 }]], "one job: form rows are that job's");
-  assert.ok(!JSON.stringify(out).includes("9000000"));
-});
-
 // ── Lining tabs up ──────────────────────────────────────────────────────────
 
 test("steps: by label when tabs share labels, else by position", () => {
@@ -384,37 +352,34 @@ const TAB_B: FunnelTab = {
   },
   rowsSeen: 3,
 };
+const DEAL_A = "1000000001";
+const DEAL_B = "1000000002";
+const deal = (applications: number, academy: number, o: Partial<FunnelDealApplicants> = {}): FunnelDealApplicants => ({ scannedAt: AT, error: false, applications, academy, unread: 0, ...o });
 const baseInput = (over: Partial<FunnelInput> = {}): FunnelInput => ({
   companyId: "1SHEETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
   company: "Acme Robotics",
   companySheetId: "1SHEETAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
   tabs: [stored(TAB_A), stored(TAB_B, new Date("2026-12-09T06:00:00Z"))],
   requirements: [
-    { key: "req-a", role: "SDE Intern", crpMonth: "Nov", jobId: "JOB-A", internalSheetId: "1INTERNALA", state: "open" },
-    { key: "req-b", role: "Data Analyst", crpMonth: "Nov", jobId: "JOB-B", internalSheetId: "1INTERNALB", state: "closed" },
+    { key: "req-a", role: "SDE Intern", crpMonth: "Nov", jobId: "JOB-A", dealId: DEAL_A, state: "open" },
+    { key: "req-b", role: "Data Analyst", crpMonth: "Nov", jobId: "JOB-B", dealId: DEAL_B, state: "closed" },
   ],
-  applicants: [
-    { sheetId: "1INTERNALA", tab: "Applied Users", jobId: "job-a", counts: { academy_assessed: 10, edge2: 20, external: 5 }, computedAt: AT },
-    { sheetId: "1INTERNALA", tab: "Form", jobId: "", counts: { unknown: 2 }, computedAt: AT },
-    { sheetId: "1INTERNALB", tab: "Applied Users", jobId: "job-b", counts: { academy_assessed: 3 }, computedAt: AT },
-    { sheetId: "1INTERNALB", tab: "Applied Users", jobId: "job-other", counts: { edge1: 9 }, computedAt: AT },
-  ],
-  internalLinks: new Map([
-    ["1INTERNALA", ["req-a"]],
-    ["1INTERNALB", ["req-b", "req-elsewhere"]],
+  hubspot: new Map([
+    [DEAL_A, deal(37, 10)],
+    [DEAL_B, deal(3, 3, { scannedAt: new Date("2026-12-09T05:30:00Z"), unread: 2 })],
   ]),
   role: null,
   ...over,
 });
 
-test("answer: all roles lined up by label, applied from the internal sheets, closed requirement", () => {
+test("answer: all roles lined up by label, applied from HubSpot, closed requirement", () => {
   const d = companyFunnelDto(baseInput())!;
   assert.equal(d.role, null);
   assert.deepEqual(d.roles, [
     { key: "g0", label: "SDE Intern" },
     { key: "g7", label: "Data Analyst" },
   ]);
-  assert.deepEqual(d.sources.map((s) => s.key), ["academy_assessed", "edge2", "external", "unknown"], "fixed order, only those with rows");
+  assert.deepEqual(d.sources.map((s) => s.key), ["academy_assessed", "edge2", "external", "unknown"], "fixed order, only those with someone");
   assert.deepEqual(d.sources[0], { key: "academy_assessed", label: "Academy assessed" });
   assert.deepEqual(Object.keys(d.views).sort(), ["academy_assessed", "academy_non_assessed", "all", "edge", "edge1", "edge2", "external", "unknown"], "every key, always");
   assert.deepEqual(
@@ -428,11 +393,12 @@ test("answer: all roles lined up by label, applied from the internal sheets, clo
     "a source without anyone: zeros (applied known: 0)",
   );
   assert.deepEqual(d.views.all.rounds.map((r) => r.label), ["Screening Round", "TR Round 1", "HR Round"]);
-  // Applied: JOB-A's 35 + the form rows (the internal sheet is req-a's alone) + JOB-B's 3 (its sheet is shared with another company: no stray jobs).
-  assert.equal(d.views.all.applied, 35 + 2 + 3);
+  // Applied: every application HubSpot lists on both job deals; Academy assessed = the pool's; the rest External.
+  assert.equal(d.views.all.applied, 37 + 3);
   assert.equal(d.views.academy_assessed!.applied, 13);
-  assert.equal(d.views.external!.applied, 5);
+  assert.equal(d.views.external!.applied, 27);
   assert.equal(d.views.external!.shared, 0);
+  assert.equal(d.views.edge2!.applied, 0, "HubSpot doesn't tell Edge apart: Applied is Academy assessed or External");
   assert.equal(d.views.all.shared, 4 + 3 + 2 + 1);
   assert.deepEqual(d.views.academy_assessed!.rounds[0], { label: "Screening Round", reached: 6, cleared: 5, rejected: 1, noShow: 0, onHold: 0, pending: 0 });
   assert.deepEqual(d.views.academy_assessed!.rounds[2], { label: "HR Round", reached: 1, cleared: 1, rejected: 0, noShow: 0, onHold: 0, pending: 0 });
@@ -445,47 +411,86 @@ test("answer: all roles lined up by label, applied from the internal sheets, clo
     sheets: 3,
     sheetsRead: 3,
     appliedKnown: true,
-    unknownSource: 1 + 2,
+    unknownSource: 1,
     notes: [
-      "Applied counts come from the internal sheet (each person once per role).",
-      "3 people couldn't be matched to a source (no Product cell and not in our records).",
+      "Applied comes from HubSpot: Academy assessed are the applicants in the Academy assessed pool; everyone else who applied is counted as External.",
+      "HubSpot details of 2 applications are still being read, so the Academy assessed count may still rise.",
+      "1 person couldn't be matched to a source (no Product cell and not in our records).",
       "The requirement is closed: 2 people still open in the sheet are counted as rejected.",
       "All roles adds the roles up: someone shared for two roles counts twice.",
     ],
+    appliedFrom: "hubspot",
   });
-  assert.ok(!JSON.stringify(d).includes("job-"), "job ids aren't in the answer");
+  assert.ok(!JSON.stringify(d).includes("JOB-"), "job ids aren't in the answer");
+  assert.ok(!JSON.stringify(d).includes(DEAL_A), "deal ids aren't in the answer");
 });
 
-test("answer: one role, unknown role, no applied data, unmapped role, job id mismatch", () => {
+test("answer: one role, unknown role, HubSpot not listed / not there / unmapped role / no applications / failed / no deal", () => {
   const a = companyFunnelDto(baseInput({ role: "g0" }))!;
   assert.equal(a.role, "g0");
   assert.deepEqual(a.views.all.rounds.map((r) => r.label), ["Screening Round", "TR Round 1"]);
-  assert.equal(a.views.all.applied, 37, "JOB-A + the sheet's form rows");
+  assert.equal(a.views.all.applied, 37, "the role's job deal only");
+  assert.equal(a.views.academy_assessed!.applied, 10);
   assert.equal(a.views.all.shared, 7);
   assert.deepEqual(a.views.edge2!.final, { hired: 0, rejected: 0, dropped: 0, inProcess: 3 }, "open requirement: still in process");
   assert.equal(a.roles.length, 2, "every role is listed for the picker");
 
   assert.equal(companyFunnelDto(baseInput({ role: "g99" })), null);
 
-  const none = companyFunnelDto(baseInput({ applicants: [] }))!;
+  const none = companyFunnelDto(baseInput({ hubspot: new Map() }))!;
   assert.equal(none.views.all.applied, null);
   assert.equal(none.views.academy_assessed!.applied, null);
   assert.equal(none.coverage.appliedKnown, false);
+  assert.equal(none.coverage.appliedFrom, null);
   assert.equal(none.coverage.sheetsRead, 1);
-  assert.ok(none.coverage.notes.includes("The internal sheet hasn't been counted yet, or the server can't open it: applied is unknown."));
+  assert.ok(none.coverage.notes.includes("HubSpot doesn't show this drive's applications yet: applied is unknown."));
+  assert.ok(none.coverage.notes.includes("HubSpot hasn't listed the applications of 2 job deals yet (it is read every hour)."));
+
+  const off = companyFunnelDto(baseInput({ hubspot: null }))!;
+  assert.equal(off.views.all.applied, null);
+  assert.ok(off.coverage.notes.includes("Applied counts come from HubSpot, which isn't available on this server yet: applied is unknown."));
 
   const unmapped = companyFunnelDto(baseInput({ tabs: [stored({ ...TAB_A, tab: "Batch 3", role: "Batch 3" })], role: "g0" }))!;
   assert.equal(unmapped.views.all.applied, null);
   assert.ok(unmapped.coverage.notes[0].startsWith("Applied counts can't be split by role here"));
 
-  const mismatch = companyFunnelDto(
-    baseInput({ requirements: [{ key: "req-a", role: "SDE Intern", crpMonth: "Nov", jobId: "JOB-TYPO", internalSheetId: "1INTERNALB", state: "open" }], tabs: [stored(TAB_A)] }),
+  // A deal listed with no applications: HubSpot may not track that job (seen in Dec 2026): unknown, not zero.
+  const empty = companyFunnelDto(baseInput({ role: "g0", hubspot: new Map([[DEAL_A, deal(0, 0)]]) }))!;
+  assert.equal(empty.views.all.applied, null);
+  assert.ok(empty.coverage.notes.includes("HubSpot has no applications on 1 job deal (it may not track that job's applications)."));
+
+  const failed = companyFunnelDto(baseInput({ role: "g0", hubspot: new Map([[DEAL_A, deal(37, 10, { error: true })]]) }))!;
+  assert.equal(failed.views.all.applied, null);
+  assert.ok(failed.coverage.notes.includes("HubSpot couldn't be read for 1 job deal."));
+
+  // One role's deal listed, the other not yet: the listed one counts, and the notes say so.
+  const partial = companyFunnelDto(baseInput({ hubspot: new Map([[DEAL_A, deal(37, 10)]]) }))!;
+  assert.equal(partial.views.all.applied, 37);
+  assert.ok(partial.coverage.notes.includes("HubSpot has the applications of 1 of 2 roles."));
+  assert.ok(partial.coverage.notes.includes("HubSpot hasn't listed the applications of 1 job deal yet (it is read every hour)."));
+
+  const noDeal = companyFunnelDto(baseInput({ requirements: [{ key: "req-a", role: "SDE Intern", crpMonth: "Nov", jobId: "JOB-A", dealId: null, state: "open" }], tabs: [stored(TAB_A)] }))!;
+  assert.equal(noDeal.views.all.applied, null);
+  assert.ok(noDeal.coverage.notes.includes("No HubSpot deal is linked to this drive in the CRPs sheet: applied is unknown."));
+  assert.equal(noDeal.coverage.sheets, 1);
+
+  // Two requirements on one job deal: its applications count once; more pool matches than applications can't go negative.
+  const shared = companyFunnelDto(
+    baseInput({
+      requirements: [
+        { key: "req-a", role: "SDE Intern", crpMonth: "Nov", jobId: "JOB-A", dealId: DEAL_A, state: "open" },
+        { key: "req-b", role: "Data Analyst", crpMonth: "Nov", jobId: "JOB-B", dealId: DEAL_A, state: "open" },
+      ],
+      hubspot: new Map([[DEAL_A, deal(5, 9)]]),
+    }),
   )!;
-  assert.equal(mismatch.views.all.applied, null, "rows, but not for this job id: unknown, not zero");
-  assert.ok(mismatch.coverage.notes.includes("The internal sheet's Job Id doesn't match the CRPs sheet: applied is unknown."));
+  assert.equal(shared.views.all.applied, 5);
+  assert.equal(shared.views.academy_assessed!.applied, 5);
+  assert.equal(shared.views.external!.applied, 0);
+  assert.equal(shared.coverage.sheets, 2, "the company sheet + one job deal");
 });
 
-test("answer: applied from the company sheet's applications tab; no company sheet; position mode note", () => {
+test("answer: a company sheet's applications tab isn't Applied (HubSpot is); no company sheet; position mode note", () => {
   const appliedTab: FunnelTab = {
     tab: "Applied Users",
     gid: 3,
@@ -495,14 +500,12 @@ test("answer: applied from the company sheet's applications tab; no company shee
     counts: { academy_non_assessed: { rows: 12, acted: 2, rounds: [], final: fin(0, 1, 0, 1) }, edge2: { rows: 8, acted: 0, rounds: [], final: fin() } },
     rowsSeen: 20,
   };
-  const d = companyFunnelDto(baseInput({ tabs: [stored(TAB_A), stored(appliedTab)], applicants: [], requirements: [] }))!;
-  assert.equal(d.views.all.applied, 20);
-  assert.equal(d.views.academy_non_assessed!.applied, 12);
+  const d = companyFunnelDto(baseInput({ tabs: [stored(TAB_A), stored(appliedTab)], hubspot: new Map(), requirements: [] }))!;
+  assert.equal(d.views.all.applied, null, "HubSpot only: the sheet's applicants don't make Applied");
   assert.equal(d.views.academy_non_assessed!.shared, 2, "acted applicants count as shared");
-  assert.equal(d.views.academy_assessed!.applied, 0, "applied known: a source with none is 0");
-  assert.ok(d.coverage.notes.includes("Applied counts come from the company sheet's applications tab (no internal sheet was read)."));
+  assert.ok(d.coverage.notes.includes("No HubSpot deal is linked to this drive in the CRPs sheet: applied is unknown."));
 
-  const bare = companyFunnelDto(baseInput({ companySheetId: null, tabs: [], applicants: [], requirements: [] }))!;
+  const bare = companyFunnelDto(baseInput({ companySheetId: null, tabs: [], hubspot: new Map(), requirements: [] }))!;
   const empty = { applied: null, shared: 0, rounds: [], final: { hired: 0, rejected: 0, dropped: 0, inProcess: 0 } };
   assert.deepEqual(bare.views, Object.fromEntries(["all", ...SOURCE_KEYS].map((k) => [k, empty])));
   assert.deepEqual(bare.sources, []);
@@ -519,7 +522,6 @@ test("stored counts are read defensively; role keys are URL-safe", () => {
   const c = parseFunnelCounts({ edge2: { rows: 3, acted: 9, rounds: [[3, 1, "x", -1]], final: { hired: 1, bogus: 4 } }, bogus: { rows: 1 }, unknown: "x" }, 2);
   assert.deepEqual(c, { edge2: { rows: 3, acted: 3, rounds: [[3, 1, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0]], final: { hired: 1, rejected: 0, dropped: 0, in_process: 0 } } });
   assert.deepEqual(parseFunnelCounts(null, 1), {});
-  assert.deepEqual(parseApplicantCounts({ edge1: 4, nope: 3, external: -2, unknown: "2" }), { edge1: 4, unknown: 2 });
   assert.equal(roleKey({ gid: 12, tab: "JD-1" }), "g12");
   assert.match(roleKey({ gid: null, tab: "JD / 1 ✓" }), /^t[0-9a-f]{12}$/);
   assert.equal(SOURCE_KEYS.length, 7);

@@ -841,7 +841,7 @@ test("shared without an application, results not known, nothing turned down", ()
   assert.ok(c.summary[0].map((r) => r.text).join("").startsWith("Your profile was considered for 2 jobs (1 you applied to, 1 shared by the placement team)."));
   assert.deepEqual(c.interviews, ["Acme – Business Analyst: HR round – not cleared."]);
   assert.ok(c.notes.some((n) => n.includes("not known")));
-  assert.ok(c.notes.some((n) => n.includes("internal sheets")));
+  assert.ok(c.notes.some((n) => n.includes("HubSpot's applications haven't been read yet")), "1.20.0: applications come from HubSpot");
   assert.ok(c.improve.length >= 2);
   assert.equal(resultText(jobs.find((j) => j.company === "Acme")!), "Selected by company; HR round not cleared");
 });

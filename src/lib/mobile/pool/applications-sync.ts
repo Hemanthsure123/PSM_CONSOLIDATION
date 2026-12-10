@@ -6,7 +6,6 @@ import { STAMP_REFRESH } from "@/lib/mobile/pool/schema";
 import { type MasterRequirement, pickTabs, type SheetTab, type TabInfo } from "@/lib/mobile/pool/shares";
 import { getSheets, withSheetsRetry } from "@/lib/sheets";
 import { teamStatus, withTeam } from "@/lib/team/google";
-import { type AppliedEvent, notifyApplied } from "@/lib/mobile/pool/applied-alerts";
 
 /**
  * The applications part of the hourly company-sheet run (PSM 1.13.0). Read-only on every sheet.
@@ -23,6 +22,11 @@ import { type AppliedEvent, notifyApplied } from "@/lib/mobile/pool/applied-aler
  * Most internal sheets are shared inside the organisation, not with the service account: a sheet the
  * service account can't open is read as the team Google account (read-only calls), when it is
  * connected. internal_sheets.read_via says which.
+ *
+ * 1.20.0: application facts in the app come from HubSpot only (src/lib/hubspot/applications.ts): who
+ * applied, actively applying, the funnel's Applied stage and the `pool_applied` alerts. This sync is
+ * kept for what HubSpot doesn't have: the resume each candidate applied with (job_applications.resume_url,
+ * read by the overnight pre-read, personal prep documents, suggestions and feedback documents).
  */
 
 export const MAX_INTERNAL_PER_RUN = 60;
@@ -150,7 +154,7 @@ export async function writeApplications(
   built: BuiltApplications,
   modifiedAt: Date | null,
   via: "service_account" | "team" = "service_account",
-  /** 1.17.0: the applications this read added (not on a sheet's first read), for the applied alerts. */
+  /** The applications this read added (not on a sheet's first read). 1.20.0: no caller (the applied alerts are HubSpot's). */
   onNew?: (rows: { uid: string; jobId: string; appliedAt: Date | null }[]) => void,
 ): Promise<number> {
   return transaction(async (tx) => {
@@ -302,7 +306,6 @@ export async function syncApplications(input: {
       );
     }
     plan.sort((a, b) => a.priority - b.priority || a.tried - b.tried);
-    const fresh: AppliedEvent[] = [];
     for (const { sheet, modifiedAt, via } of plan.slice(0, MAX_INTERNAL_PER_RUN)) {
       try {
         const tabs =
@@ -310,12 +313,7 @@ export async function syncApplications(input: {
             ? await withTeam((auth) => readInternalSheet(sheet.sheetId, input.pace, google.sheets({ version: "v4", auth })))
             : await readInternalSheet(sheet.sheetId, input.pace);
         const built = buildApplications(sheet, tabs, input.pool);
-        await writeApplications(sheet.sheetId, built, modifiedAt, via, (rows) => {
-          for (const r of rows) {
-            const job = sheet.jobs.find((j) => j.jobId === r.jobId);
-            fresh.push({ uid: r.uid, jobId: r.jobId, company: sheet.company, role: job?.role ?? "", appliedAt: r.appliedAt, source: "sheet" });
-          }
-        });
+        await writeApplications(sheet.sheetId, built, modifiedAt, via);
         out.sheetsRead++;
         out.rowsMatched += built.academyRows;
         await input.onRead?.(sheet, tabs).catch(() => undefined);
@@ -325,8 +323,6 @@ export async function syncApplications(input: {
         await query("update app.internal_sheets set read_error = $2, last_tried_at = now() where sheet_id = $1", [sheet.sheetId, message.slice(0, 500)]).catch(() => undefined);
       }
     }
-    // 1.17.0: the candidates' mentors hear about the new ones (recent only; never throws).
-    if (fresh.length) await notifyApplied(fresh, `sheets:${new Date().toISOString().slice(0, 13)}`);
     if (out.sheetsRead || out.errors) console.log(`[applications] ${out.sheetsChecked} internal sheets checked, ${out.sheetsRead} read, ${out.rowsMatched} Academy rows, ${out.errors} unreadable`);
     return out;
   } catch (err) {

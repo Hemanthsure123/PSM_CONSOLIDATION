@@ -8,6 +8,7 @@ import { mapLimit, poolLookup } from "@/lib/mobile/pool/applications";
 import { syncApplications } from "@/lib/mobile/pool/applications-sync";
 import { funnelRecorder } from "@/lib/mobile/pool/funnel-store";
 import { notifyShareEvents, type ShareNotice } from "@/lib/mobile/pool/notify";
+import { forgetRequirements } from "@/lib/mobile/pool/requirements-store";
 import { academySchemaReady, companiesSchemaReady, feedbackSchemaReady, hasRunBefore, MASTER_READ_MARK, STAMP_REFRESH } from "@/lib/mobile/pool/schema";
 import {
   baselineSharedAt,
@@ -553,7 +554,7 @@ export async function saveRequirements(reqs: MasterRequirement[], now = new Date
       return;
     }
     await tx.query("delete from app.crp_requirements where not (key = any($1::text[]))", [rows.map((r) => r.key)]);
-  });
+  }).finally(forgetRequirements);
 }
 
 interface StoredRow {
@@ -683,6 +684,9 @@ export async function writeSheet(
     for (const e of diff.events) {
       const shareId = ids.get(`${e.share.tab}\u0000${e.share.uid}`);
       if (!shareId) continue;
+      // 1.20.0: a new row in an applications tab is no push ("Applied to …"): applications come from
+      // HubSpot only, and its pool_applied alert tells the mentor. Rounds filled in later still push.
+      if (e.type === "new" && isApplicationsTab(e.share.tab)) continue;
       notices.push({
         type: e.type,
         shareId,

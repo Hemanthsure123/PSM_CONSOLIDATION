@@ -15,6 +15,7 @@ import {
   sheetUrl,
   STATUS_RANK,
 } from "@/lib/mobile/pool/shares";
+import { requirementOfApplication } from "@/lib/mobile/pool/applying-model";
 
 /**
  * Companies (PSM 1.12.0) — the pure part: hiring drives (a company sheet, or a master requirement
@@ -25,7 +26,10 @@ import {
  * Where each number comes from is kept apart on purpose:
  *  - academySent / assessedSent / nonAssessedSent: typed by the team in the CRPs master;
  *  - verifiedAssessed: Academy assessed candidates actually present in the company sheet (shared
- *    tabs, or an applications tab with a round filled in), matched by phone or email.
+ *    tabs, or an applications tab with a round filled in), matched by phone or email;
+ *  - applied (1.20.0): HubSpot only — the Academy candidates' applications on the drive's job deals
+ *    (hubspot_applications). An applications-tab row with no round is no longer read as "applied";
+ *    one with a round filled in is still the company sheet's round.
  */
 
 export interface RequirementRecord {
@@ -113,6 +117,17 @@ export interface ShareFact {
   changed: Date;
 }
 
+/** 1.20.0: an Academy candidate's application in HubSpot (hubspot_applications, matched to the pool). */
+export interface ApplicationFact {
+  uid: string;
+  jobDealId: string;
+  jobId: string | null;
+  /** HubSpot's stage label ("Applied", "Resume Screening Rejected"…), null when not read yet. */
+  stage: string | null;
+  appliedAt: Date | null;
+  firstSeen: Date;
+}
+
 export interface PersonFact {
   uid: string;
   name: string;
@@ -195,7 +210,11 @@ export interface CompanyCandidateDto {
   mine: boolean;
   status: ShareStatus;
   stage: string;
-  /** 1.15.0 "interview": known only from the interview schedule (not in the company sheet yet). */
+  /**
+   * 1.15.0 "interview": known only from the interview schedule (not in the company sheet yet).
+   * "applied": an applications-tab row with a round filled in, or (1.20.0) an application in HubSpot
+   * on the drive's job deal (stage = HubSpot's stage) when the company sheet has no round for them.
+   */
   kind: "shared" | "applied" | "interview";
   role: string;
   sharedOn: string | null;
@@ -207,6 +226,7 @@ export interface CompanyCandidateDto {
 export interface CompanyCounts {
   candidates: number;
   shared: number;
+  /** Applied and nothing more yet: since 1.20.0 HubSpot applications the company sheet has no row (with a round) for. */
   applied: number;
   inProcess: number;
   awaiting: number;
@@ -416,6 +436,8 @@ export interface BuildInput {
   starts: StartRecord[];
   /** 1.15.0: Academy candidates' interviews from the EDGE drill-down (omitted: none). */
   interviews?: InterviewFact[];
+  /** 1.20.0: Academy candidates' HubSpot applications (omitted: none, e.g. before migration 026). */
+  applications?: ApplicationFact[];
   now?: Date;
 }
 
@@ -514,6 +536,17 @@ export function buildCompanies(input: BuildInput): CompanyFull[] {
   const today = IST_DAY(now);
   const out: CompanyFull[] = [];
 
+  // 1.20.0: each HubSpot application goes to the drive of its requirement (the deal's, by job id).
+  const appsByGroup = new Map<string, { a: ApplicationFact; req: RequirementRecord }[]>();
+  const linkable = input.requirements.map((r) => ({ jobId: r.jobId, dealId: r.hubspotDealId, rowIndex: r.rowIndex, r }));
+  for (const a of input.applications ?? []) {
+    if (!input.people.has(a.uid)) continue;
+    const hit = requirementOfApplication(a, linkable);
+    if (!hit) continue;
+    const id = hit.r.sheetId ?? `req:${hit.r.key}`;
+    appsByGroup.set(id, [...(appsByGroup.get(id) ?? []), { a, req: hit.r }]);
+  }
+
   // 1.15.0: each interview goes to the drive of the same company (the one the candidate is in, else the
   // one with the latest CRP period); interviews with a company nobody else knows make drives of their own.
   const interviewsByGroup = new Map<string, Map<string, InterviewFact>>();
@@ -549,6 +582,8 @@ export function buildCompanies(input: BuildInput): CompanyFull[] {
     for (const s of sheetId ? sharesBySheet.get(sheetId) ?? [] : []) {
       if (!input.people.has(s.uid)) continue;
       const kind = isApplicationsTab(s.tab) ? "applied" : "shared";
+      // 1.20.0: "applied" is HubSpot's (below); an applications-tab row counts only once a round is filled in.
+      if (kind === "applied" && !isSent(kind, s.own)) continue;
       const req = pickRequirement({ tab: s.tab, role: s.role }, reqs);
       const status = effectiveStatus(s.own, kind, req ? stateOf(req) : masterState);
       const row: Row = { s, kind, status, req, sent: isSent(kind, s.own), iv: null };
@@ -558,6 +593,19 @@ export function buildCompanies(input: BuildInput): CompanyFull[] {
         Number(row.sent) - Number(cur.sent) > 0 ||
         (row.sent === cur.sent && (STATUS_RANK[row.status] - STATUS_RANK[cur.status] > 0 || (row.status === cur.status && row.s.changed > cur.s.changed)));
       if (better) best.set(s.uid, row);
+    }
+    // 1.20.0: HubSpot applications of candidates the company sheet has no row for (the newest per candidate).
+    const applied = new Map<string, { a: ApplicationFact; req: RequirementRecord }>();
+    for (const x of appsByGroup.get(id) ?? []) {
+      if (best.has(x.a.uid)) continue;
+      const cur = applied.get(x.a.uid);
+      const at = (v: ApplicationFact) => (v.appliedAt ?? v.firstSeen).getTime();
+      if (!cur || at(x.a) > at(cur.a)) applied.set(x.a.uid, x);
+    }
+    for (const { a, req } of applied.values()) {
+      const at = a.appliedAt ?? a.firstSeen;
+      const s: ShareFact = { sheetId: sheetId ?? "", tab: "", role: req.role, uid: a.uid, own: "shared", stage: a.stage?.trim() || "Applied", firstSeen: at, changed: at };
+      best.set(a.uid, { s, kind: "applied", status: effectiveStatus("shared", "applied", stateOf(req)), req, sent: false, iv: null });
     }
     const ivs = interviewsByGroup.get(id);
     for (const [uid, iv] of ivs ?? []) {

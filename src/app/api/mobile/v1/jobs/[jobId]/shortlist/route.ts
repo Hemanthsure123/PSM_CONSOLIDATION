@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { fail, withUser } from "@/lib/mobile/http";
+import { NO_STORE_HEADERS } from "@/lib/mobile/http-cache";
 import { jobWithTask } from "@/lib/mobile/jobs";
 import { listRoster, matchMentor } from "@/lib/mobile/roster";
 import { jobShortlist } from "@/lib/mobile/shortlist";
@@ -17,5 +18,5 @@ export const GET = withUser<{ jobId: string }>(async (_req, { user }, { jobId })
   if (!found) return fail(404, "This screening no longer exists.", "not_found");
   const assignee = found.task?.mentor ? matchMentor(found.task.mentor, await listRoster()) : null;
   if (!canSee(user, assignee)) return fail(404, "This screening isn't one of yours.", "not_found");
-  return NextResponse.json(await jobShortlist(found.job), { headers: { "Cache-Control": "no-store" } });
+  return NextResponse.json(await jobShortlist(found.job), { headers: NO_STORE_HEADERS });
 });

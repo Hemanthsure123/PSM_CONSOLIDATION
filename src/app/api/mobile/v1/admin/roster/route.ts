@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { devicesByUser, type RosterDevice } from "@/lib/mobile/device-health";
 import { fail, readJson, withUser } from "@/lib/mobile/http";
+import { cachedJson } from "@/lib/mobile/http-cache";
 import { syncMentorDropdown } from "@/lib/mobile/mentor-dropdown";
 import { listRoster, replaceRoster, type RosterInput } from "@/lib/mobile/roster";
 
@@ -8,7 +9,8 @@ import { listRoster, replaceRoster, type RosterInput } from "@/lib/mobile/roster
  * GET /admin/roster: the team (admins). PUT: replace it — add people, make admins/leads, deactivate.
  * Also refreshes the control sheet's Mentor dropdown to the active names.
  * 1.11.0: each person carries `devices` (their signed-in phones and notification health; [] when
- * none). A failure reading the devices answers the roster with empty lists.
+ * none). A failure reading the devices answers the roster with empty lists. GET is ETag-aware:
+ * unchanged → 304.
  */
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -31,9 +33,9 @@ const loadDevices = () =>
   });
 
 export const GET = withUser(
-  async () => {
+  async (req) => {
     const [roster, devices] = await Promise.all([listRoster(), loadDevices()]);
-    return NextResponse.json({ users: roster.map((u) => view(u, devices)) });
+    return cachedJson(req, { users: roster.map((u) => view(u, devices)) });
   },
   { admin: true },
 );

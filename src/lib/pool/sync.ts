@@ -4,6 +4,7 @@ import type { PoolClient } from "pg";
 import { getSheets, withSheetsRetry } from "@/lib/sheets";
 import { query, transaction } from "@/lib/db/client";
 import { parsePool, parseResumeReference, type Table } from "@/lib/pool/parse";
+import { forgetPoolSummary } from "@/lib/pool/queries";
 import { poolSource } from "@/lib/pool/sources";
 import { RULES_VERSION, bestTr2, standingOf } from "@/lib/pool/standing";
 import type { AcademyRecord, Edge1Record, Edge2Record, ParseIssue, PoolRecord, Product, Standing, SyncResult } from "@/lib/pool/types";
@@ -342,6 +343,7 @@ export async function syncPool(product: Product, input: SyncInput, triggeredBy =
         )
       )[0].id,
     );
+    forgetPoolSummary(); // the dashboard shows the run as started
 
     const table = input.mode === "sheet" ? await readTab(source.spreadsheetId, source.tab) : input.table;
     // Edge 2.0's reference resume links live in the PII tab (by phone, then user id).
@@ -395,5 +397,7 @@ export async function syncPool(product: Product, input: SyncInput, triggeredBy =
       await query("update placement.sync_runs set status = 'failed', finished_at = now(), error = $2 where id = $1", [runId, message]).catch(() => {});
     }
     return { ...base, runId, error: message, ms: Date.now() - t0 };
+  } finally {
+    forgetPoolSummary(); // new counts, the run's result
   }
 }

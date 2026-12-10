@@ -182,22 +182,22 @@ export async function replaceRoster(entries: RosterInput[], by: RosterUser): Pro
   const stored = new Map((await listRoster()).map((u) => [u.email, u.signInEmails ?? []]));
   const logins = cleanSignInEmails(clean.map((e) => ({ email: e.email, signInEmails: e.keepLogins ? stored.get(e.email) ?? [] : e.signInEmails })));
 
+  // One statement per step for the whole team (not one per person): up to 200 people in one request.
   await transaction(async (tx) => {
-    for (const e of clean) {
-      await tx.query(
-        `insert into app.users (email, name, aliases, role, active, created_by)
-         values ($1, $2, $3, $4, $5, $6)
-         on conflict (email) do update set name = excluded.name, aliases = excluded.aliases, role = excluded.role,
-           active = excluded.active, updated_at = now()`,
-        [e.email, e.name, e.aliases, e.role, e.active, by.email],
-      );
-    }
+    await tx.query(
+      `insert into app.users (email, name, aliases, role, active, created_by)
+       select x.email, x.name, array(select jsonb_array_elements_text(x.aliases)), x.role, x.active, $2
+         from jsonb_to_recordset($1::jsonb) as x(email text, name text, aliases jsonb, role text, active boolean)
+       on conflict (email) do update set name = excluded.name, aliases = excluded.aliases, role = excluded.role,
+         active = excluded.active, updated_at = now()`,
+      [JSON.stringify(clean.map((e) => ({ email: e.email, name: e.name, aliases: e.aliases, role: e.role, active: e.active }))), by.email],
+    );
     await tx.query("update app.users set active = false, updated_at = now() where not (email = any($1::text[]))", [clean.map((e) => e.email)]);
     // Leads are set after everyone exists (a lead may be added in the same request).
-    for (const e of clean) {
-      const lead = e.lead && clean.some((x) => x.email === e.lead) ? e.lead : null;
-      await tx.query("update app.users set lead_email = $2 where email = $1", [e.email, lead]);
-    }
+    await tx.query("update app.users u set lead_email = x.lead from unnest($1::text[], $2::text[]) as x(email, lead) where u.email = x.email", [
+      clean.map((e) => e.email),
+      clean.map((e) => (e.lead && clean.some((x) => x.email === e.lead) ? e.lead : null)),
+    ]);
     // Linked sign-in accounts: replaced for everyone in the request (a removed link signs out at once).
     const listed = clean.map((e) => e.email);
     const keep = clean.flatMap((e) => logins.get(e.email) ?? []);
@@ -205,10 +205,13 @@ export async function replaceRoster(entries: RosterInput[], by: RosterUser): Pro
       "delete from app.user_logins where (user_email = any($1::text[]) or login_email = any($2::text[])) returning login_email",
       [listed, keep],
     );
-    for (const e of clean) {
-      for (const l of logins.get(e.email) ?? []) {
-        await tx.query("insert into app.user_logins (login_email, user_email, created_by) values ($1, $2, $3)", [l, e.email, by.email]);
-      }
+    const pairs = clean.flatMap((e) => (logins.get(e.email) ?? []).map((l) => [l, e.email] as const));
+    if (pairs.length) {
+      await tx.query("insert into app.user_logins (login_email, user_email, created_by) select l, u, $3 from unnest($1::text[], $2::text[]) as x(l, u)", [
+        pairs.map((p) => p[0]),
+        pairs.map((p) => p[1]),
+        by.email,
+      ]);
     }
     const unlinked = dropped.rows.map((r) => r.login_email).filter((l) => !keep.includes(l));
     if (unlinked.length) {

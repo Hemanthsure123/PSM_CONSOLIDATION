@@ -13,8 +13,8 @@ import { listRoster, matchMentor, type RosterUser } from "@/lib/mobile/roster";
  * key, so all of its drives share it) and who was invited by whom. The app sends the link to each
  * ticked candidate through wa.me and records it here. The server never joins or messages the group.
  *
- * Candidates: everyone who applied (company sheet applications tab, internal sheets, HubSpot) —
- * pre-ticked until invited — then those shared with the company, then those suggested for it.
+ * Candidates: everyone who applied (1.20.0: HubSpot's applications only, on the company's job deals or
+ * job ids) — pre-ticked until invited — then those shared with the company, then those suggested for it.
  */
 
 export const INVITE_LINK_RE = /^https:\/\/chat\.whatsapp\.com\/[A-Za-z0-9]{10,40}$/;
@@ -77,7 +77,7 @@ export async function groupView(user: RosterUser, companyId: string): Promise<Wh
   const { c, key } = await load(companyId);
   const jobIds = [...new Set(c.requirements.map((r) => r.jobId.toLowerCase()).filter((j) => j.length >= 8))];
   const reqKeys = c.requirements.map((r) => r.key);
-  const [groupRows, members, apps, hs, sugg, roster] = await Promise.all([
+  const [groupRows, members, hs, sugg, roster] = await Promise.all([
     query<{
       name: string;
       invite_link: string;
@@ -92,12 +92,12 @@ export async function groupView(user: RosterUser, companyId: string): Promise<Wh
       at: Date;
     }>("select uid, state, by_email, at from app.company_group_members where company_key = $1", [key]),
     query<{ uid: string; at: Date | null }>(
-      "select uid, max(applied_at) as at from app.job_applications where lower(job_id) = any($1::text[]) and removed_at is null group by uid",
-      [jobIds],
-    ),
-    query<{ uid: string; at: Date | null }>(
-      "select uid, max(applied_at) as at from app.hubspot_applications where uid is not null and lower(job_id) = any($1::text[]) group by uid",
-      [jobIds],
+      `select uid, max(applied_at) as at from app.hubspot_applications
+        where uid is not null
+          and (lower(job_id) = any($1::text[])
+               or job_deal_id in (select r.hubspot_deal_id from app.crp_requirements r where r.key = any($2::text[]) and r.hubspot_deal_id is not null))
+        group by uid`,
+      [jobIds, reqKeys],
     ),
     query<{ uid: string }>("select distinct uid from app.suggestions where requirement_key = any($1::text[]) and status in ('new', 'asked', 'applied')", [
       reqKeys,
@@ -105,11 +105,7 @@ export async function groupView(user: RosterUser, companyId: string): Promise<Wh
     listRoster(),
   ]);
   const appliedAt = new Map<string, Date | null>();
-  for (const a of [...apps, ...hs]) {
-    const cur = appliedAt.get(a.uid);
-    if (!appliedAt.has(a.uid) || (a.at && (!cur || a.at > cur))) appliedAt.set(a.uid, a.at);
-  }
-  for (const x of c.candidates) if (x.kind === "applied" && !appliedAt.has(x.uid)) appliedAt.set(x.uid, x.sharedOn ? new Date(x.sharedOn) : null);
+  for (const a of hs) appliedAt.set(a.uid, a.at);
   const shared = new Map(c.candidates.filter((x) => x.kind !== "applied").map((x) => [x.uid, x]));
   const suggested = new Set(sugg.map((s) => s.uid));
   const uids = [...new Set([...appliedAt.keys(), ...shared.keys(), ...suggested])];

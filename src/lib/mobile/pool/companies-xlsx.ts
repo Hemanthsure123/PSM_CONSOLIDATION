@@ -149,7 +149,7 @@ export async function companiesWorkbook(
     ],
     ["Check", "Shown when the master and the company sheet disagree, or the master's total isn't assessed + non-assessed. Fix the master if it is behind."],
     ["Non-assessed academy", "Only the master knows this number: the app has no list of non-assessed Academy students to check it against."],
-    ["Academy outcome in company sheet", "Each Academy assessed candidate's status in the company sheet: the latest decisive round (rejected, selected, cleared…), with the requirement's master status (closed / on hold) applied."],
+    ["Academy outcome in company sheet", "Each Academy assessed candidate's status in the company sheet: the latest decisive round (rejected, selected, cleared…), with the requirement's master status (closed / on hold) applied. \"Applied only\": applied in HubSpot, with no round in the company sheet yet."],
     ["Company progress (Academy)", "In progress: an Academy candidate is in process or awaiting a result. Waiting for update: shared, nothing filled in yet. On hold. Done: the requirement closed, or every Academy candidate finished."],
     ["JD link", "The master's JD column when it holds a link, else the HubSpot deal's JD link."],
     ["Nurturing remarks (HubSpot, when no JD link)", "The HubSpot deal's \"Nurturing Team Remarks\", only when there is no JD link. The deal is the master's Hubspot link."],
