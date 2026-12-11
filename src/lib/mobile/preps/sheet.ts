@@ -102,7 +102,7 @@ export async function readPrepSnapshot(fresh = false): Promise<PrepSnapshot> {
     if (!rows.length) throw new UserError(503, `The "${tab}" tab is empty.`, "sheets_unavailable");
     let columns: PrepColumns;
     try {
-      columns = findPrepColumns(rows[0]);
+      columns = findPrepColumns(rows[0], rows);
       columns = { ...columns, product: productColumnByValues(rows, columns) };
     } catch (err) {
       // The source moved or its header broke: look the source up again next time.

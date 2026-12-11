@@ -69,8 +69,60 @@ export function productColumnByValues(rows: unknown[][], cols: PrepColumns): num
   return 0;
 }
 
-/** Header row 1 → 1-based column numbers (0 = the tab has no such column). */
-export function findPrepColumns(header: unknown[]): PrepColumns {
+/** A header the finder knows (any column below), so a renamed column never claims it by its values. */
+const KNOWN_HEADER =
+  /^(product|date of entry|interview date|interview tim|job ?id$|company name$|candidate name$|candidate mobile|mobile|candidate resume|resume|round category$|round$|interview process$|candidate'?s? status$|prep |remarks$|hubspot|meeting link|drill ?down link|completion date|transcript)|interview mode$|recording/;
+
+/** Columns whose header is blank or unknown ("F", "za" after a stray edit), 1-based, in A..Z. */
+function unnamedColumns(header: unknown[], cols: Partial<PrepColumns>): number[] {
+  const taken = new Set(Object.values(cols).filter((c): c is number => (c ?? 0) > 0));
+  const out: number[] = [];
+  for (let c = 1; c <= LAST_COLUMN; c++) if (!taken.has(c) && !KNOWN_HEADER.test(squeeze(header[c - 1]))) out.push(c);
+  return out;
+}
+
+/** The filled cells of column [c] (1-based) in the first rows below the header. */
+const filledCells = (rows: unknown[][], c: number) =>
+  rows.slice(1, 1500).map((r) => (r ?? [])[c - 1]).filter((v) => v !== undefined && v !== null && String(v).trim() !== "");
+
+/**
+ * The Interview Date column when its header was overwritten (it read "F" on 2026-12-11, after a
+ * "PC" column was inserted before it): the unnamed column, left of Company Name, whose filled cells
+ * are mostly dates — the one nearest Interview Timings (Date of entry is the other date column).
+ * Read-only; 0 when none fits.
+ */
+export function interviewDateColumnByValues(header: unknown[], rows: unknown[][], cols: Omit<PrepColumns, "interviewDate"> & { interviewDate?: number }): number {
+  if (cols.interviewDate) return cols.interviewDate;
+  const limit = cols.company || LAST_COLUMN + 1;
+  const fits = unnamedColumns(header, cols)
+    .filter((c) => c < limit)
+    .filter((c) => {
+      const vals = filledCells(rows, c);
+      return vals.length >= 10 && vals.filter((v) => parseDay(v, 2026) !== null).length / vals.length >= 0.8;
+    });
+  if (!fits.length) return 0;
+  const anchor = cols.interviewTime || limit;
+  return fits.reduce((best, c) => (Math.abs(c - anchor) < Math.abs(best - anchor) ? c : best));
+}
+
+/**
+ * The Interview Process column when its header was overwritten (it read "za" on 2026-12-11): the
+ * unnamed column whose filled cells are mostly round lists ("TR1, TR2, HR"). Read-only; 0 when none fits.
+ */
+export function processColumnByValues(header: unknown[], rows: unknown[][], cols: PrepColumns): number {
+  if (cols.process) return cols.process;
+  for (const c of unnamedColumns(header, cols)) {
+    const vals = filledCells(rows, c).map((v) => String(v));
+    if (vals.length >= 10 && vals.filter((v) => /,|→|->/.test(v) && processSteps(v).length >= 2).length / vals.length >= 0.6) return c;
+  }
+  return 0;
+}
+
+/**
+ * Header row 1 → 1-based column numbers (0 = the tab has no such column). With the data [rows],
+ * a required column whose header was typed over is found by its values instead (read-only).
+ */
+export function findPrepColumns(header: unknown[], rows?: unknown[][]): PrepColumns {
   const head = header.slice(0, LAST_COLUMN).map(squeeze);
   const find = (re: RegExp) => head.findIndex((h) => re.test(h)) + 1;
   const cols: PrepColumns = {
@@ -100,6 +152,10 @@ export function findPrepColumns(header: unknown[]): PrepColumns {
     drilldown: find(/^drill ?down link/),
     completion: find(/^completion date/),
   };
+  if (rows) {
+    cols.interviewDate = interviewDateColumnByValues(header, rows, cols);
+    cols.process = processColumnByValues(header, rows, cols);
+  }
   const missing = (["company", "candidate", "mobile", "interviewDate", "prepBy"] as const).filter((k) => !cols[k]);
   if (missing.length) throw new Error(`The drill-down tab is missing these columns: ${missing.join(", ")}.`);
   return cols;

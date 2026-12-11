@@ -154,6 +154,32 @@ test("columns by header; rows to preps; stable keys across moves; duplicates kep
   assert.equal(a[0].drilldownUrl.startsWith("https://"), true);
 });
 
+test("overwritten headers (2026-12-11: PC inserted, Interview Date → F, Interview Process → za) are found by values", () => {
+  const broken = [...header.slice(0, 2), "PC", "F", ...header.slice(3)];
+  broken[broken.indexOf("Interview Process")] = "za";
+  const rows = [
+    broken,
+    ...Array.from({ length: 12 }, (_, i) => {
+      const r = row({ 2: 46333 + (i % 3) });
+      r.splice(2, 0, i % 2 ? "Asha" : "Vikram");
+      return r;
+    }),
+  ];
+  assert.throws(() => findPrepColumns(broken), /missing these columns: interviewDate/, "header alone still refuses");
+  const cols = findPrepColumns(broken, rows);
+  assert.equal(cols.entryDate, 2);
+  assert.equal(cols.interviewDate, 4, "the date column next to Interview Timings, not PC or Date of entry");
+  assert.equal(cols.interviewTime, 5);
+  assert.equal(cols.process, 12);
+  const [p] = rowsToPreps(rows, cols, 2026);
+  assert.equal(p.interviewDay, "2026-11-07");
+  assert.deepEqual(p.process, ["TR1", "TR2"]);
+  // A named column is never replaced; no date-like column → still refused.
+  assert.equal(findPrepColumns(header, rows).interviewDate, 3);
+  const noDates = rows.map((r, i) => (i ? r.map((v, c) => (c === 3 ? "tbd" : v)) : r));
+  assert.throws(() => findPrepColumns(broken, noDates), /interviewDate/);
+});
+
 test("drag-filled years: entry never in a later year, interview typo follows the entry", () => {
   const cols = findPrepColumns(header);
   const [p] = rowsToPreps([header, row({ 1: "Jan 27 , 2027", 2: "Jan 27th , 2027" })], cols, 2026);
