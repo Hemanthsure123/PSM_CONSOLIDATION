@@ -1,0 +1,942 @@
+import "server-only";
+import { createHash, randomUUID } from "node:crypto";
+import { emptyTally, withLlmContext, type UsageTally } from "@/lib/llm/context";
+import { istDay } from "@/lib/llm/usage";
+import { embedQueryText, geminiEmbed } from "@/lib/gemini-keys";
+import { freshenSchedule, getDataContext, sourcesOf, versionOf, type DataContext, type SourceAge } from "./context";
+import { chartFor } from "./chart";
+import { wholeList } from "./answer";
+import { AnswerGate } from "./gate";
+import { compileQuery, DslError, type Filter, type QuerySpec } from "./dsl";
+import { guardSql } from "./sql-guard";
+import { runBatch, runEach, type BatchItem, type BatchResult } from "./executor";
+import { normalize, resolve, resolveCompanyName, resolvePersonName, type PersonRef, type Resolution } from "./resolver";
+import { plan as runPlanner, plannerSystem, type Intent, type Plan, type PlanCall } from "./planner";
+import { CHITCHAT_REPLY, DOCUMENT_WORDS, fastPath } from "./router";
+import { COMPANY_FOCUS, companyQueries, INTERVIEW_FOCUS, interviewQueries, overviewQueries, summaryQueries, undatedQuery, type InterviewFocus, PERSON_FOCUS, personQueries, placementQueries, type CompanyFocus, type PersonFocus, type ToolQuery } from "./tools";
+import { searchSql, WORDS_COLUMN } from "./search";
+import { keyFacts, missingFacts, topLine } from "./key-facts";
+import { blankGroupLast, columnsOf, countsOf, cutByLimit, publicBlock, totalsOf, type EvidenceBlock, type PublicEvidence, isGroups, safeLead } from "./evidence";
+import { ANSWER_SYSTEM, streamAnswer } from "./answer";
+import { overviewPlan, resumePlan, vaguePlan } from "./intents";
+import { asAsked, bestForRole, inProcess, noProfileSent, withPeople, rolesNotOpenings, roundsAsked } from "./as-asked";
+import { isWeakBackup } from "./fallback";
+import { verifyAnswer, type Verification } from "./verify";
+import { addChatSpend, cacheGet, cacheKey, cachePut, chatKeyPreference, planGet, planPut, recordTrace, type Trace } from "./stats";
+import { ENTITY_BY_NAME, type EntityName } from "./semantic-model";
+
+/**
+ * "Ask the pool" — the engine. Transport-agnostic: ask() yields ChatEvents that the CLI prints and
+ * the /api/chat route streams as SSE.
+ *
+ *   context (memory) → resolve names (memory) → fast path | planner (1 LLM call, 1 repair)
+ *   → compile (DSL / guarded SQL / fixed tools) → ONE read-only round trip, one snapshot
+ *   → evidence [E1…] (tables go to the UI before any model text) → streamed answer (1 LLM call)
+ *   → each sentence checked before it is shown (gate.ts) → done (trace, cost, follow-up state)
+ *
+ * Answers are cached per data version, so a repeat is instant and never stale.
+ */
+
+export interface ChatState {
+  people: PersonRef[];
+  companies: string[];
+  /** People named in the previous answer ("which of them have used Docker?"). */
+  listed?: PersonRef[];
+  /** Companies the previous answer was about ("what are those companies?", 2026-12-14). */
+  listedCompanies?: string[];
+}
+
+export interface ChatInput {
+  question: string;
+  history?: Array<{ q: string; a: string }>;
+  state?: ChatState;
+  signal?: AbortSignal;
+  /** Skip the answer and plan caches (eval runs measure the real path). */
+  noCache?: boolean;
+  /** Skip only the answer cache (measures a repeat question after a data refresh: plan cache on). */
+  noAnswerCache?: boolean;
+}
+
+export interface PlanSummary {
+  intent: Intent;
+  fastPath: boolean;
+  standalone?: string;
+  calls: Array<{ id: string; tool: string; title: string; describe: string }>;
+  warnings: string[];
+}
+
+export type ChatEvent =
+  | { type: "status"; text: string }
+  | { type: "plan"; plan: PlanSummary }
+  | { type: "evidence"; blocks: PublicEvidence[] }
+  | { type: "clarify"; question: string; options: string[] }
+  | { type: "token"; text: string }
+  /** Replaces the text shown so far (kept for clients; since gate.ts checks before showing, the engine no longer sends it). */
+  | { type: "replace"; text: string; problems?: string[] }
+  | { type: "verification"; verification: Verification }
+  | {
+      type: "done";
+      id: string;
+      cached: boolean;
+      dataVersion: string;
+      state: ChatState;
+      /** Where the answer's data comes from and when each source was last read. */
+      sources?: SourceAge[];
+      trace: { ms: Record<string, number>; costUsd: number; model?: string; calls: number; rows: number };
+    }
+  | { type: "error"; message: string };
+
+/** Changes when the rules the models follow change: a plan or an answer made under older rules is never reused. */
+const RULES_VERSION = createHash("sha1").update(plannerSystem({ enums: {}, counts: {} as never })).update(ANSWER_SYSTEM).digest("hex").slice(0, 10);
+
+const MAX_QUESTION = 1200;
+/**
+ * "What are those companies?" right after an answer about several companies: where we stand with each of them (2026-12-13: it
+ * answered about Calix alone). Pure.
+ */
+export function thoseCompanies(question: string, state?: ChatState): Plan | null {
+  const list = state?.listedCompanies ?? [];
+  if (list.length < 2 || !/^\W*(?:(?:what|which|who)\s+(?:are|were|r|is)|list|name|show(?: me)?)\s+(?:all\s+)?(?:th(?:o+|e+)s+e?|the|them|that)\s+compan\w*\W*$/i.test(question.trim())) return null;
+  const active = { field: "status", op: "in" as const, values: ["in_process", "awaiting"] };
+  return {
+    intent: "list",
+    standalone: `Where do we stand with ${list.join(", ")}?`,
+    calls: [
+      { tool: "query", title: "Those companies: where our people stand", entity: "shares", measures: [{ fn: "count_distinct", field: "uid", as: "people_in_company_rounds", where: [active] }, { fn: "count", as: "profiles_sent" }, { fn: "count", as: "selected", where: [{ field: "status", op: "eq", value: "selected" }] }, { fn: "count", as: "rejected", where: [{ field: "status", op: "eq", value: "rejected" }] }], group_by: ["company"], filters: [{ field: "company", op: "in", values: list }], order_by: [{ by: "people_in_company_rounds", dir: "desc" }], limit: 30 } as PlanCall,
+    ],
+  };
+}
+
+const MANY_COMPANIES = /\b(?:those|these|the|them|which|what)\s+(?:\w+\s+)?compan(?:y|ies|iess?)\b|\bcompan(?:ies|iess?)\b/i;
+const PRONOUN = /\b(he|she|they|him|her|them|his|hers|their|theirs|this (person|candidate|student|company)|that (person|candidate|student|company)|same (person|company)|it|its)\b/i;
+
+const NOT_IN_DATA_REPLY =
+  "That isn't recorded in the data I can read. I can answer from: the Academy assessed pool (people, tracks, mentors, eligibility, resumes, internal marks), the companies we sent them to, company interviews and results, HubSpot applications, our shortlisting reviews, company requirements and mentor activity. Academy people who are not assessed, GitHub code and interview recordings are not included.";
+
+function todayIst(): string {
+  const d = new Date(Date.now() + 330 * 60_000);
+  return `${istDay()} (${d.toLocaleDateString("en-US", { weekday: "long", timeZone: "UTC" })})`;
+}
+
+/** Follow-ups ("what about their TR-2?") reuse the people / companies of the previous answer. */
+function withFollowUp(r: Resolution, question: string, state?: ChatState): Resolution {
+  if (!state || !PRONOUN.test(question)) return r;
+  const out = { ...r };
+  if (!r.people.length && !r.ambiguousPeople.length && state.people.length === 1) {
+    out.people = [{ ...state.people[0], score: 1, matched: ["(from the previous answer)"] }];
+  }
+  // "those companies" are the companies of the last answer, not the one company talked about before
+  if (!r.companies.length && state.companies.length === 1 && !out.people.length && !(state.listedCompanies?.length && MANY_COMPANIES.test(question))) out.companies = [...state.companies];
+  return out;
+}
+
+/**
+ * Mentor / team names ("Gaurav", "Rakesh") also appear as tokens of candidates' names. A match made ONLY on a
+ * team member's name is the team member (filter mentor / actor), not a candidate.
+ */
+function withoutTeamNames(r: Resolution, ctx: DataContext): Resolution {
+  const team = new Set(
+    [...(ctx.enums["people.mentor"] ?? []), ...(ctx.enums["events.actor"] ?? [])].flatMap(([v]) => normalize(v).split(" ")).filter((t) => t.length > 2),
+  );
+  if (!team.size) return r;
+  const keep = (m: { matched: string[] }) => !m.matched.length || !m.matched.every((t) => team.has(normalize(t)));
+  return { ...r, people: r.people.filter(keep), ambiguousPeople: r.ambiguousPeople.filter(keep) };
+}
+
+interface Compiled {
+  items: Array<BatchItem & { tool: EvidenceBlock["tool"]; title: string; describe: string; columns: string[]; additive: string[]; fromPlanner: boolean; noChart?: boolean; optional?: boolean }>;
+  errors: string[];
+  clarify?: { question: string; options: string[] };
+  notes: EvidenceBlock[];
+  people: PersonRef[];
+  companies: string[];
+  /** Companies whose full context (company tool) is already in the evidence. */
+  companyTool: string[];
+}
+
+const enumCache = new WeakMap<DataContext, Record<string, string[]>>();
+/** entity.field → its real values (for the DSL's label check). */
+function enumValues(ctx: DataContext): Record<string, string[]> {
+  let v = enumCache.get(ctx);
+  if (!v) {
+    v = Object.fromEntries(Object.entries(ctx.enums).map(([k, list]) => [k, list.map(([x]) => x)]));
+    enumCache.set(ctx, v);
+  }
+  return v;
+}
+
+const dayOf = (v: unknown) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v ?? "")) ? String(v) : undefined);
+
+/** The mentor a call names, as spelled in the data. */
+function mentorOf(call: PlanCall, ctx: DataContext): string | undefined {
+  const who = String(call.mentor ?? "").trim().toLowerCase();
+  return who ? enumValues(ctx)["people.mentor"]?.find((m) => m.toLowerCase() === who || m.toLowerCase().startsWith(`${who} `)) : undefined;
+}
+
+type AnyFilter = { field?: string; op?: string; value?: unknown; values?: unknown[]; sub_filters?: AnyFilter[] };
+
+/**
+ * Company names the planner wrote are snapped to the real company ("claix" → Calix, "neurofin ai" → Neurofin AI
+ * Technologies) in every filter, sub-filter and measure filter, so a typo or a short form never returns "no data".
+ * Returns the companies a call is about (eq / in filters), for the automatic company context.
+ */
+function snapCompanies(call: PlanCall, ctx: DataContext): string[] {
+  const named: string[] = [];
+  const fix = (f: AnyFilter) => {
+    if (!f || typeof f !== "object") return;
+    if (Array.isArray(f.sub_filters)) f.sub_filters.forEach(fix);
+    if (f.field !== "company") return;
+    const snap = (v: unknown) => {
+      const raw = String(v ?? "").trim();
+      const hit = raw ? resolveCompanyName(ctx.index, raw) : undefined;
+      return hit ?? raw;
+    };
+    if (f.op === "contains" || f.op === "starts_with") {
+      const hit = resolveCompanyName(ctx.index, String(f.value ?? ""));
+      if (hit) {
+        f.op = "eq";
+        f.value = hit;
+      }
+    }
+    if (f.value != null && f.op !== "is_null" && f.op !== "not_null") f.value = snap(f.value);
+    if (Array.isArray(f.values)) f.values = f.values.map(snap);
+    if (f.op === "eq" && f.value) named.push(String(f.value));
+    if (f.op === "in" && Array.isArray(f.values) && f.values.length === 1) named.push(String(f.values[0]));
+  };
+  ((call.filters ?? []) as AnyFilter[]).forEach(fix);
+  for (const m of (call.measures ?? []) as Array<{ where?: AnyFilter[] }>) (m.where ?? []).forEach(fix);
+  return named;
+}
+
+/** The query texts of a plan's search calls (embedded before compiling). */
+function searchQueries(p: Plan): string[] {
+  return Array.from(new Set(p.calls.filter((c) => c.tool === "search").map((c) => String(c.query ?? "").trim()).filter(Boolean)));
+}
+
+/** Embeds the search queries (paid key first). A failure only means keyword-only search. */
+async function embedSearches(p: Plan, early?: Promise<number[] | null>): Promise<Map<string, number[]>> {
+  const qs = searchQueries(p);
+  const out = new Map<string, number[]>();
+  if (!qs.length) return out;
+  const ready = early && qs.length === 1 ? await early : null;
+  if (ready) return out.set(qs[0], ready);
+  const vectors = await geminiEmbed(qs.map(embedQueryText), "chat").catch(() => null);
+  qs.forEach((q, i) => vectors?.[i] && out.set(q, vectors[i]));
+  return out;
+}
+
+/**
+ * "Interviews" are talks with the company. The table also holds the company's online tests and take-home assignments: unless the question is about
+ * those (or the plan names a round), they are left out, whatever the planner forgot.
+ */
+function onlyInterviews(call: PlanCall, question: string): void {
+  if (call.entity !== "interviews" || /\b(tests?|assessments?|assignments?|coding|oa)\b/i.test(question)) return;
+  const filters = (call.filters ?? []) as AnyFilter[];
+  if (filters.some((f) => f?.field === "round_type" || f?.field === "round") || call.group_by?.some((g) => g === "round_type")) return;
+  call.filters = [...filters, { field: "round_type", op: "eq", value: "interview" }] as PlanCall["filters"];
+}
+
+/** A list of interviews at one company, or of named people, also says where each person stands now: "what happened after that" ends with the hire. */
+export function withOutcome(call: PlanCall): void {
+  if (call.entity !== "interviews" || !call.select?.includes("name") || call.select.includes("share_status")) return;
+  const one = ((call.filters ?? []) as AnyFilter[]).some((f) => ["company", "uid", "name"].includes(f?.field ?? "") && ["eq", "in", "in_entity"].includes(f?.op ?? ""));
+  if (one) call.select = [...call.select, "share_status"];
+}
+
+/**
+ * Two definitions the planner may forget on company interviews:
+ *  - an interview that "happened" is one that was held (a no-show or a cancelled one was not);
+ *  - a clear / reject rate is out of the interviews WITH a result (2026-12-13: "31%" counted open and closed ones as not cleared; it is 41.5%).
+ */
+function interviewCounts(call: PlanCall, question: string): void {
+  if (call.entity !== "interviews" || !call.measures?.length) return;
+  // one person has many interviews: the number of people always comes along, so the answer never has to guess it
+  const counts = call.measures.filter((m) => m.fn === "count");
+  if (counts.length && counts.length <= 2 && !call.measures.some((m) => m.fn === "count_distinct") && !call.group_by?.some((g) => g === "uid" || g === "name"))
+    call.measures = [...call.measures, ...counts.map((m, i) => ({ fn: "count_distinct" as const, field: "uid", as: `different_people${counts.length > 1 ? `_${String(m.as ?? i + 1).replace(/^(number_of_)?interviews?_?/, "") || "in_all"}` : ""}`, ...(m.where ? { where: m.where } : {}) }))];
+  const filters = (call.filters ?? []) as AnyFilter[];
+  if (filters.some((f) => f?.field === "result") || call.group_by?.includes("result")) return;
+  const wheres = call.measures.map((m) => (m.where ?? []) as AnyFilter[]);
+  const decided = (w: AnyFilter[]) => w.some((f) => f?.field === "result" && f.op === "eq" && (f.value === "cleared" || f.value === "rejected"));
+  if (call.measures.some((m, i) => m.fn === "pct" && decided(wheres[i])) && wheres.every((w) => decided(w) || !w.some((f) => f?.field === "result"))) {
+    call.filters = [...filters.filter((f) => f?.field !== "held"), { field: "result", op: "in", values: ["cleared", "rejected"] }] as PlanCall["filters"];
+  } else if (!filters.some((f) => f?.field === "held") && wheres.every((w) => !w.some((f) => f?.field === "result" || f?.field === "held")) && !/\b(upcoming|schedul\w*|lined|planned|cancel\w*|no.?shows?|next|due|coming)\b/i.test(question)) {
+    call.filters = [...filters, { field: "held", op: "eq", value: "true" }] as PlanCall["filters"];
+  }
+}
+
+/**
+ * "How many applied to X" is every application to X: the stage "Applied" is only those still untouched (2026-12-13: 204 such
+ * applications were called "204 people applied"; it was 249 applications by 129 people). The number of people comes along too.
+ */
+export function applicationCounts(call: PlanCall, question: string): void {
+  if (call.entity !== "applications" || !call.measures?.length) return;
+  if (!/\b(still|only|just|stuck|wait\w*|pending|untouched|stage|status|moved?|no (update|response|reply))\b/i.test(question)) {
+    const untouched = (f: AnyFilter) => (f?.field === "stage" || f?.field === "stage_group") && f.op === "eq" && /^applied$/i.test(String(f.value ?? ""));
+    call.filters = ((call.filters ?? []) as AnyFilter[]).filter((f) => !untouched(f)) as PlanCall["filters"];
+    call.measures = call.measures.map((m) => (m.where?.length ? { ...m, where: (m.where as AnyFilter[]).filter((f) => !untouched(f)) as typeof m.where } : m));
+  }
+  const counts = call.measures.filter((m) => m.fn === "count");
+  if (counts.length === 1 && call.measures.length <= 2 && !call.group_by?.length && !call.measures.some((m) => m.fn === "count_distinct"))
+    call.measures = [...call.measures.map((m) => (m === counts[0] && /^(applied|people.*|count|applicants?)$/i.test(String(m.as ?? "")) ? { ...m, as: "applications" } : m)), { fn: "count_distinct", field: "uid", as: "different_people_who_applied", ...(counts[0].where?.length ? { where: counts[0].where } : {}) }];
+}
+
+/** The period a planner's interview query asks for, when it lies in the past or is running ("interview_month eq 2026-11"). */
+function pastPeriod(filters: AnyFilter[]): { from: string; to?: string; rest: AnyFilter[] } | null {
+  let from = "";
+  let to = "";
+  const dates = filters.filter((f) => f?.field === "interview_on" || f?.field === "interview_month");
+  for (const f of dates) {
+    const month = f.field === "interview_month";
+    const a = String(f.value ?? f.values?.[0] ?? "");
+    const b = String(f.values?.[1] ?? a);
+    if (!/^\d{4}-\d{2}/.test(a)) continue;
+    const end = (d: string) => (month || d.length === 7 ? new Date(Date.UTC(Number(d.slice(0, 4)), Number(d.slice(5, 7)), 0)).toISOString().slice(0, 10) : d);
+    const start = (d: string) => (d.length === 7 ? `${d}-01` : d);
+    if (["eq", "between", "gte", "gt", "in"].includes(f.op ?? "")) from = start(a);
+    if (["eq", "between"].includes(f.op ?? "")) to = end(b);
+    if (f.op === "lte" || f.op === "lt") to = end(a);
+  }
+  if (!from || from === to || from > istDay()) return null;
+  const rest = filters.filter((f) => f && !dates.includes(f) && f.field !== "round_type" && f.field !== "result");
+  // "upcoming" looks ahead: nothing can be missing from the past
+  if (filters.some((f) => f?.field === "result" && [f.value, ...(f.values ?? [])].some((v) => v === "upcoming" || v === "to_be_scheduled"))) return null;
+  return { from, to: to || undefined, rest };
+}
+
+/** Asked why interviews / TR1 go wrong: resume rejections and our own reasons for not sending a profile explain something else. */
+function interviewsAlone(p: Plan, question: string): Plan {
+  // "in which interview round do most get rejected" is about interviews: the resume stage is no round (2026-12-13: the answer was "resume screening")
+  const byStage = (c: PlanCall) => c.tool === "query" && c.entity === "shares" && !!c.group_by?.some((g) => g === "drop_stage" || g === "last_round");
+  if (/\binterview (rounds?|stages?)\b|\b(in|at|during) (the )?(company )?interviews?\b/i.test(question) && !/\b(resumes?|cvs?|profiles?|screening|tests?|assessments?|assignments?|before)\b/i.test(question) && p.calls.length && p.calls.every(byStage)) {
+    const of = (f: string) => p.calls[0].filters?.find((x) => x?.field === f && (x.op === "eq" || x.op === "gte"))?.value;
+    const [company, mentor, ctc] = [of("company"), of("mentor"), Number(of("ctc_min"))];
+    return { ...p, calls: [{ tool: "interviews", title: "Interview results by round", focus: "results", ...(company ? { company: String(company) } : {}), ...(mentor ? { mentor: String(mentor) } : {}), ...(ctc ? { ctc_min: ctc } : {}) } as PlanCall] };
+  }
+  if (!/\binterview|\btr ?-?\d\b|\btechnical round|\bhr round|\bmanagerial/i.test(question) || /\b(resume|profile|review|sent|send|shared)\b/i.test(question)) return p;
+  if (!p.calls.some((c) => c.tool === "interviews" && (c.focus === "why" || c.focus === "results"))) return p;
+  const calls = p.calls.filter((c) => !(c.tool === "query" && (c.entity === "reviews" || c.entity === "shares" || c.entity === "feedback")));
+  return calls.length === p.calls.length ? p : { ...p, calls };
+}
+
+/**
+ * "Who has RAG experience and has also organised college events" comes as two searches, and two top-20 lists rarely share a person
+ * (2026-12-14: "nobody has both", while 103 people do). Each search then only looks at people who have the other half's words too.
+ */
+export function otherHalf(p: Plan, call: PlanCall, question: string): string[] | undefined {
+  const searches = p.calls.filter((c) => c.tool === "search");
+  if (searches.length !== 2 || !searches.every((c) => c.keywords?.length && !c.people?.length) || searches[0].doc_type !== searches[1].doc_type) return undefined;
+  if (!/\b(?:and|also|both|as well as|along with|plus|with)\b/i.test(question) || /\b(?:or|either|versus|vs|compare|and (?:who|which|how many))\b/i.test(question)) return undefined;
+  return searches.find((c) => c !== call)?.keywords;
+}
+
+function compilePlan(p: Plan, ctx: DataContext, opts: { question?: string; companyContext?: string[]; vectors?: Map<string, number[]>; otherThan?: string; earlier?: string } = {}): Compiled {
+  if (opts.earlier !== undefined) {
+    const asked = asAsked(p, opts.question ?? "", opts.earlier);
+    if (asked.removed.length && process.env.CHAT_DEBUG) console.warn(`[chat] limits nobody asked for, taken out: ${asked.removed.join(" · ")}`);
+    p = bestForRole(asked.plan, opts.question ?? "", Array.from(new Set(opts.companyContext ?? [])));
+  }
+  p = interviewsAlone(p, opts.question ?? "");
+  const out: Compiled = { items: [], errors: [], notes: [], people: [], companies: [], companyTool: [] };
+  const add = (tool: EvidenceBlock["tool"], title: string, sql: string, entities: EntityName[], describe: string, columns: string[], fromPlanner: boolean, additive: string[] = [], countSql?: string, overallSql?: string) => {
+    const sources = entities.map((e) => ENTITY_BY_NAME[e].source).filter(Boolean);
+    out.items.push({ id: "", sql, countSql, overallSql, entities, tool, title, describe: sources.length ? `${describe} (${sources.join("; ")})` : describe, columns, additive, fromPlanner });
+  };
+  const addTool = (tool: EvidenceBlock["tool"], queries: ToolQuery[], prefix = "") => {
+    for (const q of queries) {
+      const c = compileQuery(q.spec);
+      add(tool, prefix + q.title, c.sql, c.entities, c.describe, c.columns, false, c.additive, c.countSql, c.overallSql);
+      if (q.noChart) out.items[out.items.length - 1].noChart = true;
+      if (q.optional) out.items[out.items.length - 1].optional = true;
+    }
+  };
+  p.calls.forEach((call: PlanCall, i) => {
+    const label = `call ${i + 1} (${call.tool})`;
+    try {
+      if (call.tool === "query") {
+        for (const c of snapCompanies(call, ctx)) if (!out.companies.includes(c)) out.companies.push(c);
+        roundsAsked(call, opts.question ?? "");
+        inProcess(call, opts.question ?? "");
+        rolesNotOpenings(call);
+        onlyInterviews(call, opts.question ?? "");
+        // "which OTHER roles have BA requirements" after Calix: Calix is left out by the query itself, not by the writer (2026-12-14)
+        if (opts.otherThan && /^(requirements|shares|job_matches|applications)$/.test(String(call.entity)) && !call.filters?.some((f) => f?.field === "company")) call.filters = [...(call.filters ?? []), { field: "company", op: "neq", value: opts.otherThan }];
+        // a role without its state (open / on hold / closed) misleads: "FirstClub has a BA role" when it closed long ago
+        if (call.entity === "requirements" && !call.measures?.length && !call.group_by?.length && call.select?.length && !call.select.includes("state")) call.select = [...call.select, "state"];
+        interviewCounts(call, opts.question ?? "");
+        withOutcome(call);
+        applicationCounts(call, opts.question ?? "");
+        withPeople(call);
+        noProfileSent(call);
+        const c = compileQuery(call as QuerySpec, enumValues(ctx));
+        add("query", call.title || c.describe, c.sql, c.entities, c.describe, c.columns, true, c.additive, c.countSql, c.overallSql);
+        const span = call.entity === "interviews" ? pastPeriod((call.filters ?? []) as AnyFilter[]) : null;
+        if (span) addTool("query", [undatedQuery(span.from, span.to, span.rest as Filter[])]);
+      } else if (call.tool === "sql") {
+        const g = guardSql(call.sql ?? "");
+        if (!g.ok) throw new DslError(g.error ?? "SQL refused");
+        add("sql", call.title || "Custom query", g.sql, g.entities, "custom read-only SQL (shown below)", [], true);
+      } else if (call.tool === "person") {
+        const name = String(call.name ?? "").trim();
+        let person = ctx.index.people.find((x) => x.uid === name);
+        if (!person) {
+          const r = resolvePersonName(ctx.index, name);
+          if (r.match) person = r.match;
+          else if (r.candidates.length > 1) {
+            out.clarify = { question: `More than one person matches "${name}". Which one do you mean?`, options: r.candidates.slice(0, 4).map((c) => c.name) };
+            return;
+          } else {
+            out.notes.push({ id: "", title: `Person "${name}"`, describe: "name lookup in the pool roster", sql: "", tool: "person", columns: ["result"], rows: [{ result: `No one named "${name}" is in the pool` }], total: 0, truncated: false });
+            return;
+          }
+        }
+        out.people.push(person);
+        addTool("person", personQueries(person.uid, PERSON_FOCUS.includes(call.focus as PersonFocus) ? (call.focus as PersonFocus) : "overview"), `${person.name}: `);
+      } else if (call.tool === "company") {
+        const raw = String(call.name ?? "").trim();
+        const company = resolveCompanyName(ctx.index, raw) ?? raw;
+        if (!company) throw new DslError("company tool needs a name");
+        if (!out.companies.includes(company)) out.companies.push(company);
+        out.companyTool.push(company);
+        addTool("company", companyQueries(company, COMPANY_FOCUS.includes(call.focus as CompanyFocus) ? (call.focus as CompanyFocus) : "overview"));
+      } else if (call.tool === "placement") {
+        addTool("placement", placementQueries(mentorOf(call, ctx)));
+      } else if (call.tool === "overview") {
+        addTool("overview", overviewQueries());
+      } else if (call.tool === "summary") {
+        const from = dayOf(call.from) ?? istDay();
+        addTool("summary", summaryQueries(from, dayOf(call.to) ?? from, mentorOf(call, ctx)));
+      } else if (call.tool === "interviews") {
+        const company = call.company ? (resolveCompanyName(ctx.index, String(call.company)) ?? String(call.company)) : undefined;
+        if (company) {
+          if (!out.companies.includes(company)) out.companies.push(company);
+          out.companyTool.push(company);
+        }
+        let focus = INTERVIEW_FOCUS.includes(call.focus as InterviewFocus) ? (call.focus as InterviewFocus) : "upcoming";
+        // "how many interviews did we do in October": counts of what was held, not the calendar
+        if (focus === "schedule" && /\bhow many\b|\bnumber of\b|\bcount\b/i.test(opts.question ?? "") && call.from !== call.to && (dayOf(call.to) ?? "9999") < istDay()) focus = "results";
+        addTool("interviews", interviewQueries(focus, { from: dayOf(call.from), to: dayOf(call.to), mentor: mentorOf(call, ctx), company, ctcMin: Number(call.ctc_min) > 0 ? Number(call.ctc_min) : undefined }));
+      } else if (call.tool === "search") {
+        const q = String(call.query ?? "").trim();
+        if (!q) throw new DslError("search needs a query");
+        const uids: string[] = [];
+        for (const who of call.people ?? []) {
+          const w = String(who).trim();
+          const hit = ctx.index.people.find((x) => x.uid === w) ?? resolvePersonName(ctx.index, w).match;
+          if (hit) {
+            uids.push(hit.uid);
+            if (!out.people.some((x) => x.uid === hit.uid)) out.people.push(hit);
+          }
+        }
+        if (call.people?.length && !uids.length) throw new DslError(`no one in the pool matches ${call.people.slice(0, 3).join(", ")}; search without "people" or use the exact uid`);
+        const company = call.company ? (resolveCompanyName(ctx.index, String(call.company)) ?? String(call.company)) : undefined;
+        const docType = ["resume", "rsa", "feedback"].includes(String(call.doc_type)) ? (call.doc_type as "resume" | "rsa" | "feedback") : undefined;
+        const also = uids.length ? undefined : otherHalf(p, call, opts.question ?? "");
+        const s = searchSql({ query: q, keywords: call.keywords, docType, uids, company, also, limit: also ? 30 : call.limit }, opts.vectors?.get(q) ?? null);
+        add("search", call.title || `Documents: ${q.slice(0, 40)}`, s.sql, s.entities, s.describe, s.columns, true);
+      } else {
+        throw new DslError(`unknown tool "${(call as { tool?: string }).tool}"`);
+      }
+    } catch (err) {
+      out.errors.push(`${label}: ${(err as Error).message}`);
+    }
+  });
+  // A question about ONE company that the planner answered with plain queries also gets what makes the number meaningful:
+  // a count gets that company's funnel; a "why" gets the whole explanation. A list stays a list.
+  const about = Array.from(new Set([...out.companies, ...(opts.companyContext ?? [])]));
+  const wantsWhy = p.intent === "analysis";
+  if (about.length === 1 && (wantsWhy || p.intent === "aggregate") && !out.companyTool.length && !out.people.length && !out.clarify && !p.calls.some((c) => c.tool === "search" || /^(interviews|requirements|job_matches|skill_match|documents)$/.test(String(c.entity ?? "")))) {
+    addTool("company", companyQueries(about[0], wantsWhy ? "why" : "funnel"));
+    out.companyTool.push(about[0]);
+  }
+  return out;
+}
+
+/** One question → a stream of events. Never throws; failures arrive as an "error" event. */
+export async function* ask(input: ChatInput): AsyncGenerator<ChatEvent> {
+  const queue: ChatEvent[] = [];
+  let wake: (() => void) | null = null;
+  let finished = false;
+  const push = (e: ChatEvent) => {
+    queue.push(e);
+    wake?.();
+  };
+  const tally = emptyTally();
+  const run = withLlmContext({ feature: "chat", automation: false, collector: tally }, () => pipeline(input, push, tally))
+    .catch((err) => push({ type: "error", message: friendly(err) }))
+    .finally(() => {
+      finished = true;
+      wake?.();
+    });
+  while (true) {
+    if (queue.length) {
+      yield queue.shift()!;
+      continue;
+    }
+    if (finished) break;
+    await new Promise<void>((r) => (wake = r));
+    wake = null;
+  }
+  await run;
+}
+
+/** The AI service is busy, or its stream broke off ("Failed to parse stream" when the connection is cut). */
+const isBusy = (err: unknown) => /every Gemini key|quota|unavailable|\b503\b|overloaded|parse stream|fetch failed|terminated|ECONNRESET|socket/i.test((err as Error)?.message ?? String(err));
+
+/** A busy AI service usually clears within seconds: one quiet second try before the person is told. */
+async function onceMore<T>(run: () => Promise<T>, signal?: AbortSignal, onWait?: () => void, mayRetry: () => boolean = () => true): Promise<T> {
+  try {
+    return await run();
+  } catch (err) {
+    if (!isBusy(err) || signal?.aborted || !mayRetry()) throw err;
+    if (process.env.CHAT_DEBUG) console.warn(`[chat] busy, second try: ${(err as Error)?.message?.slice(0, 400)}`);
+    onWait?.();
+    await new Promise((r) => setTimeout(r, 3000));
+    if (signal?.aborted) throw err;
+    return run();
+  }
+}
+
+function friendly(err: unknown): string {
+  const m = (err as Error)?.message ?? String(err);
+  if (/statement timeout|canceling statement/i.test(m)) return "The query took too long. Try a narrower question (a month, a company or a track).";
+  if (/every Gemini key|quota|unavailable/i.test(m)) return "The AI service is busy right now. Please try again in a minute.";
+  return `Something went wrong: ${m.slice(0, 200)}`;
+}
+
+async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: UsageTally): Promise<void> {
+  const t0 = Date.now();
+  const ms: Record<string, number> = {};
+  const mark = (k: string, since: number) => (ms[k] = Date.now() - since);
+  const id = randomUUID();
+  const question = String(input.question ?? "").replace(/\s+/g, " ").trim().slice(0, MAX_QUESTION);
+  const history = (input.history ?? []).slice(-6);
+  const trace: Trace = { id, at: new Date().toISOString(), intent: "?", fastPath: false, cached: false, ms, calls: 0, rows: 0, verified: null, unsupported: 0, costUsd: 0 };
+  const finish = (state: ChatState, dataVersion: string, extra: Partial<Trace> = {}, sources?: SourceAge[]) => {
+    ms.total = Date.now() - t0;
+    Object.assign(trace, extra, { costUsd: tally.inputCostUsd + tally.outputCostUsd });
+    addChatSpend(trace.costUsd);
+    recordTrace(trace);
+    push({ type: "done", id, cached: trace.cached, dataVersion, state, sources, trace: { ms, costUsd: trace.costUsd, model: trace.model, calls: trace.calls, rows: trace.rows } });
+  };
+  if (!question) {
+    push({ type: "error", message: "Please type a question." });
+    return;
+  }
+  push({ type: "status", text: "Reading the pool…" });
+
+  // 1. context + names (memory; the first load after a restart waits ~1 s)
+  let s = Date.now();
+  const ctx = await getDataContext();
+  mark("context", s);
+  s = Date.now();
+  const resolution = withFollowUp(withoutTeamNames(resolve(ctx.index, question), ctx), question, input.state);
+  mark("resolve", s);
+
+  // 2. cache
+  // the interview schedule is read live from the sheet: start now, wait for it only when the question uses interviews
+  const schedule = freshenSchedule(ctx);
+  const oldSchedule = Date.now() - ctx.scheduleAt > 3 * 60_000;
+  const key = cacheKey([normalize(question), history.slice(-2).map((h) => normalize(h.q)), input.state ?? null, versionOf(ctx), RULES_VERSION]);
+  if (!input.noCache && !input.noAnswerCache && !ctx.outdated) {
+    const hit = cacheGet(key) as ChatEvent[] | null;
+    const live = hit?.some((e) => e.type === "done" && e.sources?.some((x) => x.source === "interview schedule"));
+    if (hit && !(live && oldSchedule)) {
+      for (const e of hit) if (e.type !== "done") push(e);
+      trace.cached = true;
+      trace.intent = (hit.find((e) => e.type === "plan") as Extract<ChatEvent, { type: "plan" }> | undefined)?.plan.intent ?? "?";
+      const last = hit.find((e) => e.type === "done") as Extract<ChatEvent, { type: "done" }> | undefined;
+      const st = last?.state ?? { people: [], companies: [] };
+      ms.firstContent = Date.now() - t0;
+      finish(st, ctx.version, {}, last?.sources);
+      return;
+    }
+  }
+  const replay: ChatEvent[] = [];
+  const emit = (e: ChatEvent) => {
+    replay.push(e);
+    push(e);
+  };
+
+  // 3. plan: fast path or the planner (+1 repair)
+  const prefer = chatKeyPreference();
+  const resolvedForPlanner = {
+    people: resolution.people.map((p) => ({ uid: p.uid, name: p.name })),
+    ambiguous: resolution.ambiguousPeople.map((p) => ({ uid: p.uid, name: p.name })),
+    companies: resolution.companies,
+  };
+  s = Date.now();
+  // intents decided by code first (resume links, a manager's overview, questions that need one more word), then the fast path
+  const before = history[history.length - 1]?.q;
+  const asked0 = before ? { question: before, r: resolve(ctx.index, before) } : undefined;
+  let thePlan = vaguePlan(question, history.length > 0) ?? resumePlan(question, resolution, istDay(), ctx.index, asked0) ?? overviewPlan(question, resolution, istDay()) ?? fastPath(question, resolution) ?? thoseCompanies(question, input.state);
+  let raw = "";
+  let backupPlan = false;
+  trace.fastPath = !!thePlan;
+  // the plan depends on the words, the resolved names, today and the conversation — not on the data
+  const pKey = cacheKey(["plan", RULES_VERSION, normalize(question), resolvedForPlanner, istDay(), history.slice(-2).map((h) => normalize(h.q)), input.state ?? null]);
+  if (!thePlan && !input.noCache) {
+    const hit = planGet(pKey) as Plan | null;
+    if (hit) {
+      thePlan = structuredClone(hit);
+      trace.planCached = true;
+    }
+  }
+  // A self-contained question about what people have done: its embedding starts together with the planner, so the search
+  // doesn't wait for it (as accurate as embedding the planner's wording, see scripts/eval-chat-search.ts).
+  const early = !history.length && DOCUMENT_WORDS.test(question) ? geminiEmbed([embedQueryText(question)], "chat").then((v) => v?.[0] ?? null, () => null) : undefined;
+  if (!thePlan) {
+    push({ type: "status", text: "Planning the query…" });
+    const r = await onceMore(() => runPlanner(ctx, { question, todayIst: todayIst(), history, resolved: resolvedForPlanner, listed: input.state?.listed, listedCompanies: input.state?.listedCompanies }, prefer), input.signal);
+    thePlan = r.plan;
+    raw = r.raw;
+    backupPlan = !!r.backup;
+  }
+  mark("plan", s);
+  trace.intent = thePlan.intent;
+
+  const state: ChatState = { people: resolution.people.map(({ uid, name }) => ({ uid, name })), companies: [...resolution.companies] };
+
+  if (thePlan.intent === "chitchat" && !thePlan.calls.length) {
+    emit({ type: "plan", plan: { intent: "chitchat", fastPath: trace.fastPath, calls: [], warnings: [] } });
+    emit({ type: "token", text: CHITCHAT_REPLY });
+    ms.firstContent = Date.now() - t0;
+    cachePut(key, [...replay, { type: "done", id, cached: true, dataVersion: ctx.version, state: input.state ?? state, trace: { ms: {}, costUsd: 0, calls: 0, rows: 0 } }]);
+    finish(input.state ?? state, ctx.version);
+    return;
+  }
+  if ((thePlan.intent === "clarify" || (!thePlan.calls.length && thePlan.clarify?.options?.length)) && thePlan.clarify) {
+    const q = thePlan.clarify.question || "Could you say a bit more about what you mean?";
+    emit({ type: "plan", plan: { intent: "clarify", fastPath: trace.fastPath, calls: [], warnings: [] } });
+    emit({ type: "clarify", question: q, options: (thePlan.clarify.options ?? []).slice(0, 4) });
+    emit({ type: "token", text: q });
+    ms.firstContent = Date.now() - t0;
+    finish(input.state ?? state, ctx.version);
+    return;
+  }
+  if (thePlan.intent === "not_in_data" && !thePlan.calls.length) {
+    emit({ type: "plan", plan: { intent: "not_in_data", fastPath: false, calls: [], warnings: [] } });
+    emit({ type: "token", text: NOT_IN_DATA_REPLY });
+    ms.firstContent = Date.now() - t0;
+    cachePut(key, [...replay, { type: "done", id, cached: true, dataVersion: ctx.version, state: input.state ?? state, trace: { ms: {}, costUsd: 0, calls: 0, rows: 0 } }]);
+    finish(input.state ?? state, ctx.version);
+    return;
+  }
+
+  // 4. compile (one repair round on validation errors)
+  s = Date.now();
+  const companyContext = (p: Plan) => (["analysis", "aggregate", "list", "lookup"].includes(p.intent) ? resolution.companies.slice(0, 1).filter(() => resolution.companies.length === 1) : []);
+  const usesInterviews = (p: Plan) => p.calls.some((c) => c.tool === "interviews" || c.tool === "summary" || c.tool === "overview" || c.tool === "placement" || c.tool === "person" || c.tool === "company" || c.entity === "interviews" || /\binterviews\b/.test(c.sql ?? ""));
+  let vectors = await embedSearches(thePlan, early);
+  if (usesInterviews(thePlan)) await schedule;
+  const otherThan = /\bother\b/i.test(question) && !resolution.companies.length && input.state?.companies.length === 1 ? input.state.companies[0] : undefined;
+  // a ready-made plan (fast path) holds only what the question says; a model's plan is checked against it
+  const earlier = trace.fastPath ? undefined : history.slice(-2).map((h) => `${h.q}\n${h.a}`).join("\n");
+  let compiled = compilePlan(thePlan, ctx, { question, companyContext: companyContext(thePlan), vectors, otherThan, earlier });
+  const warnings: string[] = [];
+  if (compiled.errors.length && !trace.fastPath) {
+    const repairStart = Date.now();
+    if (process.env.CHAT_DEBUG) console.warn(`[chat] plan repaired: ${compiled.errors.join(" · ")}\n${raw}`);
+    push({ type: "status", text: "Fixing the query…" });
+    try {
+      const r = await runPlanner(ctx, { question, todayIst: todayIst(), history, resolved: resolvedForPlanner, listed: input.state?.listed, listedCompanies: input.state?.listedCompanies, repair: { previous: raw, errors: compiled.errors } }, prefer);
+      vectors = new Map([...vectors, ...(await embedSearches(r.plan))]);
+      const again = compilePlan(r.plan, ctx, { question, companyContext: companyContext(r.plan), vectors, otherThan, earlier });
+      if (again.items.length || again.clarify) {
+        thePlan = r.plan;
+        raw = r.raw;
+        compiled = again;
+      }
+    } catch {
+      /* keep the first plan's valid calls */
+    }
+    ms.repair = Date.now() - repairStart;
+  }
+  warnings.push(...compiled.errors);
+  mark("compile", s);
+
+  if (compiled.clarify) {
+    emit({ type: "plan", plan: { intent: "clarify", fastPath: trace.fastPath, calls: [], warnings } });
+    emit({ type: "clarify", question: compiled.clarify.question, options: compiled.clarify.options });
+    emit({ type: "token", text: compiled.clarify.question });
+    ms.firstContent = Date.now() - t0;
+    finish(input.state ?? state, ctx.version, { intent: "clarify" });
+    return;
+  }
+
+  const planOf = (): PlanSummary => ({
+    intent: thePlan!.intent,
+    fastPath: trace.fastPath,
+    standalone: thePlan!.standalone,
+    calls: ran.map((it) => ({ id: it.id, tool: it.tool, title: it.title, describe: it.describe })),
+    warnings,
+  });
+  const ran: Compiled["items"] = [];
+  const blocks: EvidenceBlock[] = [];
+  /** Runs compiled calls in one read-only round trip and appends their blocks (E1, E2, …). */
+  const run = async (c: Compiled): Promise<EvidenceBlock[]> => {
+    c.items.forEach((it, i) => (it.id = `E${blocks.length + i + 1}`));
+    c.notes.forEach((n, i) => (n.id = `E${blocks.length + c.items.length + i + 1}`));
+    let results: Record<string, BatchResult | { error: string }> = {};
+    if (c.items.length) {
+      try {
+        results = await runBatch(c.items);
+      } catch {
+        results = await runEach(c.items);
+      }
+    }
+    const fresh = c.items.map((it): EvidenceBlock => {
+      const r = results[it.id];
+      if (!r || "error" in r) {
+        return { id: it.id, title: it.title, describe: it.describe, sql: it.sql, tool: it.tool, columns: [], rows: [], total: 0, truncated: false, error: r && "error" in r ? r.error : "not run" };
+      }
+      // the search counts everyone with the exact words: said once, not in every row
+      const withWords = it.tool === "search" ? Number(r.rows[0]?.[WORDS_COLUMN]) || 0 : 0;
+      if (it.tool === "search") for (const row of r.rows) delete row[WORDS_COLUMN];
+      const b: EvidenceBlock = {
+        id: it.id,
+        title: it.title,
+        describe: withWords ? `${it.describe} In all, ${withWords} ${withWords === 1 ? "person has" : "people have"} at least one of these exact words in their documents.` : it.describe,
+        sql: it.sql,
+        tool: it.tool,
+        columns: columnsOf(r.rows, r.rows.length ? Object.keys(r.rows[0]) : it.columns),
+        rows: blankGroupLast(r.rows),
+        total: r.all?.n ?? r.rows.length,
+        people: r.all?.people ?? undefined,
+        truncated: r.truncated || (/ group by /.test(it.sql) && (r.all ? r.rows.length < r.all.n : r.rows.length > 1 && cutByLimit(it.sql, r.rows.length))),
+        totals: (r.rows.length > 1 && r.overall) || totalsOf(r.rows, it.additive, r.truncated || cutByLimit(it.sql, r.rows.length)),
+      };
+      b.counts = countsOf(b.rows, b.columns, b.total);
+      if (b.tool !== "person" && !it.noChart) b.chart = chartFor(b);
+      return b;
+    });
+    const keep = (id: string) => !c.items.find((it) => it.id === id)?.optional || fresh.find((b) => b.id === id)!.rows.length > 0;
+    ran.push(...c.items.filter((it) => keep(it.id)));
+    blocks.push(...fresh.filter((b) => keep(b.id)), ...c.notes);
+    return fresh;
+  };
+  if (compiled.people.length) state.people = compiled.people;
+  if (compiled.companies.length && !compiled.people.length) state.companies = compiled.companies;
+
+  // 5. one read-only round trip
+  push({ type: "status", text: "Looking at the data…" });
+  s = Date.now();
+  const first = await run(compiled);
+  mark("db", s);
+  if (!trace.fastPath && !trace.planCached && !backupPlan && !warnings.length && first.length && first.every((b) => !b.error)) planPut(pKey, thePlan);
+
+  // Nothing found about ONE company ("anyone in process for FirstClub?"): what we did with that company at all is the answer
+  // that matters ("we have not sent anyone yet; the role is open"), not a second guess at the query (2026-12-14).
+  const lone = compiled.companies.length === 1 && !compiled.companyTool.length && !compiled.people.length && !thePlan.calls.some((c) => c.entity === "resumes") ? compiled.companies[0] : "";
+  if (lone && first.length && first.every((b) => !b.rows.length) && !input.signal?.aborted) {
+    try {
+      const c = compilePlan({ intent: "lookup", calls: [{ tool: "company", title: lone, name: lone, focus: "overview" } as PlanCall] }, ctx, { question });
+      if (c.items.length) await run(c);
+    } catch {
+      /* the empty result stands */
+    }
+  }
+  // Nothing found at all: look once more, another way (a wrong spelling, the wrong period, the wrong place).
+  else if (!trace.fastPath && first.length && first.every((b) => !b.rows.length) && thePlan.calls.every((c) => c.tool === "query" || c.tool === "sql") && !input.signal?.aborted) {
+    push({ type: "status", text: "Nothing there. Looking another way…" });
+    const again0 = Date.now();
+    try {
+      const r = await runPlanner(ctx, { question, todayIst: todayIst(), history, resolved: resolvedForPlanner, listed: input.state?.listed, listedCompanies: input.state?.listedCompanies, empty: { previous: raw || JSON.stringify({ calls: thePlan.calls }) } }, prefer);
+      if (usesInterviews(r.plan)) await schedule;
+      const c = compilePlan(r.plan, ctx, { question, vectors: await embedSearches(r.plan), earlier });
+      const before = new Set(ran.map((it) => it.sql));
+      c.items = c.items.filter((it) => !before.has(it.sql));
+      if (c.items.length && !c.clarify) await run(c);
+    } catch {
+      /* the first result stands: nothing found */
+    }
+    ms.secondLook = Date.now() - again0;
+  }
+  emit({ type: "plan", plan: planOf() });
+  trace.calls = blocks.length;
+  trace.rows = blocks.reduce((n, b) => n + b.rows.length, 0);
+  if (blocks.length) {
+    emit({ type: "evidence", blocks: blocks.map(publicBlock) });
+    ms.firstContent = Date.now() - t0;
+  }
+  if (!blocks.length || blocks.every((b) => b.error)) {
+    const failed = blocks.length || compiled.errors.length;
+    const msg = failed ? "I couldn't work this one out from the data. Please ask it again, or in other words." : NOT_IN_DATA_REPLY;
+    emit({ type: "token", text: msg });
+    finish(state, ctx.version, { error: failed ? "no query could run" : undefined });
+    return;
+  }
+  const entitiesOf = (ids?: Set<string>) => ran.filter((it) => !ids || ids.has(it.id)).flatMap((it) => it.entities);
+
+  // 6. the answer, streamed sentence by sentence: each one is checked against the evidence before it is shown
+  push({ type: "status", text: "Writing the answer…" });
+  s = Date.now();
+  let text = "";
+  let model: string | undefined;
+  let quiet = false; // writing again behind the screen (below)
+  // the planner's rewording is for follow-ups only: on its own a question is asked in the person's words ("8 LPA+" was added to one)
+  const asked = history.length || trace.fastPath ? thePlan.standalone || question : question;
+  const write = async (gate: AnswerGate, correction?: { draft: string; problems: string[] }): Promise<string> => {
+    let draft = "";
+    const stop = new AbortController();
+    const onAbort = () => stop.abort();
+    input.signal?.addEventListener("abort", onAbort, { once: true });
+    // what the writer left out goes in before the suggested questions, or at the end when there are none
+    let checked = false;
+    const complete = (out: string, last = false): string => {
+      if (checked) return out;
+      const at = /(?:\*\*)?you could ask next/i.exec(out)?.index ?? (last ? out.length : -1);
+      if (at < 0) return out;
+      checked = true;
+      const head = out.slice(0, at);
+      const add = missingFacts(text + head, facts);
+      return add ? `${head.trimEnd()}\n\n${add}\n\n${out.slice(at)}` : out;
+    };
+    const show = (out: string) => {
+      if (!out) return;
+      if (!text) {
+        ms.firstToken = Date.now() - t0;
+        ms.answerTtft = Date.now() - s;
+        out = out.replace(/^\s+/, "");
+      }
+      text += out;
+      if (!quiet) emit({ type: "token", text: out });
+    };
+    try {
+      for await (const ev of streamAnswer({ question: asked, intent: thePlan!.intent, blocks, facts, todayIst: todayIst(), history, correction, contextCompanies: input.state?.companies }, prefer, stop.signal)) {
+        if (ev.type !== "text") {
+          model = ev.model;
+          gate.strict = !!model && !/^gemini/i.test(model);
+          // one small table and a weak writer: the line made from the data itself says it better
+          const plain = isWeakBackup(model) && !text && blocks.length === 1 && !blocks[0].columns.includes("name") && (isGroups(blocks[0]) || blocks[0].rows.every((r) => Object.values(r).every((v) => v === null || v === "" || Number.isFinite(Number(v))))) ? topLine(question, blocks) || safeLead(blocks) : "";
+          if (plain) {
+            show(complete(plain, true));
+            return plain;
+          }
+          continue;
+        }
+        draft += ev.text;
+        show(complete(gate.push(ev.text)));
+        if (gate.leadFailed) {
+          stop.abort();
+          break;
+        }
+      }
+      if (!gate.leadFailed) show(complete(gate.end(), true));
+    } catch (err) {
+      if (!gate.leadFailed) throw err;
+    } finally {
+      input.signal?.removeEventListener("abort", onAbort);
+    }
+    return draft;
+  };
+  const facts = keyFacts(asked, blocks);
+  const first0 = blocks[0];
+  // a complete list, short or long: "12 people are in interviews" when the list has 20 is stopped
+  const listSize = wholeList(thePlan.intent, blocks)?.people ?? (thePlan.intent === "list" && first0?.tool === "interviews" && first0.columns.includes("name") && first0.rows.length >= first0.total && (first0.people ?? 0) > 30 ? first0.people : undefined);
+  let gate = new AnswerGate(blocks, question, false, "", listSize);
+  let draft = "";
+  let dataOnly = false; // the answer is not worth keeping: the data alone, or words from the backup AI
+  try {
+    draft = await onceMore(
+      () => {
+        gate = new AnswerGate(blocks, question, false, "", listSize);
+        return write(gate);
+      },
+      input.signal,
+      () => push({ type: "status", text: "Writing the answer…" }),
+      () => !text, // never start over once words are on the screen
+    );
+  } catch (err) {
+    if (!isBusy(err) || input.signal?.aborted || (!text.trim() && !blocks.some((b) => b.rows.length))) throw err;
+    if (process.env.CHAT_DEBUG) console.warn(`[chat] answer broke off: ${(err as Error)?.message?.slice(0, 200)}`);
+    dataOnly = true;
+    // it broke off half-way: write it again behind the screen and put the whole answer in its place (2026-12-14: 2 of 16 answers ended early)
+    if (text.trim()) {
+      const [half, firstToken, ttft] = [text, ms.firstToken, ms.answerTtft];
+      try {
+        quiet = true;
+        text = "";
+        await new Promise((r) => setTimeout(r, 1500));
+        gate = new AnswerGate(blocks, question, true, safeLead(blocks), listSize);
+        await write(gate);
+        if (text.trim() && !input.signal?.aborted) {
+          emit({ type: "replace", text });
+          dataOnly = false;
+          trace.rewritten = true;
+        } else text = half;
+      } catch {
+        text = half;
+      } finally {
+        quiet = false;
+        [ms.firstToken, ms.answerTtft] = [firstToken, ttft];
+      }
+    }
+    // still only a part of it: keep that and say it isn't complete
+    if (!dataOnly) {
+      /* complete after all */
+    } else if (text.trim()) {
+      const note = "\n\nThe AI stopped before this answer was finished. Ask again for the full answer.";
+      text += note;
+      emit({ type: "token", text: note });
+    }
+    // the numbers are already here: show them rather than an error (and never keep this in the cache)
+    else emit({ type: "token", text: (text = `${safeLead(blocks) || "Here is the data for your question."}\n\nThe AI that writes the explanation is busy right now, so this is only the data. Ask again in a minute for the full answer.`) });
+  }
+  if (gate.leadFailed && !input.signal?.aborted) {
+    const r0 = Date.now();
+    if (process.env.CHAT_DEBUG) console.warn(`[chat] first sentence stopped: ${gate.problems.join(" · ")}\n${draft}`);
+    push({ type: "status", text: "Checking the numbers again…" });
+    const problems = gate.problems;
+    gate = new AnswerGate(blocks, question, true, safeLead(blocks), listSize);
+    try {
+      await write(gate, { draft, problems });
+    } catch (err) {
+      if (!isBusy(err) || input.signal?.aborted) throw err;
+      dataOnly = true; // the table is there, so the answer stays with the plain line below rather than an error
+    }
+    ms.rewrite = Date.now() - r0;
+    trace.rewritten = true;
+  }
+  if (process.env.CHAT_DEBUG && gate.dropped.length) console.warn(`[chat] left out: ${gate.dropped.join(" ⏐ ")}\n  because ${gate.problems.join(" · ")}`);
+  trace.dropped = gate.dropped.length;
+  mark("answer", s);
+  if (input.signal?.aborted) {
+    finish(state, ctx.version, { model, error: "stopped by the user" });
+    return;
+  }
+  if (backupPlan || isWeakBackup(model)) {
+    dataOnly = true;
+    if (text.trim()) {
+      const note = "\n\nThe main AI is busy, so a backup AI helped with this answer. Ask again in a few minutes for a fuller one.";
+      text += note;
+      emit({ type: "token", text: note });
+    }
+  }
+  if (!text.trim()) {
+    text = safeLead(blocks) || "I found the data for this. The full list is in the table below.";
+    emit({ type: "token", text });
+  }
+  const verification = verifyAnswer(text, blocks, question);
+  emit({ type: "verification", verification });
+
+  const listed = new Map<string, PersonRef>();
+  const said = normalize(text);
+  for (const b of blocks) for (const r of b.rows) if (r.uid && r.name && listed.size < 30 && said.includes(normalize(String(r.name)))) listed.set(String(r.uid), { uid: String(r.uid), name: String(r.name) });
+  // the people of a document search are on the screen as a table: "which of them …" means all of those
+  if (blocks[0]?.tool === "search" || !listed.size) for (const r of blocks.find((b) => b.columns.includes("uid") && b.columns.includes("name"))?.rows ?? []) if (r.uid && r.name && listed.size < 30) listed.set(String(r.uid), { uid: String(r.uid), name: String(r.name) });
+  if (listed.size > 1) state.listed = Array.from(listed.values());
+  // the companies of the answer: the ones it names, else those of its first list
+  const named = new Set<string>();
+  for (const b of blocks) for (const r of b.rows) if (r.company && named.size < 30 && said.includes(normalize(String(r.company)))) named.add(String(r.company));
+  if (named.size < 2) for (const r of blocks.find((b) => b.columns.includes("company") && b.rows.length > 1)?.rows ?? []) if (r.company && named.size < 30) named.add(String(r.company));
+  if (named.size > 1) state.listedCompanies = Array.from(named);
+
+  const cited = new Set(verification.citations);
+  const sources = sourcesOf(ctx, entitiesOf(cited.size ? cited : undefined));
+  const ok = !!text.trim();
+  if (ok && verification.ok && !ctx.outdated && !dataOnly) {
+    cachePut(key, [...replay, { type: "done", id, cached: true, dataVersion: ctx.version, state, sources, trace: { ms: {}, costUsd: 0, calls: trace.calls, rows: trace.rows } }]);
+  }
+  finish(state, ctx.version, { model, verified: verification.ok, unsupported: verification.unsupported.length, error: ok ? undefined : "empty answer" }, sources);
+}
