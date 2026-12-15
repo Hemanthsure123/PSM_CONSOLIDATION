@@ -11,7 +11,8 @@
  *   npx tsx scripts/eval-golden.ts --compare <runA> <runB>      gate two stored runs; no model calls
  * Options: --set <dir> (GOLDEN_SET_DIR; default ../psm-evals/golden) · --chain provider:model (default: the judge chain's
  * first model, pinned so every résumé is scored by one model) · --concurrency 4 · --max-usd 3 (stop starting résumés
- * past this spend).
+ * past this spend) · --paid (use the paid key; free keys by default, ask the user first). A free key allows few calls
+ * a day on the stronger models: finish a cut-off run the next day with --resume <run>.
  *
  * The set holds real résumés, so it lives outside this public repository. The run is hermetic: DATABASE_URL and
  * DIRECT_URL are removed for this process, so no cache, ledger or usage row is read or written — only model calls go
@@ -22,14 +23,11 @@ import { execSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, extname, isAbsolute, join, resolve } from "node:path";
+import { loadTestEnv } from "./test-keys";
 import type { GoldenLabels, GoldenPrediction, Thresholds } from "../src/lib/evals/golden-metrics";
 import type { DomainCandidateRow } from "../src/lib/types";
 
-try {
-  process.loadEnvFile(".env.local");
-} catch {
-  /* keys from the environment */
-}
+loadTestEnv();
 // Hermetic: no database for this process (caches, ledger and usage meter all switch themselves off).
 delete process.env.DATABASE_URL;
 delete process.env.DIRECT_URL;

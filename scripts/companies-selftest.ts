@@ -256,8 +256,8 @@ async function main() {
 
   // ── Company sheet tabs ────────────────────────────────────────────────────
   await test("applications tabs", () => {
-    for (const t of ["Applied Users", "Total Applications", "Academy Applied", "Form Responses 1", "Applicants"]) assert.equal(isApplicationsTab(t), true, t);
-    for (const t of ["JD-1", "Batch2 || 25 Aug 2026", "Sheet3", "Shortlisted"]) assert.equal(isApplicationsTab(t), false, t);
+    for (const t of ["Applied Users", "Total Applications", "Academy Applied", "Form Responses 1", "Applicants", "Edge Applied", "Application Form"]) assert.equal(isApplicationsTab(t), true, t);
+    for (const t of [" AI Application Developer || Batch 1", "AI Application || Batch 2 ", "JD-1", "Batch2 || 25 Aug 2026", "Sheet3", "Shortlisted"]) assert.equal(isApplicationsTab(t), false, t);
   });
   await test("platform export headers: data columns (ids, ratings, urls, read-only, dates) are not rounds", () => {
     const head = [
