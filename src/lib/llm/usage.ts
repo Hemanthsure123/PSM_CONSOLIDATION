@@ -109,17 +109,6 @@ export function paidSpentToday(): number {
   return paidToday().spent;
 }
 
-export interface LlmCall {
-  provider: LlmProvider;
-  model: string;
-  tier: KeyTier;
-  feature: string;
-  ok: boolean;
-  usage?: TokenUse | null;
-}
-
-/** Adds one call to the meter. */
-export function recordLlmCall(c: LlmCall): void {
 // ── "Ask the pool": its own daily cap on the paid key, in rupees ────────────
 
 /** Answers, plans and document search; the test grader (chat-eval-judge) is not part of the chat's cap. */
@@ -195,6 +184,17 @@ export function chatPaidLeft(): number {
   return Math.max(0, Math.min(chatCapInr() / usdInr() - c.usd, paidBudgetLeft()) - CHAT_RESERVE_USD);
 }
 
+export interface LlmCall {
+  provider: LlmProvider;
+  model: string;
+  tier: KeyTier;
+  feature: string;
+  ok: boolean;
+  usage?: TokenUse | null;
+}
+
+/** Adds one call to the meter. */
+export function recordLlmCall(c: LlmCall): void {
   try {
     const m = meter();
     const day = istDay();
@@ -257,6 +257,7 @@ export function chatPaidLeft(): number {
           row.cost += usd;
           const p = paidToday();
           p.spent += usd;
+          if (isChatFeature(feature)) chatSpend().usd += usd;
           void budgetAlerts(p.spent);
         }
       }
@@ -273,7 +274,6 @@ export function chatPaidLeft(): number {
   }
 }
 
-          if (isChatFeature(feature)) chatSpend().usd += usd;
 /** Gemini's usageMetadata → tokens (output = answer tokens; thinking billed like output). */
 export function geminiUsage(meta: unknown): TokenUse | null {
   const u = meta as
