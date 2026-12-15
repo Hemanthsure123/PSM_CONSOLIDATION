@@ -488,10 +488,13 @@ export interface TabInfo {
 
 /**
  * A tab of applications rather than profiles we shared: "Applied Users", "Total Applications",
- * "Academy Applied", "Form Responses 1". Its rows are candidates who applied.
+ * "Academy Applied", "Form Responses 1". Its rows are candidates who applied. Not the singular "application": that is
+ * a role ("AI Application Developer || Batch 1" showed five Schlumberger profiles we had shared as "applied").
+ * "Ask the pool" uses the same words in its SQL (src/lib/chat/semantic-model.ts).
  */
-export const isApplicationsTab = (title: string) =>
-  /\bappl(y|ied|ications?|icants?)\b|\bregistrations?\b|\bform responses?\b|\bresponses?\b/i.test(title.normalize("NFKC"));
+export const APPLICATIONS_TAB_WORDS = "applied|applicants?|applications|application (?:form|list|data)|registrations?|form responses?|responses?";
+const APPLICATIONS_TAB = new RegExp(`\\b(?:${APPLICATIONS_TAB_WORDS})\\b`, "i");
+export const isApplicationsTab = (title: string) => APPLICATIONS_TAB.test(title.normalize("NFKC"));
 
 /** The tabs worth reading: visible, and not a "Read me". Hidden tabs are raw exports or copies. */
 export function pickTabs(tabs: TabInfo[]): TabInfo[] {

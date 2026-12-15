@@ -1,5 +1,6 @@
 import "server-only";
 import { env } from "@/lib/env";
+import { nextGithubToken } from "@/lib/github-tokens";
 import { acquireHost } from "@/lib/rate-limit";
 import type { DomainCommit, GithubProject, GithubProjectStats, LanguageCount } from "@/lib/types";
 
@@ -499,10 +500,12 @@ interface RawRepo {
   pushed_at: string | null;
 }
 
-/** The configured PAT, or null when unset or still an example placeholder. */
+/**
+ * The next PAT from the round-robin pool (GITHUB_TOKEN, GITHUB_PAT_TOKEN_2, … — see
+ * github-tokens.ts), or null when none is set. Each call moves to the next token.
+ */
 export function githubToken(): string | null {
-  const token = env.github.token.trim();
-  return token && !/^(ghp|github_pat)_REPLACE/i.test(token) ? token : null;
+  return nextGithubToken();
 }
 
 function githubHeaders(token: string): Record<string, string> {
