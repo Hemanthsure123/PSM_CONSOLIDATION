@@ -398,7 +398,7 @@ export function prepGivenValue(status: Exclude<PrepStatus, "pending" | "other">,
   return dropdown.find((o) => norm(o) === norm(wanted)) ?? dropdown.find((o) => prepStatusOf(o) === status) ?? null;
 }
 
-/** A 10-digit Indian mobile number from a cell ("+91 93474 39963", "9347439963"), or "". */
+/** A 10-digit Indian mobile number from a cell ("+91 90000 00036", "9000000036"), or "". */
 export function phone10(raw: unknown): string {
   const digits = String(raw ?? "").replace(/\D/g, "");
   if (digits.length < 10) return "";

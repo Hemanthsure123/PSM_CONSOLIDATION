@@ -54,9 +54,9 @@ const check = (name: string, ok: boolean, detail?: unknown) => {
   }
 };
 
-const U1 = "bf031394-f166-4408-8373-b2d7c85382fb";
-const U2 = "13574a8f-66ac-4d34-ace6-b31f47716f6f";
-const U3 = "070c0f89-3291-4e41-8053-861665a2941d";
+const U1 = "aaaaaaaa-0000-4000-8000-000000000001";
+const U2 = "aaaaaaaa-0000-4000-8000-000000000002";
+const U3 = "aaaaaaaa-0000-4000-8000-000000000003";
 
 // ── Reading the paste ────────────────────────────────────────────────────────
 check("UUID", JSON.stringify(classifyCell(` ${U1.toUpperCase()} `)) === JSON.stringify({ userId: U1 }));
@@ -72,12 +72,12 @@ check("an all-digit UUID is still a UUID", JSON.stringify(classifyCell("12345678
 check("a UUID without dashes", JSON.stringify(classifyCell("bf031394f16644088373b2d7c85382fb")) === JSON.stringify({ userId: "bf031394f16644088373b2d7c85382fb" }));
 
 {
-  const p = parseLookupInput(["UUID\tPhone\tName", `${U1}\t8849577323\tMirat`, "", "  9059309747  ", "Mirat Parmar", `${U3}`, `${U1}`, "", ""].join("\r\n"));
+  const p = parseLookupInput(["UUID\tPhone\tName", `${U1}\t9000000034\tArjun`, "", "  9000000035  ", "Arjun Mehra", `${U3}`, `${U1}`, "", ""].join("\r\n"));
   check("header row left out", p.headerSkipped);
   check("every line keeps its place (trailing blanks dropped)", p.rows.map((r) => r.line).join() === "2,3,4,5,6,7", p.rows.map((r) => r.line));
-  check("two ids on one line", p.rows[0].userId === U1 && p.rows[0].phone === "8849577323");
+  check("two ids on one line", p.rows[0].userId === U1 && p.rows[0].phone === "9000000034");
   check("blank line kept as blank", p.rows[1].problem === "blank");
-  check("trimmed phone", p.rows[2].phone === "9059309747" && !p.rows[2].problem);
+  check("trimmed phone", p.rows[2].phone === "9000000035" && !p.rows[2].problem);
   check("a name is not recognised", p.rows[3].problem === "unrecognised");
   check("counts", JSON.stringify(p.counts) === JSON.stringify({ ids: 4, userIds: 3, phones: 2, unrecognised: 1, duplicates: 0 }), p.counts);
   const dup = parseLookupInput(`${U1}\n${U1}\n${U2}`);
@@ -94,7 +94,7 @@ check("a UUID without dashes", JSON.stringify(classifyCell("bf031394f16644088373
 const ident = (name: string, phone: string | null, userId: string | null) => ({ name, phone, userId, referenceResumeUrl: null });
 const edge2: Edge2Record = {
   product: "edge2",
-  ...ident("Mirat Parmar", "8849577323", U1),
+  ...ident("Arjun Mehra", "9000000034", U1),
   referenceResumeUrl: "https://example.com/mirat.pdf",
   candidateStage: "TR2 CLEARED",
   sheetStage: "TR2 CLEARED",
@@ -118,7 +118,7 @@ const edge2: Edge2Record = {
 };
 const academy: AcademyRecord = {
   product: "academy",
-  ...ident("Mirat Parmar", "8849577323", U1),
+  ...ident("Arjun Mehra", "9000000034", U1),
   yog: 2025,
   oldBucket: "B",
   dsaOfflineStatus: "27th Sep - Cleared",
@@ -135,13 +135,13 @@ const academy: AcademyRecord = {
     { subject: "dsa", overallScore: null, verdictBand: "", clearanceStatus: "", cleared: false, level: 0, levelLabel: "" },
   ],
 };
-const edge1: Edge1Record = { product: "edge1", ...ident("Uday Prasanna", "9059309747", U2), assessmentStatus: "SELECTED", tr1Status: "Medium Hire", tr2Status: "Rejected" };
+const edge1: Edge1Record = { product: "edge1", ...ident("Nikhil Varma", "9000000035", U2), assessmentStatus: "SELECTED", tr1Status: "Medium Hire", tr2Status: "Rejected" };
 
 const mirat: CandidateStanding = {
   candidateId: 11,
-  phone: "8849577323",
+  phone: "9000000034",
   userId: U1,
-  name: "Mirat Parmar",
+  name: "Arjun Mehra",
   bestProduct: "edge2",
   bestTier: 1,
   bestScore: 93,
@@ -154,9 +154,9 @@ const mirat: CandidateStanding = {
 };
 const uday: CandidateStanding = {
   candidateId: 12,
-  phone: "9059309747",
+  phone: "9000000035",
   userId: U2,
-  name: "Uday Prasanna",
+  name: "Nikhil Varma",
   bestProduct: "edge1",
   bestTier: 2,
   bestScore: 62,
@@ -196,7 +196,7 @@ check("text and mark keys split", textKeys(["edge2.assessment", "name", "marks.d
   const all = PICKABLE.map((r) => r.key);
   const lines = requirementLines({ standing: mirat, records: { edge2, academy } }, all);
   const want = [
-    "Name: Mirat Parmar",
+    "Name: Arjun Mehra",
     "Year of graduation: 2025",
     "Resume: https://example.com/mirat.pdf",
     "Also: Academy · Bucket A TR-1 Strong hire",
@@ -214,7 +214,7 @@ check("text and mark keys split", textKeys(["edge2.assessment", "name", "marks.d
 
 // ── Rows ─────────────────────────────────────────────────────────────────────
 {
-  const input = parseLookupInput(["UUID", U1, "9059309747", "", "7000000001", U3, "hello"].join("\n"));
+  const input = parseLookupInput(["UUID", U1, "9000000035", "", "7000000001", U3, "hello"].join("\n"));
   const rows = lookupRows(input, data, ["edge2.tr2", "edge1.tr1"]);
   const [byUuid, byPhone, blank, tier4, external, junk] = rows;
   check("matched by UUID", byUuid.status === "internal" && byUuid.cells["Internal Standing"] === "Edge 2.0 · TR-2 cleared · MERN Strong hire\nAlso Academy · Bucket A TR-1 Strong hire" && byUuid.cells["Internal Stage"] === "TR-2 / top" && byUuid.cells["Internal Product"] === "Edge 2.0", byUuid);
@@ -330,7 +330,7 @@ ${U2}`;
   const tag = lookupTable(lookupRows(parseLookupInput(U1), data, ["marks.dsa_offline"]), { phoneColumn: false, keys: ["marks.dsa_offline"] });
   check("no marks stored: the pool sheet's tag as the verdict, no marks", tag.rows[0]["DSA offline exam (130)"] === "" && tag.rows[0]["DSA offline exam – verdict"] === "27th Sep - Cleared", tag.rows[0]);
   const mixed = lookupTable(rowsFor(["name", "marks.dsa_offline"]), { phoneColumn: false, keys: ["name", "marks.dsa_offline"] });
-  check("text in Requirements, marks still in columns", mixed.headers.slice(6).join("|") === "Requirements|DSA offline exam (130)|DSA offline exam – verdict" && mixed.rows[0].Requirements === "Name: Mirat Parmar");
+  check("text in Requirements, marks still in columns", mixed.headers.slice(6).join("|") === "Requirements|DSA offline exam (130)|DSA offline exam – verdict" && mixed.rows[0].Requirements === "Name: Arjun Mehra");
 }
 
 // ── Assessed, not in the eligible pool ──────────────────────────────────────
