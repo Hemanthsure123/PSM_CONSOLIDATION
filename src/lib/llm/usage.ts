@@ -62,6 +62,17 @@ export function paidBudgetUsd(): number {
   return Number.isFinite(v) && v >= 0 ? v : 8;
 }
 
+/**
+ * Which features may use the paid key at all (the user's rule, 2026-12-14):
+ *  - "Ask the pool" (chat…) runs on the free models only; CHAT_PAID_KEY=on lifts that (a `--paid` test run);
+ *  - GEMINI_PAID_FEATURES, a comma list, limits the paid key to those features. Unset = every other feature, as before.
+ */
+export function paidFeatureAllowed(feature: string): boolean {
+  if (/^chat/i.test(feature) && process.env.CHAT_PAID_KEY !== "on") return false;
+  const only = (process.env.GEMINI_PAID_FEATURES ?? "").split(",").map((f) => f.trim()).filter(Boolean);
+  return !only.length || only.includes(feature);
+}
+
 function paidToday(): Meter["paid"] {
   const m = meter();
   const today = istDay();

@@ -23,6 +23,8 @@ function intro(at: number): Price {
 }
 
 const TABLE: Array<[RegExp, (at: number) => Price]> = [
+  // Embeddings: input only (published text price; conservative for embedding 2).
+  [/^gemini-embedding/, () => ({ input: 0.2, output: 0, cached: 0.2 })],
   [/^gemini-3\.[68]-flash(?!-lite)/, intro],
   [/^gemini-3\.7-flash(?!-lite)/, intro],
   [/^gemini-3\.5-flash-lite/, () => ({ input: 0.3, output: 2.5, cached: 0.03 })],

@@ -1,6 +1,7 @@
 import "server-only";
 import { engagementTick } from "@/lib/mobile/engagement";
 import { prereadTick } from "@/lib/automation/preread";
+import { refreshDocsIfDue } from "@/lib/chat/refresh";
 import { databaseConfigured } from "@/lib/db/client";
 import { syncAssignments } from "@/lib/mobile/assignments";
 import { sendAcademyDigest, syncPoolInterviews } from "@/lib/mobile/pool/notify";
@@ -67,6 +68,8 @@ async function tickOnce(): Promise<TickResult> {
   beside("prep-work", prepWorkTick, "[mobile] prep documents, meetings and calls tick failed:");
   // Free plan: 01:00–06:30 IST, resumes read ahead into the cache while nothing else runs (never throws).
   beside("preread", () => prereadTick(), "[preread] tick failed:");
+  // "Ask the pool": new and replaced resumes / feedback docs, every 10 minutes (its own turn-taking; never throws).
+  beside("chat-docs", () => refreshDocsIfDue(), "[chat-docs] tick failed:");
   const [tasks, preps, pool, shares, academy] = await Promise.allSettled([
     syncAssignments(),
     syncPrepNotifications(),

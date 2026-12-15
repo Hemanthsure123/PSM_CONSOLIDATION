@@ -5,7 +5,7 @@ import { getGeminiForKey } from "@/lib/gemini";
 import { env } from "@/lib/env";
 import { llmContext, llmFeature } from "@/lib/llm/context";
 import { isProModel } from "@/lib/llm/pricing";
-import { geminiUsage, paidBudgetLeft, recordLlmCall } from "@/lib/llm/usage";
+import { geminiUsage, paidBudgetLeft, paidFeatureAllowed, recordLlmCall } from "@/lib/llm/usage";
 
 /**
  * Round-robin Gemini key rotation — powers ALL Gemini analysis (resume
@@ -92,13 +92,16 @@ function modelChain(): string[] {
  * one key per call); the paid keys go first for unattended automation and last for everything else
  * (the user's rule, 2026-12-05: "automation first, capped").
  */
-function visitOrder(pool: KeyPool, feature?: string): KeyState[] {
+function visitOrder(pool: KeyPool, feature?: string, prefer?: "paid" | "free-only"): KeyState[] {
   const free = pool.keys.filter((k) => !k.paid);
   const paid = pool.keys.filter((k) => k.paid);
   const n = free.length;
   const start = n ? pool.cursor % n : 0;
   if (n) pool.cursor = (start + 1) % n;
   const rotated = free.map((_, i) => free[(start + i) % n]);
+  // "Ask the pool" (chat): candidate data goes to the paid key first (not used to train), free keys only as overflow.
+  if (prefer === "paid") return [...paid, ...rotated];
+  if (prefer === "free-only") return rotated;
   const automation = llmContext()?.automation || AUTOMATION_FEATURES.has(feature ?? "");
   return automation ? [...paid, ...rotated] : [...rotated, ...paid];
 }
@@ -111,8 +114,9 @@ const AUTOMATION_FEATURES = new Set(["prep_document", "rsa_document", "feedback_
  * models (unless a feature asks), and not gemini-3.5-flash ($1.50 / $9.00 per 1M, twice 3.8 Flash), so a
  * chain that starts with it moves to a cheaper model on the paid key (the free keys still serve it).
  */
-function paidAllowed(state: KeyState, model: string): boolean {
+function paidAllowed(state: KeyState, model: string, feature?: string): boolean {
   if (!state.paid) return true;
+  if (!paidFeatureAllowed(llmFeature(feature))) return false;
   if (paidBudgetLeft() <= 0) return false;
   if (/^gemini-3\.5-flash(?!-lite)/i.test(model)) return false;
   return !isProModel(model) || Boolean(llmContext()?.allowPaidPro);
@@ -208,18 +212,28 @@ export interface GeminiGenOptions {
    * How much the model thinks before answering. Omit = the model's default.
    * Gemini 3 takes a thinking level; Gemini 2.5 gets an equivalent token budget.
    */
-  thinking?: "low" | "high";
+  thinking?: "minimal" | "low" | "high";
+  /** Key order for this call: "paid" = paid key first (chat), "free-only" = never the paid key. */
+  preferKeys?: "paid" | "free-only";
   /** Fixed sampling seed: with temperature 0 the same input gives the same answer far more often (omit = random). */
   seed?: number;
   /** 1.17.0: what the call is for, in the usage meter (a surrounding llm context wins). */
   feature?: string;
+  /**
+   * Somebody is waiting ("Ask the pool"): one try per key and model with no sleeping in between, and a key that is over its
+   * per-minute limit is left alone until the limit resets, so a busy minute costs milliseconds instead of half a minute.
+   */
+  quick?: boolean;
 }
 
 /** thinkingConfig for the model family (the SDK passes generationConfig through as-is). */
-function thinkingConfig(modelName: string, level: "low" | "high") {
-  return /^gemini-3/i.test(modelName)
-    ? { thinkingLevel: level }
-    : { thinkingBudget: level === "low" ? 1024 : -1 };
+function thinkingConfig(modelName: string, level: "minimal" | "low" | "high") {
+  // gemini-3.8-flash rejects MINIMAL with a 400 (measured 2026-12-12): its lowest level is LOW
+  if (/^gemini-3\.8-flash(?!-lite)/i.test(modelName) && level === "minimal") return { thinkingLevel: "low" };
+  // the "-latest" names point to a Gemini 3 model: a thinking budget is refused with a 400 (2026-12-14)
+  if (/^gemini-(?:3|.*-latest$)/i.test(modelName)) return { thinkingLevel: level };
+  // Gemini 2.5: "minimal" = no thinking budget at all (Flash-Lite thinks nothing by default anyway).
+  return { thinkingBudget: level === "minimal" ? 0 : level === "low" ? 1024 : -1 };
 }
 
 type Parts = string | Array<string | Part>;
@@ -286,15 +300,15 @@ export async function geminiGenerateJson(parts: Parts, opts: GeminiGenOptions = 
 
   // Visit each key once: the free keys from the rotating cursor (true round-robin), the paid keys
   // first for automation and last otherwise (visitOrder).
-  for (const state of visitOrder(pool, opts.feature)) {
+  for (const state of visitOrder(pool, opts.feature, opts.preferKeys)) {
     if (state.cooldownUntil > now) continue; // parked (dead key) — skip
     state.modelCooldown ??= {}; // pools built before per-model parking existed (dev hot reload)
 
     for (const modelName of models) {
       if ((state.modelCooldown[modelName] ?? 0) > now) continue; // this model's quota is spent on this key
-      if (!paidAllowed(state, modelName)) continue; // paid key: over today's budget, or a Pro model
+      if (!paidAllowed(state, modelName, opts.feature)) continue; // paid key: over today's budget, or a Pro model
       try {
-        return await generateOnce(state.key, modelName, parts, opts, 2, state.paid);
+        return await generateOnce(state.key, modelName, parts, opts, opts.quick ? 1 : 2, state.paid);
       } catch (err) {
         opts.onError?.({ model: modelName, key: `…${state.key.slice(-4)}`, message: msgOf(err).slice(0, 300) });
         if (isKeyDeadError(err)) {
@@ -304,6 +318,8 @@ export async function geminiGenerateJson(parts: Parts, opts: GeminiGenOptions = 
         }
         if (isDailyQuotaError(err) || isModelUnavailableError(err)) {
           state.modelCooldown[modelName] = Date.now() + DAILY_COOLDOWN_MS;
+        } else if (opts.quick && isRateLimited(err)) {
+          state.modelCooldown[modelName] = Date.now() + hintedDelayMs(err);
         }
         // Quota/transient/model-specific error — try the next model on the same key.
       }
@@ -369,10 +385,10 @@ export async function geminiJsonForModel(parts: Parts, model: string, opts: Gemi
   const details: string[] = [];
   let attempted = 0;
 
-  for (const state of visitOrder(pool, opts.feature)) {
+  for (const state of visitOrder(pool, opts.feature, opts.preferKeys)) {
     const now = Date.now();
     if (state.cooldownUntil > now) continue;
-    if (!paidAllowed(state, model)) {
+    if (!paidAllowed(state, model, opts.feature)) {
       seen.add("quota"); // the paid key is over today's budget (or not for Pro): like a spent quota
       continue;
     }
@@ -457,4 +473,154 @@ export async function geminiJsonForModel(parts: Parts, model: string, opts: Gemi
 export function geminiUsableKeyCount(): number {
   const now = Date.now();
   return getPool().keys.filter((k) => k.cooldownUntil <= now).length;
+}
+
+// ── Streaming text ("Ask the pool" chat answers) ─────────────────────────────
+
+export type GeminiStreamEvent =
+  | { type: "text"; text: string }
+  | { type: "done"; model: string; key: string; paid: boolean };
+
+/**
+ * Streams a plain-text answer, token chunk by token chunk. Keys and models are tried in order until a
+ * stream OPENS (quota, dead key, unavailable model, overload → next); once text has started flowing a
+ * failure is thrown to the caller (the user already sees part of the answer). Usage is metered when
+ * the stream ends. Pass opts.signal to stop generating (the user pressed Stop).
+ */
+export async function* geminiStreamText(
+  parts: Parts,
+  opts: GeminiGenOptions & { signal?: AbortSignal } = {},
+): AsyncGenerator<GeminiStreamEvent> {
+  await ensureAdminKeys();
+  const pool = getPool();
+  if (pool.keys.length === 0) throw new Error("no Gemini API key configured");
+  const models = opts.models?.length ? opts.models : modelChain();
+  const errors: string[] = [];
+
+  for (const state of visitOrder(pool, opts.feature, opts.preferKeys)) {
+    if (state.cooldownUntil > Date.now()) continue;
+    state.modelCooldown ??= {};
+    for (const modelName of models) {
+      if ((state.modelCooldown[modelName] ?? 0) > Date.now()) continue;
+      if (!paidAllowed(state, modelName, opts.feature)) continue;
+      const tier = state.paid ? "paid" : "free";
+      const feature = llmFeature(opts.feature);
+      const model = getGeminiForKey(state.key).getGenerativeModel(
+        {
+          model: modelName,
+          systemInstruction: opts.systemInstruction,
+          generationConfig: {
+            temperature: opts.temperature ?? 0.2,
+            ...(opts.seed !== undefined ? { seed: opts.seed } : {}),
+            ...(opts.maxOutputTokens ? { maxOutputTokens: opts.maxOutputTokens } : {}),
+            ...(opts.thinking ? { thinkingConfig: thinkingConfig(modelName, opts.thinking) } : {}),
+          } as GenerationConfig,
+        },
+        { timeout: opts.timeoutMs ?? 60_000 },
+      );
+      let started = false;
+      try {
+        const res = await model.generateContentStream(parts, { signal: opts.signal });
+        res.response.catch(() => {}); // a stopped answer rejects this too, and nobody is waiting for it any more
+        for await (const chunk of res.stream) {
+          if (opts.signal?.aborted) break;
+          let text = "";
+          try {
+            text = chunk.text();
+          } catch {
+            text = ""; // a chunk with no text part (safety metadata)
+          }
+          if (!text) continue;
+          started = true;
+          yield { type: "text", text };
+        }
+        if (!opts.signal?.aborted) {
+          const final = await res.response;
+          recordLlmCall({ provider: "gemini", model: modelName, tier, feature, ok: true, usage: geminiUsage(final.usageMetadata) });
+        } else {
+          recordLlmCall({ provider: "gemini", model: modelName, tier, feature, ok: true });
+        }
+        yield { type: "done", model: modelName, key: `…${state.key.slice(-4)}`, paid: Boolean(state.paid) };
+        return;
+      } catch (err) {
+        recordLlmCall({ provider: "gemini", model: modelName, tier, feature, ok: false });
+        if (started || opts.signal?.aborted) throw err;
+        errors.push(`${modelName}…${state.key.slice(-4)}: ${msgOf(err).slice(0, 160)}`);
+        opts.onError?.({ model: modelName, key: `…${state.key.slice(-4)}`, message: msgOf(err).slice(0, 300) });
+        if (isKeyDeadError(err)) {
+          noteLocation(state, err);
+          state.cooldownUntil = Date.now() + DAILY_COOLDOWN_MS;
+          break;
+        }
+        if (isDailyQuotaError(err) || isModelUnavailableError(err)) state.modelCooldown[modelName] = Date.now() + DAILY_COOLDOWN_MS;
+        else if (isRateLimited(err)) state.modelCooldown[modelName] = Date.now() + hintedDelayMs(err);
+      }
+    }
+  }
+  throw new Error(`every Gemini key/model failed: ${errors.slice(-2).join(" | ") || "all parked"}`);
+}
+
+// ── Embeddings ("Ask the pool" document search) ──────────────────────────────
+
+export const EMBED_MODEL = "gemini-embedding-2";
+export const EMBED_DIMS = 768;
+
+/**
+ * Gemini embedding 2 has no task parameter: the task is written into the text, and queries and documents must use
+ * these two formats consistently (Google's documented pair for search).
+ */
+export const embedQueryText = (q: string) => `task: search result | query: ${q}`;
+export const embedDocumentText = (title: string, text: string) => `title: ${title || "none"} | text: ${text}`;
+
+/**
+ * Embeds texts (already in one of the formats above) with Gemini embedding 2 at 768 dimensions (unit length), up to 100 per request. Candidate
+ * text (resumes, feedback) goes to the paid key first (not used for training), free keys only as overflow.
+ * Returns null when no key could do it. Usage is metered like any other call (feature "chat-embed").
+ */
+export async function geminiEmbed(texts: string[], feature = "chat-embed"): Promise<number[][] | null> {
+  if (!texts.length) return [];
+  await ensureAdminKeys();
+  const pool = getPool();
+  const now = Date.now();
+  const out: number[][] = [];
+  for (let i = 0; i < texts.length; i += 100) {
+    const batch = texts.slice(i, i + 100);
+    let done: number[][] | null = null;
+    for (const state of visitOrder(pool, feature, "paid")) {
+      if (state.cooldownUntil > now) continue;
+      if (!paidAllowed(state, EMBED_MODEL, feature)) continue;
+      try {
+        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${EMBED_MODEL}:batchEmbedContents`, {
+          method: "POST",
+          headers: { "x-goog-api-key": state.key, "content-type": "application/json" },
+          body: JSON.stringify({
+            requests: batch.map((t) => ({ model: `models/${EMBED_MODEL}`, content: { parts: [{ text: t.slice(0, 20_000) }] }, outputDimensionality: EMBED_DIMS })),
+          }),
+          signal: AbortSignal.timeout(30_000),
+        });
+        const body = (await res.json().catch(() => ({}))) as { embeddings?: Array<{ values: number[] }>; usageMetadata?: { promptTokenCount?: number }; error?: { message?: string } };
+        if (!res.ok || !body.embeddings || body.embeddings.length !== batch.length) {
+          const err = new Error(`[${res.status}] ${body.error?.message ?? "no embeddings"}`);
+          recordLlmCall({ provider: "gemini", model: EMBED_MODEL, tier: state.paid ? "paid" : "free", feature, ok: false });
+          if (isKeyDeadError(err)) state.cooldownUntil = Date.now() + DAILY_COOLDOWN_MS;
+          continue;
+        }
+        recordLlmCall({
+          provider: "gemini",
+          model: EMBED_MODEL,
+          tier: state.paid ? "paid" : "free",
+          feature,
+          ok: true,
+          usage: { input: body.usageMetadata?.promptTokenCount ?? 0, cached: 0, output: 0, thinking: 0 },
+        });
+        done = body.embeddings.map((e) => e.values);
+        break;
+      } catch {
+        // network / timeout: next key
+      }
+    }
+    if (!done) return null;
+    out.push(...done);
+  }
+  return out;
 }
