@@ -18,7 +18,7 @@ import { searchSql, WORDS_COLUMN } from "./search";
 import { keyFacts, missingFacts, topLine } from "./key-facts";
 import { blankGroupLast, columnsOf, countsOf, cutByLimit, publicBlock, totalsOf, type EvidenceBlock, type PublicEvidence, isGroups, safeLead } from "./evidence";
 import { ANSWER_SYSTEM, streamAnswer } from "./answer";
-import { overviewPlan, resumePlan, vaguePlan } from "./intents";
+import { mentorPlan, overviewPlan, resumePlan, termPlan, vaguePlan } from "./intents";
 import { asAsked, bestForRole, inProcess, noProfileSent, withPeople, rolesNotOpenings, roundsAsked } from "./as-asked";
 import { isWeakBackup } from "./fallback";
 import { verifyAnswer, type Verification } from "./verify";
@@ -569,7 +569,8 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
   // intents decided by code first (resume links, a manager's overview, questions that need one more word), then the fast path
   const before = history[history.length - 1]?.q;
   const asked0 = before ? { question: before, r: resolve(ctx.index, before) } : undefined;
-  let thePlan = vaguePlan(question, history.length > 0) ?? resumePlan(question, resolution, istDay(), ctx.index, asked0) ?? overviewPlan(question, resolution, istDay()) ?? fastPath(question, resolution) ?? thoseCompanies(question, input.state);
+  const mentors = (ctx.enums["people.mentor"] ?? []).map(([m]) => String(m)).filter((m) => m && m !== "null");
+  let thePlan = termPlan(question) ?? mentorPlan(question, mentors) ?? vaguePlan(question, history.length > 0) ?? resumePlan(question, resolution, istDay(), ctx.index, asked0) ?? overviewPlan(question, resolution, istDay()) ?? fastPath(question, resolution) ?? thoseCompanies(question, input.state);
   let raw = "";
   let backupPlan = false;
   trace.fastPath = !!thePlan;
@@ -599,7 +600,7 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
 
   if (thePlan.intent === "chitchat" && !thePlan.calls.length) {
     emit({ type: "plan", plan: { intent: "chitchat", fastPath: trace.fastPath, calls: [], warnings: [] } });
-    emit({ type: "token", text: CHITCHAT_REPLY });
+    emit({ type: "token", text: thePlan.reply ?? CHITCHAT_REPLY });
     ms.firstContent = Date.now() - t0;
     cachePut(key, [...replay, { type: "done", id, cached: true, dataVersion: ctx.version, state: input.state ?? state, trace: { ms: {}, costUsd: 0, calls: 0, rows: 0 } }]);
     finish(input.state ?? state, ctx.version);

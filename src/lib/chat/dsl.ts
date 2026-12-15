@@ -23,6 +23,8 @@ export type Op =
   | "contains"
   | "not_contains"
   | "starts_with"
+  /** whole word(s), case-insensitive: college word IIT is not IIIT */
+  | "word"
   | "is_null"
   | "not_null"
   | "has"
@@ -42,6 +44,7 @@ export const OPS: Op[] = [
   "contains",
   "not_contains",
   "starts_with",
+  "word",
   "is_null",
   "not_null",
   "has",
@@ -195,6 +198,12 @@ function compileFilter(entity: EntityName, flt: Filter, used: Set<EntityName>, d
       return f.type === "text[]" ? `(${col} is null or cardinality(${col}) = 0)` : `${col} is null`;
     case "not_null":
       return f.type === "text[]" ? `cardinality(${col}) > 0` : `${col} is not null`;
+    case "word": {
+      const vs = (flt.values?.length ? flt.values : [flt.value]).map((x) => String(x ?? "").trim().toLowerCase()).filter(Boolean);
+      if (!vs.length) throw new DslError(`${where}: needs a value`);
+      const re = `\\m(${vs.map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+")).join("|")})\\M`;
+      return f.type === "text[]" ? `array_to_string(${col}, ' ') ~* ${lit(re)}` : `coalesce(${col}, '') ~* ${lit(re)}`;
+    }
     case "has":
     case "contains":
     case "not_contains":
@@ -291,7 +300,15 @@ function checkLabels(entity: EntityName, spec: QuerySpec, measures: Measure[], e
     if (prior) throw new DslError(`measures "${prior}" and "${e.alias}" compute the same thing (${e.expr}); to count a subset next to the total, give that measure "where" (e.g. {"fn":"count","as":"${e.alias}","where":[{"field":"status","op":"eq","value":"selected"}]}) or use fn "pct"`);
     seen.set(e.expr, e.alias);
   });
-  if (!values) return;
+  // "78 of Rakesh's people got hired" from a count labelled rakesh_hired that filters only the mentor (2026-12-15)
+  const OUTCOME_WORDS = /(?:^|_)(hired|selected|placed|placements?|offers?|rejected|rejections?|joined|cleared|shortlisted)(?:_|$)/;
+  const OUTCOME_FIELDS = /^(status|share_status|stage_group|stage|result|final_status|drop_stage|outcome|decision|sent|passed|cleared)$/;
+  const about = (fs: Filter[] = []): boolean => fs.some((f) => f && (OUTCOME_FIELDS.test(String(f.field)) || ((f.op === "in_entity" || f.op === "not_in_entity") && about(f.sub_filters))));
+  const outcomeGuard = () => measures.forEach((m, i) => {
+    const word = OUTCOME_WORDS.exec(exprs[i].alias)?.[1];
+    if (word && !about(m.where) && !about(spec.filters)) throw new DslError(`measure "${exprs[i].alias}" says "${word}" but nothing filters an outcome (status, result …): add that filter (e.g. entity shares with status eq selected for hired) or rename the measure`);
+  });
+  if (!values) return outcomeGuard();
   const enumFields = ENTITY_BY_NAME[entity].fields.filter((f) => f.enumerate).map((f) => f.name);
   const narrowed = (spec.filters ?? []).some((f) => enumFields.includes(f.field) || f.op === "in_entity" || f.op === "not_in_entity");
   measures.forEach((m, i) => {
@@ -305,6 +322,7 @@ function checkLabels(entity: EntityName, spec: QuerySpec, measures: Measure[], e
       if (hit) throw new DslError(`measure "${exprs[i].alias}" is labelled "${hit}" but nothing filters ${fname}; add "where" to that measure (e.g. ${fname} eq ${hit}) or rename it`);
     }
   });
+  outcomeGuard();
 }
 
 function safeAlias(s: string): string {
@@ -465,7 +483,8 @@ export function compileQuery(spec: QuerySpec, values?: Record<string, string[]>)
     conds.length ? `where ${conds.join(" and ")}` : "",
     groupSql,
     order.length ? `order by ${order.join(", ")}` : "",
-    `limit ${limit}`,
+    // a ranked list ("top 5 by score") that cuts through a tie would pick some of the tied people at random (2026-12-15)
+    !aggregate && order.length && limit <= 25 && !distinct ? `fetch first ${limit} rows with ties` : `limit ${limit}`,
   ]
     .filter(Boolean)
     .join(" ");

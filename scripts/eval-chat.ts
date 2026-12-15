@@ -106,7 +106,7 @@ function numbersIn(text: string): number[] {
 function hasNumber(text: string, gold: number): boolean {
   const nums = numbersIn(text);
   // "no profiles were sent" states the 0 too
-  if (gold === 0 && /\b(?:no|none|nobody|not any)\b[^.]{0,60}\b(?:profiles?|people|interviews?|shares?|applications?|roles?|hires?|results?|selections?|rejections?)\b/i.test(text)) return true;
+  if (gold === 0 && /\b(?:no|none|nobody|not any)\b[^.]{0,60}\b(?:profiles?|people|students?|candidates?|interviews?|shares?|applications?|roles?|hires?|results?|selections?|rejections?)\b/i.test(text)) return true;
   // "Two people were hired" states the number too
   const words = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty".split(" ");
   if (words[gold] && new RegExp(`\\b${words[gold]}\\b`, "i").test(text)) return true;
@@ -393,7 +393,8 @@ async function main() {
   const answered = outcomes.filter((o) => o.verified !== null);
   const tooled = outcomes.filter((o) => o.toolOk !== null);
   const refusals = outcomes.filter((o) => o.cat === "refuse");
-  const factual = outcomes.filter((o) => ["count", "top", "analysis", "person", "company", "follow-up", "documents", "interviews", "advice", "intent", "resume"].includes(o.cat));
+  const kindOf = new Map(run.map((it) => [it.id, it.kind]));
+  const factual = outcomes.filter((o) => ["count", "top", "analysis", "person", "company", "follow-up", "documents", "interviews", "advice", "intent", "resume", "stakeholder", "mentor", "product"].includes(o.cat) && !["refuse", "chitchat", "clarify"].includes(kindOf.get(o.id) ?? ""));
   const lat = (k: string) => outcomes.map((o) => o.ms[k]).filter((v): v is number => typeof v === "number");
   const metrics = {
     items: outcomes.length,

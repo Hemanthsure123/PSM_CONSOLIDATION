@@ -5,7 +5,7 @@
  * is today, that someone was hired in the end, how many results are still due (2026-12-14). Each fact here is told to the
  * writer, and added to the answer by the engine when the writer left it out anyway. Pure (selftested).
  */
-import { isGroups, overviewLead, overviewOf, safeLead, type EvidenceBlock } from "./evidence";
+import { isGroups, rateOf, overviewLead, overviewOf, safeLead, type EvidenceBlock } from "./evidence";
 import { normalize } from "./resolver";
 import { plainDate, plainWord } from "./words";
 
@@ -92,20 +92,30 @@ export function hasBoth(blocks: EvidenceBlock[]): boolean {
 /** "Strong people with no company": 421 of them is no answer without the strongest names. */
 function strongest(blocks: EvidenceBlock[]): KeyFact[] {
   const b = blocks[0];
-  if (blocks.length !== 1 || b.error || b.total <= 15 || !b.columns.includes("name") || !b.columns.includes("internal_score") || !/order by internal_score desc/i.test(b.sql)) return [];
-  const top = b.rows.filter((r) => str(r.name) && str(r.internal_score)).slice(0, 8);
-  if (top.length < 3) return [];
-  const names = uniq(b.rows.slice(0, 20).map((r) => str(r.name)));
-  return [{ line: `**Highest internal scores:** ${join(top.slice(0, 6).map((r) => `${str(r.name)} (${str(r.internal_score)})`))} [${b.id}].`, said: (a) => names.filter((n) => normalize(a).includes(normalize(n))).length >= 3 && /\bscores?\b/i.test(a) }];
+  if (blocks.length !== 1 || b.error || !b.columns.includes("name") || !b.columns.includes("internal_score") || !/order by internal_score desc/i.test(b.sql) || (b.total <= 15 && !/with ties/.test(b.sql))) return [];
+  const rows = b.rows.filter((r) => str(r.name) && str(r.internal_score));
+  if (rows.length < 3) return [];
+  // by score, and every person of a tied score (the list was fetched "with ties"), up to 30 names
+  const groups: Array<{ score: string; names: string[] }> = [];
+  for (const r of rows) {
+    const g = groups[groups.length - 1];
+    if (g && g.score === str(r.internal_score)) g.names.push(str(r.name));
+    else if (groups.reduce((n, x) => n + x.names.length, 0) < 6) groups.push({ score: str(r.internal_score), names: [str(r.name)] });
+    else break;
+  }
+  const shown = groups.flatMap((g) => g.names).slice(0, 30);
+  const tie = groups.some((g) => g.names.length > 1);
+  const line = !tie ? join(groups.map((g) => `${g.names[0]} (${g.score})`)) : groups.map((g) => (g.names.length > 1 ? `${g.names.length} people tied at ${g.score}: ${join(g.names.slice(0, 30))}` : `${g.names[0]} (${g.score})`)).join("; ");
+  return [{ line: `**Highest internal scores:** ${line} [${b.id}].`, said: (a) => shown.filter((n) => normalize(a).includes(normalize(n))).length >= (tie ? shown.length : Math.min(3, shown.length)) }];
 }
 
 /** "The selection rate is 1.6%" needs its two numbers: 16 of 985. */
 function rateNumbers(blocks: EvidenceBlock[]): KeyFact[] {
   const b = blocks[0];
-  if (blocks.length !== 1 || b.error || b.rows.length !== 1 || b.columns.length > 4 || !b.columns.some((c) => /pct|percent|rate/.test(c))) return [];
-  const nums = b.columns.filter((c) => !/pct|percent|rate/.test(c)).map((c) => Number(b.rows[0][c])).filter((n) => Number.isFinite(n) && n > 0);
-  const line = safeLead(blocks);
-  if (nums.length < 2 || !line) return [];
+  if (blocks.length !== 1 || b.error || b.rows.length !== 1 || !b.columns.some((c) => /pct|percent|rate/.test(c))) return [];
+  const line = rateOf(b);
+  if (!line) return [];
+  const nums = Array.from(line.matchAll(/\(([\d,]+) of ([\d,]+)\)/g)).flatMap((m) => [Number(m[1].replace(/,/g, "")), Number(m[2].replace(/,/g, ""))]);
   const plain = (a: string) => a.replace(/(\d),(?=\d)/g, "$1");
   return [{ line, said: (a) => nums.every((n) => new RegExp(`(?<![\\d.])${n}(?![\\d.]*\\d)`).test(plain(a))) }];
 }
@@ -208,6 +218,9 @@ function pipeline(blocks: EvidenceBlock[]): KeyFact[] {
     const names = uniq(due.rows.map((r) => str(r.name)));
     out.push({ line: `**Due, date not fixed yet:** ${join(due.rows.map((r) => `${str(r.name)} (${str(r.round)} at ${str(r.company)})`))} [${due.id}].`, said: (a) => names.every((n) => normalize(a).includes(normalize(n))) });
   }
+  const next = blocks.find((b) => b.tool === "interviews" && b.title.startsWith("Next interviews coming up") && !b.error);
+  const dated = blocks.some((b) => b.tool === "interviews" && b.title.startsWith("Company interviews") && b.rows.length);
+  if (next && !next.rows.length && !dated) out.push({ line: `**Coming up:** no company interview has a date after today right now [${next.id}].`, said: (a) => /\bno\b[^.]{0,50}\b(?:upcoming|coming up|scheduled|dated|interviews?)\b|\bnone\b/i.test(a) });
   const wait = blocks.find((b) => b.tool === "interviews" && b.title.startsWith("Interviews held, waiting for the company's result") && b.rows.length);
   if (wait) {
     const per = new Map<string, number>();
@@ -279,13 +292,29 @@ function topGroups(question: string, blocks: EvidenceBlock[]): KeyFact[] {
   if (blocks.length !== 1 || b.error || !isGroups(b) || b.rows.length < 2 || !/\b(?:most|top|highest|maximum|largest|biggest)\b/i.test(question)) return [];
   const m = /\b(?:top|which|what)\s+(\d{1,2}|two|three|four|five|six|seven|eight|nine|ten)\b/i.exec(question);
   const many = /\b(?:which|what|top)\s+(?:of\s+)?(?:our\s+|the\s+)?(?:compan(?:ies)|mentors|tracks|rounds|roles|months|skills|reasons|colleges|people)\b/i.test(question);
-  const n = m ? COUNT_WORDS[m[1].toLowerCase()] ?? Number(m[1]) : many ? 3 : 0;
-  const [group, count] = b.columns;
-  const rows = b.rows.filter((r) => str(r[group]));
-  if (n < 2 || n > 10 || rows.length < 2 || !rows.every((r, i) => Number.isFinite(Number(r[count])) && (!i || Number(rows[i - 1][count]) >= Number(r[count])))) return [];
+  const one = /\b(?:which|what)\s+(?:one\s+|single\s+)?(?:company|mentor|track|round|role|month|college|stage|reason|skill)\b/i.test(question);
+  const n = m ? COUNT_WORDS[m[1].toLowerCase()] ?? Number(m[1]) : many ? 3 : one ? 1 : 0;
+  const group = b.columns[0];
+  const count = measureFor(question, b);
+  if (!count) return [];
+  const rows = b.rows.filter((r) => str(r[group]) && Number.isFinite(Number(r[count]))).sort((x, y) => Number(y[count]) - Number(x[count]));
+  if (n < 1 || n > 10 || rows.length < 2) return [];
   const top = rows.slice(0, n).filter((r) => Number(r[count]) > 0);
   const name = (r: Record<string, unknown>) => plainWord(group, r[group]) ?? str(r[group]);
+  if (n === 1 && top.length) return [{ line: `**Most:** ${name(top[0])} ${Number(top[0][count]).toLocaleString("en-IN")} ${count.replace(/_/g, " ")}${rows[1] ? ` (next: ${name(rows[1])}, ${Number(rows[1][count]).toLocaleString("en-IN")})` : ""} [${b.id}].`, said: (a) => normalize(a).includes(normalize(name(top[0]))) && new RegExp(`(?<![\\d.])${Number(top[0][count])}(?![\\d.]*\\d)`).test(a.replace(/(\d),(?=\d)/g, "$1")) }];
   return [{ line: `**Top ${top.length}:** ${top.map((r) => `${name(r)} ${Number(r[count]).toLocaleString("en-IN")}`).join(", ")} [${b.id}].`, said: (a) => top.every((r) => normalize(a).includes(normalize(name(r)))) }];
+}
+
+/** The number column a "most …" question is about: "placed the most" → people hired, not people sent. */
+function measureFor(question: string, b: EvidenceBlock): string | undefined {
+  const nums = b.columns.slice(1).filter((c) => !/pct|percent|rate|avg|average/.test(c) && b.rows.every((r) => r[c] === null || r[c] === "" || Number.isFinite(Number(r[c]))));
+  const pick = (re: RegExp) => nums.filter((c) => re.test(c)).sort((x, y) => Number(/people|different/.test(y)) - Number(/people|different/.test(x)))[0];
+  const want: Array<[RegExp, RegExp]> = [[/\b(hire|hired|placed?|placements?|select|selected|offers?|got jobs?)\b/i, /hire|select|placed|offer/], [/\breject/i, /reject/], [/\bappl(y|ied|ications?)\b/i, /appl/], [/\b(sent|send|share|shared|profiles?)\b/i, /sent|shar|profile/], [/\binterview/i, /interview/], [/\b(clear|cleared|pass)/i, /clear/]];
+  for (const [q, c] of want) if (q.test(question)) {
+    const hit = pick(c);
+    if (hit) return hit;
+  }
+  return nums[0];
 }
 
 /** "Why are they not selected?": where most of them stop, with the number. */
@@ -307,7 +336,7 @@ function breakdown(question: string, blocks: EvidenceBlock[]): KeyFact[] {
   if (blocks.length !== 1 || b.error || !isGroups(b) || !/\b\w+[- ]?wise\b|\bper (?:mentor|company|round|month|track)\b|\bby (?:mentor|round|track|stage)\b|\beach (?:mentor|round|track|stage)\b|\b(?:at|in|for|from) which (?:companies|company|rounds?|mentors?|tracks?|months?)\b|\bwhich (?:companies|mentors|tracks)\b/i.test(question) || b.rows.length < b.total) return [];
   const [group, count] = b.columns;
   const rows = b.rows.filter((r) => str(r[group]) && Number(r[count]) > 0);
-  if (rows.length < 2 || rows.length > 10 || !rows.every((r) => Number.isFinite(Number(r[count])))) return [];
+  if (rows.length < 2 || rows.length > 15 || !rows.every((r) => Number.isFinite(Number(r[count])))) return [];
   const name = (r: Record<string, unknown>) => plainWord(group, r[group]) ?? str(r[group]);
   return [{ line: `**In full:** ${rows.map((r) => `${name(r)} ${Number(r[count]).toLocaleString("en-IN")}`).join(", ")} [${b.id}].`, said: (a) => rows.every((r) => normalize(a).includes(normalize(name(r)))) }];
 }

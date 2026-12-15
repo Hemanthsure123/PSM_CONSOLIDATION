@@ -98,6 +98,48 @@ export function overviewPlan(question: string, r: Resolution, today: string): Pl
   return { intent: "analysis", calls: [{ tool: "overview", title: "Academy overview" } as PlanCall] };
 }
 
+/** The words the team and the data use, in plain English. Only what the data itself defines; nothing guessed. */
+const TERMS: Array<[RegExp, string]> = [
+  [/^tr ?-?1$|^technical round 1$/, "TR1 is the company's first technical interview: the first round where the company's team tests technical skills, usually after the resume is accepted (and after an online test or assignment, when the company has one)."],
+  [/^tr ?-?2$|^technical round 2$/, "TR2 is the company's second technical interview, after TR1. It usually goes deeper into projects, problem solving or the role's tech stack."],
+  [/^tr ?-?3$|^tr ?-?4$|^technical round [34]$/, "TR3 and TR4 are further technical interviews some companies hold after TR2."],
+  [/^hr( round)?$/, "The HR round is the company's interview with its HR team, usually near the end: background, expectations, joining and pay."],
+  [/^mr$|^managerial( round)?$/, "MR is the managerial round: an interview with a manager of the team that is hiring, usually after the technical rounds."],
+  [/^oa$|^online assessment$/, "OA is the company's online assessment: a test (coding, aptitude or technical questions) taken before or instead of the first interview. It is the company's test, not our internal exam."],
+  [/^ctc$/, "CTC (cost to company) is the yearly pay range of a role, as the company gave it to us, in lakhs per annum (LPA)."],
+  [/^lpa$|^8 ?lpa\+?$/, "LPA means lakhs per annum, the yearly pay of a role. \"8 LPA+\" means roles whose pay starts at 8 lakhs a year or more."],
+  [/^internal score$/, "The internal score is our own Academy score of a person, from 0 to 100, based on our assessments. It is ours, not a company's."],
+  [/^(the )?(academy )?(assessed )?pool$/, "The pool is the Academy assessed pool: the people in the \"Academy > 8 LPA Assessed Pool\" sheet, all of whom have taken our assessments."],
+  [/^job matches?$/, "Job matches are possible fits our matching tool found between a person's resume and an open role they haven't been sent for yet. They are suggestions for a person to check, not applications."],
+  [/^(in process|awaiting|on hold|closed|shared)( status)?$/, "These are where a profile stands with a company: shared = we sent it and the company hasn't started rounds; in process = in the company's rounds; awaiting = a round is done and we're waiting for the result; on hold = the company paused the role; closed = the company closed the role before a result."],
+];
+
+/** "What does TR1 mean?", "define CTC": a plain definition, answered without the data. */
+export function termPlan(question: string): Plan | null {
+  const m = /^\s*(?:what(?:'s| is| are| does| do)\s+|meaning of\s+|define\s+|explain(?: the term)?\s+)(?:an?\s+|the\s+)?["'“]?([a-z0-9 +/.-]{2,40}?)["'”]?\s*(?:mean|means|stand for|stands for)?\s*\??\s*$/i.exec(question);
+  if (!m) return null;
+  const term = m[1].toLowerCase().trim();
+  const hit = TERMS.find(([re]) => re.test(term));
+  return hit ? { intent: "chitchat", calls: [], reply: hit[1] } : null;
+}
+
+/**
+ * "Which of MY people…", "how many have I not called": nobody signs in yet, so the chat can't know who "my" is (2026-12-15).
+ * Ask, with the same question for each mentor as one-tap options.
+ */
+export function mentorPlan(question: string, mentors: string[]): Plan | null {
+  const q = question.trim();
+  const mine = /\bmy\s+(?:own\s+)?(?:people|mentees?|students?|candidates?|group|team|batch|learners?|kids|pool|profiles?)\b/i.test(q) || /\b(?:have|did|should|can)\s+i\s+(?:not\s+)?(?:call|called|contact|contacted|message|messaged|meet|met|follow(?:ed)? up|spoke|spoken|sent|send|share|shared|mentor)\b|\bi\s+(?:have(?:n't| not)?|did(?:n't| not)?)\s+(?:call|called|contact|contacted|message|messaged|met|follow(?:ed)? up|spoken|sent|shared)\b/i.test(q);
+  if (!mine || !mentors.length || mentors.some((m) => new RegExp(`\\b${m.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(q))) return null;
+  const as = (m: string) =>
+    q
+      .replace(/\bmy\b/gi, `${m}'s`)
+      .replace(/\b(have|did|should|can)\s+i\b/gi, (_x, v: string) => `${v === "have" ? "has" : v} ${m}`)
+      .replace(/\bi\s+(have|did)\b/gi, (_x, v: string) => `${m} ${v === "have" ? "has" : v}`)
+      .replace(/\bme\b/gi, m);
+  return CLARIFY("Whose people do you mean? I don't know who is asking yet.", mentors.slice(0, 4).map(as));
+}
+
 /**
  * A question that only makes sense after an answer ("any drill downs?", "show visualisation", "more details") asked with
  * nothing before it: ask what about. After an answer, "any drill downs?" offers the ways to split it.
@@ -107,6 +149,12 @@ export function vaguePlan(question: string, hasHistory: boolean): Plan | null {
   const drill = /^(?:(?:any|more|some|show|give)\s+(?:me\s+)?)?(?:drill[- ]?downs?|breakdowns?|break (?:it|this|that)? ?down|split (?:it|this|that)|deeper|go deeper|dig deeper)(?:\s+(?:please|here|on (?:this|that|it)))?$/.test(q);
   const visual = /^(?:(?:can you |please )?(?:show|draw|make|give)(?: me)?(?: an?| the)? )?(?:visuali[sz]ations?|charts?|graphs?|plots?|visual)(?: (?:please|for (?:this|that|it)|of (?:this|that|it)))?$/.test(q);
   const more = /^(?:(?:more|full|all|the)\s+)?(?:details?|info|information|explain|elaborate|why|and|what about (?:it|that|them|this)|tell me more|show (?:me )?more|the list|the data)$/.test(q);
+  // "what about last month" with nothing before it: about what?
+  const about = /^(?:and |so |ok |okay )?what about\s+(.{3,40})$/.exec(q);
+  if (!hasHistory && about) {
+    const rest = about[1];
+    return CLARIFY(`What would you like to know about ${rest}?`, [`What happened ${rest}`, `How many people were hired ${rest}`, `How many people applied ${rest}`, `How many people we sent to companies ${rest}`]);
+  }
   if (hasHistory) {
     if (!drill) return null;
     return CLARIFY("How should I split the last answer?", ["Split that by round", "Split that by company", "Split that by mentor", "Split that by month"]);

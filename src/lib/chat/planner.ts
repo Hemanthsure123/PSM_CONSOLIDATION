@@ -47,6 +47,8 @@ export interface Plan {
   intent: Intent;
   clarify?: { question?: string; options?: string[] };
   calls: PlanCall[];
+  /** A reply written by code (a definition), shown as it is. */
+  reply?: string;
 }
 
 export const PLANNER_MODELS = ["gemini-3.1-flash-lite", "gemini-flash-lite-latest", "gemini-2.5-flash"];
@@ -86,7 +88,7 @@ TOOLS (put them in "calls"; several calls run in parallel in one snapshot):
    A measure may have its own "where" (filters for that measure only) — use it to put a subset next to the total in ONE query.
    fn "pct" = percentage of rows matching its "where" (e.g. selection rate). Every "as" label must say exactly what is computed:
    never label a measure "selected_…" unless that measure (or the query) filters status = selected.
-   filter ops: eq, neq, in, not_in (values), gt, gte, lt, lte, between (values [from,to]), contains, not_contains, starts_with,
+   filter ops: eq, neq, in, not_in (values), gt, gte, lt, lte, between (values [from,to]), contains, not_contains, starts_with, word (whole words, e.g. college word IIT, which contains would confuse with IIIT),
    is_null, not_null, has (list fields), in_entity / not_in_entity (field "uid", sub_entity + optional sub_filters: people who do / don't appear there).
    Text comparisons are case-insensitive. Dates are YYYY-MM-DD; *_month fields are 'YYYY-MM' text.
    order_by.by must be a group_by field or a measure alias ("as"). limit ≤ 500.

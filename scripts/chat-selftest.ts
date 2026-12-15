@@ -15,7 +15,7 @@ import { fastPath, interviewAsk, periodOf, personFocus } from "../src/lib/chat/r
 import { applicationCounts, otherHalf, thoseCompanies, withOutcome } from "../src/lib/chat/engine";
 import { asAsked, bestForRole, inProcess, noProfileSent, rolesNotOpenings, roundsAsked, withPeople } from "../src/lib/chat/as-asked";
 import { ANSWER_SYSTEM, wholeList } from "../src/lib/chat/answer";
-import { asksResumeLinks, closestNames, overviewPlan, resumePlan, vaguePlan } from "../src/lib/chat/intents";
+import { asksResumeLinks, closestNames, mentorPlan, overviewPlan, resumePlan, termPlan, vaguePlan } from "../src/lib/chat/intents";
 import { safeLink } from "../src/components/chat/types";
 import { keyFacts, missingFacts, topLine } from "../src/lib/chat/key-facts";
 import { deletable } from "../src/lib/chat/refresh";
@@ -110,6 +110,25 @@ ok("label binding in the DSL: labels the SQL doesn't compute are refused", () =>
   // fine: the query itself filters status
   assert.doesNotThrow(() => compileQuery({ entity: "shares", measures: [{ fn: "count", as: "selected_shares" }], filters: [{ field: "status", op: "eq", value: "selected" }] }, values));
   assert.throws(() => compileQuery({ entity: "shares", measures: [{ fn: "pct", as: "rate" }] }), /needs "where"/);
+});
+
+ok("a count that says hired must count hired people (\"78 of Rakesh's people got hired\")", () => {
+  // the scenario bug: every one of a mentor's people, labelled "hired"
+  assert.throws(() => compileQuery({ entity: "people", measures: [{ fn: "count_distinct", field: "uid", as: "rakesh_hired" }], filters: [{ field: "mentor", op: "eq", value: "Rakesh" }] }), /says "hired"/);
+  // fine: hired comes from a shares sub-filter on status
+  assert.doesNotThrow(() => compileQuery({ entity: "people", measures: [{ fn: "count_distinct", field: "uid", as: "rakesh_hired" }], filters: [{ field: "mentor", op: "eq", value: "Rakesh" }, { field: "uid", op: "in_entity", sub_entity: "shares", sub_filters: [{ field: "status", op: "eq", value: "selected" }] }] }));
+  // fine: a word that isn't an outcome
+  assert.doesNotThrow(() => compileQuery({ entity: "people", measures: [{ fn: "count_distinct", field: "uid", as: "rakesh_people" }], filters: [{ field: "mentor", op: "eq", value: "Rakesh" }] }));
+});
+ok("words are defined in plain English, and data questions are left alone", () => {
+  assert.match(termPlan("what does TR1 mean?")?.reply ?? "", /first technical interview/);
+  assert.match(termPlan("What is CTC")?.reply ?? "", /cost to company/);
+  assert.match(termPlan("define OA")?.reply ?? "", /online assessment/);
+  assert.match(termPlan("what is the internal score")?.reply ?? "", /0 to 100/);
+  assert.equal(termPlan("what does TR1 mean")?.intent, "chitchat");
+  assert.equal(termPlan("what is Asha Rao's internal score"), null);
+  assert.equal(termPlan("what is the placement rate"), null);
+  assert.equal(termPlan("how many cleared TR1"), null);
 });
 
 ok("limits are capped", () => {
@@ -661,7 +680,7 @@ ok("a rate comes with its two numbers, and different people get their own total"
   assert.match(d.overallSql ?? "", /^select count\(distinct uid\) as people from shares$/);
   const b = blk({ columns: c.columns, rows: [{ out_of: 985, selected: 16, selection_rate: 1.6 }], total: 1, title: "Selection rate" });
   assert.equal(verifyAnswer("The selection rate is 1.6%, based on 16 selections out of 985 profiles [E1].", [b]).ok, true);
-  assert.equal(safeLead([b]), "Selection rate: out of 985, selected 16, selection rate 1.6% [E1].");
+  assert.equal(safeLead([b]), "Selection rate: 1.6% (16 of 985) [E1].");
 });
 
 ok("interviews are never called people", () => {
@@ -870,12 +889,16 @@ ok("a question with two halves looks for people who have both", () => {
 ok("strong people are named, and a mistyped number is put right", () => {
   const b = blk({ sql: "select name from people order by internal_score desc nulls last limit 50", columns: ["name", "uid", "internal_score"], rows: ["Asha Rao", "Ravi Kumar", "Meera Nair"].map((name, i) => ({ name, uid: name, internal_score: 97 - i })), total: 335, people: 335 });
   assert.match(missingFacts("335 people are idle.", keyFacts("which strong people are idle", [b])), /Highest internal scores:\*\* Asha Rao \(97\), Ravi Kumar \(96\) and Meera Nair \(95\)/);
+  // ties at the top are named in full, not cut at 6
+  const tied = blk({ sql: "select name from people order by internal_score desc nulls last fetch first 5 rows with ties", columns: ["name", "uid", "internal_score"], rows: [["Asha Rao", 98], ["Ravi Kumar", 97], ["Meera Nair", 97], ["Kiran Teja", 97], ["Arun Das", 97], ["Lata Iyer", 97], ["Vijay Pal", 97]].map(([name, sc]) => ({ name, uid: name, internal_score: sc })), total: 7, people: 7 });
+  const f = missingFacts("Here they are.", keyFacts("top 5 by internal score", [tied]));
+  assert.match(f, /Asha Rao \(98\); 6 people tied at 97: .*Vijay Pal/);
   const g = new AnswerGate([b], "how many are idle");
   assert.equal((g.push("There are 3,35 people idle [E1].\n") + g.end()).trim(), "There are 335 people idle [E1].");
 });
 ok("a rate brings its two numbers, a person's status the companies", () => {
   const r = blk({ title: "Selection rate", columns: ["out_of", "selected", "selection_rate"], rows: [{ out_of: 985, selected: 16, selection_rate: 1.6 }], total: 1 });
-  assert.match(missingFacts("The rate is 1.6% [E1].", keyFacts("selection rate", [r])), /985.*16/);
+  assert.match(missingFacts("The rate is 1.6% [E1].", keyFacts("selection rate", [r])), /16 of 985/);
   assert.equal(missingFacts("The rate is 1.6%: 16 of 985 [E1].", keyFacts("selection rate", [r])), "");
   const p = blk({ tool: "person", title: "Asha Rao: Companies we sent the profile to, and where it stands now", columns: ["company", "status", "drop_stage"], rows: [{ company: "Acme", status: "rejected", drop_stage: "Online assessment" }, { company: "Nova AI", status: "in_process", drop_stage: null }], total: 2 });
   const f = missingFacts("Asha Rao has no offer yet.", keyFacts("What is the status of Asha Rao?", [p]));
@@ -1104,6 +1127,26 @@ ok("nobody found means no near-miss list; 'at which companies' names them", () =
   assert.equal(missingFacts("No resumes in the data mention COBOL [E1].", keyFacts("does anyone have COBOL experience", [s])), "");
   const c = blk({ sql: "select company, count(distinct uid) from interviews group by company order by 2 desc", columns: ["company", "people_cleared_tr2"], rows: [{ company: "Acme", people_cleared_tr2: 3 }, { company: "Nova AI", people_cleared_tr2: 2 }], total: 2 });
   assert.match(missingFacts("5 people cleared TR2 at 2 companies [E1].", keyFacts("how many people cleared TR2 and at which companies", [c])), /Acme 3, Nova AI 2/);
+});
+
+ok("scenarios 15 Dec: my people, what about, whole words, ties, rates, the right column", () => {
+  const m = mentorPlan("which of my people have interviews this week", ["Rakesh", "Faraaz"])!;
+  assert.equal(m.intent, "clarify");
+  assert.deepEqual(m.clarify!.options, ["which of Rakesh's people have interviews this week", "which of Faraaz's people have interviews this week"]);
+  assert.deepEqual(mentorPlan("how many students have I not called in the last 30 days", ["Rakesh"])!.clarify!.options, ["how many students has Rakesh not called in the last 30 days"]);
+  assert.equal(mentorPlan("which of Rakesh's people have interviews", ["Rakesh"]), null);
+  assert.equal(mentorPlan("what should I do today to increase placements", ["Rakesh"]), null);
+  assert.equal(vaguePlan("what about last month", false)!.clarify!.options![1], "How many people were hired last month");
+  assert.equal(vaguePlan("what about last month", true), null);
+  const w = compileQuery({ entity: "people", select: ["name"], filters: [{ field: "college", op: "word", values: ["iit", "indian institute of technology"] }] } as never);
+  assert.match(w.sql, /~\* '\\m\(iit\|indian\\s\+institute\\s\+of\\s\+technology\)\\M'/);
+  const top = compileQuery({ entity: "people", select: ["name", "internal_score"], order_by: [{ by: "internal_score", dir: "desc" }], limit: 5 } as never);
+  assert.match(top.sql, /fetch first 5 rows with ties$/);
+  assert.ok(cutByLimit(top.sql, 5));
+  const r = blk({ title: "Placement rate", columns: ["pool_people", "people_hired", "placement_pct"], rows: [{ pool_people: 493, people_hired: 23, placement_pct: 4.7 }], total: 1 });
+  assert.equal(safeLead([r]), "Placement: 4.7% (23 of 493) [E1].");
+  const t = blk({ sql: "select track, count(*) from shares group by track", columns: ["track", "people_sent", "people_hired"], rows: [{ track: "fullstack", people_sent: 90, people_hired: 3 }, { track: "frontend", people_sent: 101, people_hired: 1 }], total: 2 });
+  assert.match(missingFacts("Frontend has 101 people sent [E1].", keyFacts("which track gets placed the most", [t])), /Most:\*\* fullstack 3 people hired \(next: frontend, 1\)/i);
 });
 
 console.log(`chat selftest: ${n} checks passed`);

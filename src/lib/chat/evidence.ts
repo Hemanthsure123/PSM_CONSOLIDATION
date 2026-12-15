@@ -115,7 +115,7 @@ export function countsOf(rows: Record<string, unknown>[], columns: string[], tot
 
 /** True when a query's own LIMIT cut the list ("top 3"): its rows are not everything. Pure. */
 export function cutByLimit(sql: string, rows: number): boolean {
-  const m = /\blimit (\d+)\s*$/i.exec(sql);
+  const m = /\blimit (\d+)\s*$/i.exec(sql) ?? /\bfetch first (\d+) rows with ties\s*$/i.exec(sql);
   return !!m && rows > 0 && rows >= Number(m[1]);
 }
 
@@ -158,6 +158,19 @@ export function overviewLead(blocks: EvidenceBlock[]): string {
   return `We sent ${n("profiles_sent")} ${n("profiles_sent") === 1 ? "profile" : "profiles"} to ${o.company}: ${parts.join(", ")} [${o.id}].`;
 }
 
+/** "Placement rate: 4.7% (23 of 493)" from a one-row block with a percentage and the two numbers it is made of. Pure. */
+export function rateOf(b: EvidenceBlock): string {
+  if (b.error || b.rows.length !== 1) return "";
+  const r = b.rows[0];
+  const pc = b.columns.find((c) => /pct|percent|rate/.test(c) && Number.isFinite(Number(r[c])));
+  if (!pc) return "";
+  const p = Number(r[pc]);
+  const nums = b.columns.filter((c) => c !== pc && !/pct|percent|rate/.test(c)).map((c) => ({ c, v: Number(r[c]) })).filter((x) => Number.isFinite(x.v) && x.v > 0);
+  for (const a of nums) for (const w of nums) if (a !== w && a.v <= w.v && Math.abs((a.v / w.v) * 100 - p) <= 0.6)
+    return `${pc.replace(/_/g, " ").replace(/\b(pct|percent|percentage)\b/, "").trim().replace(/^./, (x) => x.toUpperCase())}: ${p}% (${a.v.toLocaleString("en-IN")} of ${w.v.toLocaleString("en-IN")}) [${b.id}].`;
+  return "";
+}
+
 /** A true first sentence made from the data alone, for when the writer's own was stopped twice ("" = nothing simple to say). */
 export function safeLead(blocks: EvidenceBlock[]): string {
   const o = overviewLead(blocks);
@@ -173,6 +186,8 @@ export function safeLead(blocks: EvidenceBlock[]): string {
     const blank = b.rows.find((r) => r[group] === null || r[group] === "");
     if (named.length && named.length <= 8) return `${title}: ${named.map((r) => `${plainWord(group, r[group]) ?? cell(r[group])} ${Number(r[count]).toLocaleString("en-IN")}`).join(", ")}${blank ? ` (not recorded: ${Number(blank[count]).toLocaleString("en-IN")})` : ""} [${b.id}].`;
   }
+  const rate = rateOf(b);
+  if (rate) return rate;
   const nums = b.rows.length === 1 ? b.columns.filter((c) => b.rows[0][c] !== null && Number.isFinite(Number(b.rows[0][c]))) : [];
   // a role's card (texts with a number in them) is no total: "what they asked for: 10" says nothing
   if (!nums.length || nums.length > 4 || b.columns.some((c) => !nums.includes(c) && b.rows[0][c] !== null && b.rows[0][c] !== "")) return "";
