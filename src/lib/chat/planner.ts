@@ -3,6 +3,7 @@ import { geminiGenerateJson } from "@/lib/gemini-keys";
 import { ENTITIES, GLOSSARY } from "./semantic-model";
 import { askMistral, mistralOnly, mistralReady } from "./fallback";
 import { MEASURE_FNS, type QuerySpec } from "./dsl";
+import { keyOrder, type ChatKeys } from "./stats";
 import type { DataContext } from "./context";
 
 /**
@@ -53,7 +54,7 @@ export interface Plan {
 
 export const PLANNER_MODELS = ["gemini-3.1-flash-lite", "gemini-flash-lite-latest", "gemini-2.5-flash"];
 /**
- * Free keys only (the local server and the tests). Measured 2026-12-14 with the real 12,600-token plan on the free keys: 3.5
+ * Free keys first or free keys only (the paid key then continues with the same models). Measured 2026-12-14 with the real 12,600-token plan on the free keys: 3.5
  * Flash-Lite answers in 0.9-1.2 s, 3.1 Flash-Lite in 1.3-1.4 s, and each model has its own limit per key, so three of them
  * give three times the questions a minute. Groq can't plan: its free limit is 8,000 tokens a minute.
  */
@@ -366,7 +367,7 @@ const HEDGE_MS = 1400;
  * request starts and the first good reply wins. Cuts the slow tail (a stuck connection, a cold model replica) for
  * the price of a duplicate planner call on ~1 in 4 questions (≈ $0.0007).
  */
-export async function plan(ctx: Pick<DataContext, "enums" | "counts">, input: PlanInput, preferKeys: "paid" | "free-only" | undefined): Promise<{ plan: Plan; raw: string; backup?: boolean }> {
+export async function plan(ctx: Pick<DataContext, "enums" | "counts">, input: PlanInput, preferKeys: ChatKeys): Promise<{ plan: Plan; raw: string; backup?: boolean }> {
   if (mistralOnly()) return planWithMistral(ctx, input);
   const first = planOnce(ctx, input, preferKeys);
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -389,10 +390,10 @@ async function planWithMistral(ctx: Pick<DataContext, "enums" | "counts">, input
   return { plan: parsePlanJson(text), raw: text, backup: true };
 }
 
-async function planOnce(ctx: Pick<DataContext, "enums" | "counts">, input: PlanInput, preferKeys: "paid" | "free-only" | undefined): Promise<{ plan: Plan; raw: string }> {
+async function planOnce(ctx: Pick<DataContext, "enums" | "counts">, input: PlanInput, preferKeys: ChatKeys): Promise<{ plan: Plan; raw: string }> {
   const raw = await geminiGenerateJson(plannerUser(input), {
     systemInstruction: plannerSystem(ctx),
-    models: preferKeys === "free-only" ? FREE_PLANNER_MODELS : PLANNER_MODELS,
+    models: preferKeys === "paid" ? PLANNER_MODELS : FREE_PLANNER_MODELS,
     quick: true,
     onError: process.env.CHAT_DEBUG ? (e) => console.warn(`[chat] plan: ${e.model} ${e.key}: ${e.message.replace(/\s+/g, " ").slice(0, 260)}`) : undefined,
     temperature: 0,
@@ -401,7 +402,7 @@ async function planOnce(ctx: Pick<DataContext, "enums" | "counts">, input: PlanI
     maxOutputTokens: 1500,
     timeoutMs: 12_000,
     feature: "chat",
-    preferKeys,
+    preferKeys: keyOrder(preferKeys),
   });
   if (!raw) throw new Error("the planner is unavailable (every AI key is busy or out of quota)");
   return { plan: parsePlanJson(raw), raw };

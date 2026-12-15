@@ -5,6 +5,7 @@ import { amongNamed, searchPeople, periodCounts, hasBoth, shortRoleList, type Ke
 import { evidenceForPrompt, overviewOf, type EvidenceBlock } from "./evidence";
 import { asksWhyRejected } from "./gate";
 import { UNDATED } from "./tools";
+import { keyOrder, type ChatKeys } from "./stats";
 import type { Intent } from "./planner";
 
 /**
@@ -18,8 +19,8 @@ export const ANSWER_MODELS = ["gemini-3.1-flash-lite", "gemini-flash-lite-latest
 /** Why / compare / trend / company or person pictures: a stronger writer (connects several tables into an explanation). */
 export const DEEP_ANSWER_MODELS = (process.env.CHAT_DEEP_MODELS || "gemini-3-flash-preview,gemini-3.1-flash-lite,gemini-2.5-flash").split(",").map((m) => m.trim()).filter(Boolean);
 
-/** Free keys only: one strong, fast model family per answer; the bigger Flash models allow only about 20 free calls a day per key. */
-const FREE_ANSWER_MODELS = (process.env.CHAT_FREE_MODELS || "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-flash-lite-latest,gemini-2.5-flash").split(",").map((m) => m.trim()).filter(Boolean);
+/** Free keys first or only: one strong, fast model family per answer; the bigger Flash models allow only about 20 free calls a day per key. */
+export const FREE_ANSWER_MODELS = (process.env.CHAT_FREE_MODELS || "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-flash-lite-latest,gemini-2.5-flash").split(",").map((m) => m.trim()).filter(Boolean);
 const FREE_DEEP_MODELS = (process.env.CHAT_FREE_DEEP_MODELS || "gemini-3.5-flash-lite,gemini-2.5-flash,gemini-3.1-flash-lite,gemini-flash-lite-latest").split(",").map((m) => m.trim()).filter(Boolean);
 
 export const ANSWER_SYSTEM = `You are the placement team's smart assistant for NxtWave's Academy assessed pool. The team's goal is always the same:
@@ -193,7 +194,7 @@ export function needsDeepAnswer(input: Pick<AnswerInput, "intent" | "blocks">): 
   return input.intent === "analysis" || input.blocks.some((b) => b.tool === "search" || b.tool === "placement" || b.tool === "summary" || b.tool === "overview") || input.blocks.filter((b) => b.tool === "company" || b.tool === "person").length > 3;
 }
 
-export async function* streamAnswer(input: AnswerInput, preferKeys: "paid" | "free-only" | undefined, signal?: AbortSignal): AsyncGenerator<GeminiStreamEvent> {
+export async function* streamAnswer(input: AnswerInput, preferKeys: ChatKeys, signal?: AbortSignal): AsyncGenerator<GeminiStreamEvent> {
   const deep = needsDeepAnswer(input);
   let started = false;
   try {
@@ -211,17 +212,17 @@ export async function* streamAnswer(input: AnswerInput, preferKeys: "paid" | "fr
   }
 }
 
-function geminiAnswer(input: AnswerInput, deep: boolean, preferKeys: "paid" | "free-only" | undefined, signal?: AbortSignal) {
+function geminiAnswer(input: AnswerInput, deep: boolean, preferKeys: ChatKeys, signal?: AbortSignal) {
   return geminiStreamText(answerPrompt(input), {
     systemInstruction: ANSWER_SYSTEM,
-    models: preferKeys === "free-only" ? (deep ? FREE_DEEP_MODELS : FREE_ANSWER_MODELS) : deep ? DEEP_ANSWER_MODELS : ANSWER_MODELS,
+    models: preferKeys === "paid" ? (deep ? DEEP_ANSWER_MODELS : ANSWER_MODELS) : deep ? FREE_DEEP_MODELS : FREE_ANSWER_MODELS,
     temperature: 0.1,
     seed: 11,
     thinking: "minimal",
     maxOutputTokens: deep ? 1400 : 1000,
     timeoutMs: 30_000,
     feature: "chat",
-    preferKeys,
+    preferKeys: keyOrder(preferKeys),
     signal,
   });
 }

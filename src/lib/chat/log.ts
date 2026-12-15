@@ -61,6 +61,17 @@ export async function logAnswer(a: LoggedAnswer): Promise<void> {
   }
 }
 
+/** Questions asked in the app since midnight in India, by everyone; null when the log can't be read. */
+export async function askedToday(): Promise<number | null> {
+  try {
+    if (!(await ready())) return null;
+    const r = await query<{ n: number }>("select count(*)::int as n from chat.messages where at >= date_trunc('day', now() at time zone 'Asia/Kolkata') at time zone 'Asia/Kolkata'");
+    return r[0]?.n ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export async function logFeedback(id: string, value: "up" | "down"): Promise<boolean> {
   try {
     if (!(await ready())) return false;

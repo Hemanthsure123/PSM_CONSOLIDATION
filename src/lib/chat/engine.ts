@@ -1,7 +1,7 @@
 import "server-only";
 import { createHash, randomUUID } from "node:crypto";
 import { emptyTally, withLlmContext, type UsageTally } from "@/lib/llm/context";
-import { istDay } from "@/lib/llm/usage";
+import { istDay, loadChatSpend } from "@/lib/llm/usage";
 import { embedQueryText, geminiEmbed } from "@/lib/gemini-keys";
 import { freshenSchedule, getDataContext, sourcesOf, versionOf, type DataContext, type SourceAge } from "./context";
 import { chartFor } from "./chart";
@@ -22,7 +22,7 @@ import { mentorPlan, overviewPlan, resumePlan, termPlan, vaguePlan } from "./int
 import { asAsked, bestForRole, inProcess, noProfileSent, withPeople, rolesNotOpenings, roundsAsked } from "./as-asked";
 import { isWeakBackup } from "./fallback";
 import { verifyAnswer, type Verification } from "./verify";
-import { addChatSpend, cacheGet, cacheKey, cachePut, chatKeyPreference, planGet, planPut, recordTrace, type Trace } from "./stats";
+import { cacheGet, cacheKey, cachePut, chatKeyPreference, planGet, planPut, recordTrace, type Trace } from "./stats";
 import { ENTITY_BY_NAME, type EntityName } from "./semantic-model";
 
 /**
@@ -515,7 +515,6 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
   const finish = (state: ChatState, dataVersion: string, extra: Partial<Trace> = {}, sources?: SourceAge[]) => {
     ms.total = Date.now() - t0;
     Object.assign(trace, extra, { costUsd: tally.inputCostUsd + tally.outputCostUsd });
-    addChatSpend(trace.costUsd);
     recordTrace(trace);
     push({ type: "done", id, cached: trace.cached, dataVersion, state, sources, trace: { ms, costUsd: trace.costUsd, model: trace.model, calls: trace.calls, rows: trace.rows } });
   };
@@ -559,6 +558,7 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
   };
 
   // 3. plan: fast path or the planner (+1 repair)
+  await loadChatSpend(); // today's paid spend (read at most once a minute), so the rupee cap holds after a restart too
   const prefer = chatKeyPreference();
   const resolvedForPlanner = {
     people: resolution.people.map((p) => ({ uid: p.uid, name: p.name })),

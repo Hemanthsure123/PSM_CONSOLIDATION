@@ -3,6 +3,7 @@
 import * as React from "react";
 import { ArrowDown, ArrowUp, Square } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { allowanceText } from "./allowance";
 import { AssistantMessage, UserMessage } from "./message";
 import { SourcesPanel } from "./sources-panel";
 import type { Chats } from "./use-chats";
@@ -70,6 +71,17 @@ function Composer({ c, compact, autoFocus }: { c: Chats; compact?: boolean; auto
   );
 }
 
+/** "12 asked today · about 140 messages left today", with the rupee cap on hover. */
+function Allowance({ c, compact, className }: { c: Chats; compact?: boolean; className?: string }) {
+  const a = c.allowance ? allowanceText(c.allowance, compact) : null;
+  if (!a?.text) return null;
+  return (
+    <span title={a.title} className={cn("tabular-nums", className)}>
+      {a.text}
+    </span>
+  );
+}
+
 /** The open conversation: messages in one centred column, the question box under them, sources at the side. */
 export function ChatView({ c, header, compact }: { c: Chats; header: React.ReactNode; compact?: boolean }) {
   const msgs = c.active?.msgs ?? [];
@@ -128,6 +140,9 @@ export function ChatView({ c, header, compact }: { c: Chats; header: React.React
               <h1 className={cn("text-center font-normal leading-9", compact ? "text-xl" : "text-[28px]")}>What do you want to know?</h1>
               <div className="mt-7">
                 <Composer c={c} compact={compact} autoFocus />
+                <p className="min-h-6 pt-2 text-center text-xs leading-4 text-[var(--soft)]">
+                  <Allowance c={c} compact={compact} />
+                </p>
               </div>
               <ul className="mt-5">
                 {EXAMPLES.map((q) => (
@@ -174,7 +189,10 @@ export function ChatView({ c, header, compact }: { c: Chats; header: React.React
                 </button>
               ) : null}
               <Composer c={c} compact={compact} autoFocus />
-              <p className="py-2 text-center text-xs leading-4 text-[var(--soft)]">{compact ? "Check important numbers in Sources." : "Answers can be wrong. Check important numbers in Sources."}</p>
+              <p className="py-2 text-center text-xs leading-4 text-[var(--soft)]">
+                {compact ? "Check important numbers in Sources." : "Answers can be wrong. Check important numbers in Sources."}
+                <Allowance c={c} compact={compact} className={compact ? "ml-1.5" : "block sm:ml-1.5 sm:inline"} />
+              </p>
             </div>
           </>
         )}

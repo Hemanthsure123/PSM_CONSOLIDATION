@@ -1,10 +1,10 @@
 import "server-only";
 import { createHash } from "node:crypto";
-import { istDay, paidBudgetUsd, paidFeatureAllowed } from "@/lib/llm/usage";
+import { chatCapInr, chatPaidLeft, chatPaidSpentUsd, paidBudgetUsd, paidFeatureAllowed, usdInr } from "@/lib/llm/usage";
 
 /**
- * "Ask the pool" — in-process state: the answer cache (keyed by data version), the chat's daily AI
- * spend (paid key first while under CHAT_DAILY_USD), and a ring buffer of recent question traces for
+ * "Ask the pool" — in-process state: the answer cache (keyed by data version), which AI keys the
+ * chat may use now, how many messages are left today, and a ring buffer of recent question traces for
  * the live metrics endpoint (/api/chat/metrics: p50 / p95 per stage, cache hits, verifier pass rate).
  * Step 1 keeps these in memory only (no migration); a restart clears them.
  */
@@ -34,11 +34,10 @@ interface State {
   cache: Map<string, { at: number; events: unknown[] }>;
   plans: Map<string, { at: number; plan: unknown }>;
   traces: Trace[];
-  spend: { day: string; usd: number };
 }
 
 const g = globalThis as unknown as { __chatState?: State };
-const state = (): State => (g.__chatState ??= { cache: new Map(), plans: new Map(), traces: [], spend: { day: "", usd: 0 } });
+const state = (): State => (g.__chatState ??= { cache: new Map(), plans: new Map(), traces: [] });
 
 const CACHE_MAX = 300;
 const CACHE_TTL_MS = 6 * 60 * 60_000;
@@ -94,32 +93,44 @@ export function planPut(key: string, plan: unknown): void {
   while (p.size > PLAN_MAX) p.delete(p.keys().next().value as string);
 }
 
-export function chatDailyBudget(): number {
-  const v = Number(process.env.CHAT_DAILY_USD ?? "1");
-  return Number.isFinite(v) && v >= 0 ? v : 1;
+/** "paid": paid key first (a `--paid` test run) · "free-first": free keys, then the paid key under the daily cap · "free-only". */
+export type ChatKeys = "paid" | "free-first" | "free-only";
+/** The same as the key pool's order for one call (its default is: free keys, then the paid key). */
+export const keyOrder = (k: ChatKeys): "paid" | "free-only" | undefined => (k === "free-first" ? undefined : k);
+
+/** Is the paid key switched on for the chat at all (CHAT_PAID_KEY, GEMINI_PAID_FEATURES, CHAT_DAILY_INR)? */
+export const chatPaidOn = (): boolean => paidBudgetUsd() > 0 && chatCapInr() > 0 && paidFeatureAllowed("chat");
+
+/** Free keys only, unless the paid key is switched on for the chat and today's cap (CHAT_DAILY_INR) isn't used up. */
+export function chatKeyPreference(): ChatKeys {
+  if (!chatPaidOn() || chatPaidLeft() <= 0) return "free-only";
+  return process.env.CHAT_PAID_KEY === "on" ? "paid" : "free-first";
 }
 
-export function chatSpentToday(): number {
-  const s = state().spend;
-  if (s.day !== istDay()) {
-    s.day = istDay();
-    s.usd = 0;
-  }
-  return s.usd;
+/** What one message costs on the paid key before this server has measured it, and how many messages that guess weighs. */
+const MESSAGE_USD = 0.006;
+const MESSAGE_WEIGHT = 20;
+
+/** The average message on the paid key: list price, so messages the free keys answered count the same. */
+export function messageCostUsd(costs: number[]): number {
+  const real = costs.filter((c) => c > 0);
+  return (MESSAGE_USD * MESSAGE_WEIGHT + real.reduce((a, b) => a + b, 0)) / (MESSAGE_WEIGHT + real.length);
 }
 
-export function addChatSpend(usd: number): void {
-  chatSpentToday();
-  state().spend.usd += Math.max(0, usd || 0);
+export interface Allowance {
+  /** Messages today's rupee cap still pays for, on top of the free ones; null when the paid key is off for the chat. */
+  left: number | null;
+  /** Who answers now: the main AI, the free keys alone (the cap is used up), or only the weaker backup AI. */
+  mode: "normal" | "free-only" | "backup";
+  capInr: number;
+  spentInr: number;
 }
 
-/**
- * Free keys only, unless CHAT_PAID_KEY=on (a `--paid` test run) and GEMINI_PAID_DAILY_USD is above 0. Then the paid key first while the chat is
- * under its daily budget, then the default order (free first).
- */
-export function chatKeyPreference(): "paid" | "free-only" | undefined {
-  if (paidBudgetUsd() <= 0 || !paidFeatureAllowed("chat")) return "free-only";
-  return chatSpentToday() < chatDailyBudget() ? "paid" : "free-only"; // its share is used up: the rest of the paid limit is for the other features
+/** Free messages can't be counted (Google doesn't say how many are left), so `left` is what the cap pays for after them. */
+export function allowance(ready: { free: boolean; paid: boolean }): Allowance {
+  const on = chatPaidOn();
+  const left = on && ready.paid ? Math.floor(chatPaidLeft() / messageCostUsd(state().traces.map((t) => t.costUsd))) : on ? 0 : null;
+  return { left, mode: left ? "normal" : ready.free ? (on ? "free-only" : "normal") : "backup", capInr: chatCapInr(), spentInr: Math.round(chatPaidSpentUsd() * usdInr() * 100) / 100 };
 }
 
 export function recordTrace(t: Trace): void {
@@ -162,7 +173,7 @@ export function metricsSummary() {
     feedback: { up: list.filter((t) => t.feedback === "up").length, down: list.filter((t) => t.feedback === "down").length },
     intents: list.reduce<Record<string, number>>((m, t) => ((m[t.intent] = (m[t.intent] ?? 0) + 1), m), {}),
     latencyMs: latency,
-    costUsd: { today: chatSpentToday(), budget: chatDailyBudget(), avgPerQuestion: list.length ? list.reduce((s, t) => s + t.costUsd, 0) / list.length : null },
+    costUsd: { paidToday: chatPaidSpentUsd(), cap: chatCapInr() / usdInr(), avgPerQuestion: list.length ? list.reduce((s, t) => s + t.costUsd, 0) / list.length : null },
     recent: list.slice(-20).reverse(),
   };
 }

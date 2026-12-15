@@ -29,7 +29,9 @@ import { citationIds, falseNone, groupsCalledRows, misboundNumbers, notTheirs, r
 import { buildBatch } from "../src/lib/chat/executor";
 import { ENTITIES, GLOSSARY, setCompanyAliases, withClause } from "../src/lib/chat/semantic-model";
 import { blockForPrompt, overviewLead, safeLead } from "../src/lib/chat/evidence";
-import { paidFeatureAllowed } from "../src/lib/llm/usage";
+import { chatCapInr, chatPaidLeft, loadChatSpend, paidFeatureAllowed, recordLlmCall, usdInr } from "../src/lib/llm/usage";
+import { allowance, chatKeyPreference, keyOrder, messageCostUsd } from "../src/lib/chat/stats";
+import { allowanceText } from "../src/components/chat/allowance";
 import { looseQuery, searchSql, tsQuery } from "../src/lib/chat/search";
 import { cellShown, groupByAge, plainWords, titleFrom, type Chat } from "../src/components/chat/types";
 import { formsOf, normSkill, SKILL_FORMS } from "../src/lib/chat/skills";
@@ -913,7 +915,57 @@ ok("the paid key: never for the chat, and only for the listed features", () => {
   assert.deepEqual(["chat", "chat-embed", "domain_screening", "prep_document"].map(paidFeatureAllowed), [false, false, true, true]);
   process.env.GEMINI_PAID_FEATURES = "domain_screening, jd_autofill";
   assert.deepEqual(["chat", "jd_autofill", "domain_screening", "prep_document"].map(paidFeatureAllowed), [false, true, true, false]);
+  process.env.GEMINI_PAID_FEATURES = "domain_screening,chat";
+  process.env.CHAT_PAID_KEY = "after-free";
+  assert.deepEqual(["chat", "chat-embed", "chat-eval-judge"].map(paidFeatureAllowed), [true, false, false]);
   for (const k of ["CHAT_PAID_KEY", "GEMINI_PAID_FEATURES"]) keep[k] === undefined ? delete process.env[k] : (process.env[k] = keep[k]);
+});
+
+ok("the chat's rupee cap: free keys first, the paid key under the cap, then free keys only", () => {
+  const keep = { ...process.env };
+  const names = ["CHAT_PAID_KEY", "GEMINI_PAID_FEATURES", "CHAT_DAILY_INR", "USD_INR", "GEMINI_PAID_DAILY_USD", "DATABASE_URL"];
+  const g = globalThis as Record<string, unknown>;
+  const saved = [g.__chatPaidSpend, g.__llmMeter];
+  g.__chatPaidSpend = g.__llmMeter = undefined;
+  for (const k of names) delete process.env[k];
+  const ready = { free: true, paid: true };
+  const spend = (feature: string, tier: "paid" | "free", usd: number) => recordLlmCall({ provider: "gemini", model: "gemini-3.5-flash-lite", tier, feature, ok: true, usage: { input: (usd / 0.3) * 1e6, cached: 0, output: 0, thinking: 0 } });
+  assert.equal(chatKeyPreference(), "free-only"); // switched off unless asked for
+  assert.equal(allowance(ready).left, null);
+  Object.assign(process.env, { CHAT_PAID_KEY: "after-free", GEMINI_PAID_FEATURES: "domain_screening,chat" });
+  void loadChatSpend(); // no database here: starts at 0
+  assert.deepEqual([chatCapInr(), usdInr()], [85, 95]);
+  assert.equal(chatKeyPreference(), "free-first");
+  assert.equal(keyOrder("free-first"), undefined);
+  const full = allowance(ready).left!;
+  assert.ok(full > 100 && full < 200, String(full));
+  spend("domain_screening", "paid", 2); // another feature's money
+  spend("chat", "free", 2); // a free call costs nothing
+  assert.equal(allowance(ready).left, full);
+  spend("chat", "paid", 0.4);
+  assert.equal(allowance(ready).spentInr, 38);
+  assert.ok(allowance(ready).left! < full);
+  spend("chat", "paid", 0.5); // 0.90 of 0.895 dollars
+  assert.equal(chatPaidLeft(), 0);
+  assert.equal(chatKeyPreference(), "free-only");
+  assert.deepEqual([allowance(ready).left, allowance(ready).mode, allowance({ free: false, paid: true }).mode], [0, "free-only", "backup"]);
+  process.env.CHAT_DAILY_INR = "0";
+  assert.equal(chatKeyPreference(), "free-only");
+  [g.__chatPaidSpend, g.__llmMeter] = saved;
+  for (const k of names) keep[k] === undefined ? delete process.env[k] : (process.env[k] = keep[k]);
+});
+
+ok("messages left: plain words for every state", () => {
+  const a = { asked: 12, left: 140, mode: "normal" as const, capInr: 85, spentInr: 3.4 };
+  assert.equal(allowanceText(a).text, "12 asked today · about 140 messages left today");
+  assert.match(allowanceText(a).title, /₹3\.40 of today's ₹85 used/);
+  assert.equal(allowanceText(a, true).text, "about 140 messages left");
+  assert.equal(allowanceText({ ...a, left: 1 }, true).text, "about 1 message left");
+  assert.match(allowanceText({ ...a, left: 0, mode: "free-only" }).text, /free AI only/);
+  assert.match(allowanceText({ ...a, left: 0, mode: "backup" }).text, /backup AI/);
+  assert.equal(allowanceText({ ...a, asked: null, left: null }).text, "");
+  assert.ok(Math.abs(messageCostUsd([]) - 0.006) < 1e-9);
+  assert.ok(messageCostUsd(Array(200).fill(0.002)) < 0.0025);
 });
 
 ok("interview questions: later in the week, typos, and the whole pipeline", () => {

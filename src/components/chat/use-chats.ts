@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { deleteAllChats, deleteChat, loadChats, saveChat } from "./chat-store";
+import type { AllowanceInfo } from "./allowance";
 import { titleFrom, type Chat, type ChatState, type Evidence, type Msg, type SourceAge, type Verification } from "./types";
 
 /**
@@ -14,6 +15,8 @@ export interface Chats {
   active: Chat | null;
   activeId: string | null;
   busy: boolean;
+  /** Messages left today; null until known. */
+  allowance: AllowanceInfo | null;
   open: (id: string | null) => void;
   send: (question: string) => void;
   /** Replaces the question at this index and asks again from there. */
@@ -231,6 +234,26 @@ export function useChats(opts: { initialId?: () => string | null; onOpen?: (id: 
     [update],
   );
 
+  // messages left today: read on open, when the window is focused again, and after each answer (a second later, once it is logged)
+  const [allowance, setAllowance] = React.useState<AllowanceInfo | null>(null);
+  const writing = chats.some((c) => c.msgs[c.msgs.length - 1]?.streaming);
+  React.useEffect(() => {
+    if (writing) return;
+    let alive = true;
+    const read = () =>
+      void fetch("/api/chat/allowance")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((a: AllowanceInfo | null) => alive && a && setAllowance(a))
+        .catch(() => {});
+    const timer = setTimeout(read, 1000);
+    window.addEventListener("focus", read);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+      window.removeEventListener("focus", read);
+    };
+  }, [writing]);
+
   const active = chats.find((c) => c.id === activeId) ?? null;
-  return { loaded, chats, active, activeId, busy: !!active?.msgs[active.msgs.length - 1]?.streaming, open, send, edit, retry, stop, rename, remove, removeAll, feedback };
+  return { loaded, chats, active, activeId, busy: !!active?.msgs[active.msgs.length - 1]?.streaming, allowance, open, send, edit, retry, stop, rename, remove, removeAll, feedback };
 }

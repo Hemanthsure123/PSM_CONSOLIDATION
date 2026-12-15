@@ -2,8 +2,8 @@ import "server-only";
 import { hasProviderKeys, pooledChatJson } from "@/lib/key-pool";
 
 /**
- * "Ask the pool" — the last steps when Gemini can't answer. The order is: the paid Gemini key (only when
- * GEMINI_PAID_DAILY_USD allows it) → the free Gemini keys → Groq's free model (answers only) → Mistral's free models.
+ * "Ask the pool" — the last steps when Gemini can't answer. The order is: the free Gemini keys → the paid
+ * Gemini key up to CHAT_DAILY_INR a day (CHAT_PAID_KEY=after-free) → Groq's free model (answers only) → Mistral's free models.
  *
  * Measured 2026-12-14: Groq's gpt-oss-120b is a strong, very fast writer, but our one key may use 8,000 tokens a minute, so it
  * fits one answer a minute and never a plan (12,600 tokens). Mistral (2026-12-13): Ministral 14B and 8B answer on all our keys,

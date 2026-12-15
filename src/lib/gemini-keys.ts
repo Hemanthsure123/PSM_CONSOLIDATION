@@ -5,7 +5,7 @@ import { getGeminiForKey } from "@/lib/gemini";
 import { env } from "@/lib/env";
 import { llmContext, llmFeature } from "@/lib/llm/context";
 import { isProModel } from "@/lib/llm/pricing";
-import { geminiUsage, paidBudgetLeft, paidFeatureAllowed, recordLlmCall } from "@/lib/llm/usage";
+import { chatPaidLeft, geminiUsage, isChatFeature, paidBudgetLeft, paidFeatureAllowed, recordLlmCall } from "@/lib/llm/usage";
 
 /**
  * Round-robin Gemini key rotation — powers ALL Gemini analysis (resume
@@ -118,6 +118,7 @@ function paidAllowed(state: KeyState, model: string, feature?: string): boolean 
   if (!state.paid) return true;
   if (!paidFeatureAllowed(llmFeature(feature))) return false;
   if (paidBudgetLeft() <= 0) return false;
+  if (isChatFeature(llmFeature(feature)) && chatPaidLeft() <= 0) return false; // the chat's own daily cap in rupees
   if (/^gemini-3\.5-flash(?!-lite)/i.test(model)) return false;
   return !isProModel(model) || Boolean(llmContext()?.allowPaidPro);
 }
@@ -469,6 +470,14 @@ export async function geminiJsonForModel(parts: Parts, model: string, opts: Gemi
   };
 }
 
+/** "Ask the pool": can a free key / the paid key answer with one of these models? Keys out for hours count as no, a busy minute as yes. */
+export function geminiKeysReady(models: string[]): { free: boolean; paid: boolean } {
+  const soon = Date.now() + 10 * 60_000;
+  const ok = (k: KeyState) => k.cooldownUntil <= soon && models.some((m) => (k.modelCooldown?.[m] ?? 0) <= soon);
+  const { keys } = getPool();
+  return { free: keys.some((k) => !k.paid && ok(k)), paid: keys.some((k) => k.paid && ok(k)) };
+}
+
 /** Keys that are configured and not parked as dead/invalid right now. */
 export function geminiUsableKeyCount(): number {
   const now = Date.now();
@@ -519,6 +528,7 @@ export async function* geminiStreamText(
         { timeout: opts.timeoutMs ?? 60_000 },
       );
       let started = false;
+      let written = 0;
       try {
         const res = await model.generateContentStream(parts, { signal: opts.signal });
         res.response.catch(() => {}); // a stopped answer rejects this too, and nobody is waiting for it any more
@@ -532,13 +542,16 @@ export async function* geminiStreamText(
           }
           if (!text) continue;
           started = true;
+          written += text.length;
           yield { type: "text", text };
         }
         if (!opts.signal?.aborted) {
           const final = await res.response;
           recordLlmCall({ provider: "gemini", model: modelName, tier, feature, ok: true, usage: geminiUsage(final.usageMetadata) });
         } else {
-          recordLlmCall({ provider: "gemini", model: modelName, tier, feature, ok: true });
+          // stopped halfway: Google gives no count, but what was sent and written is billed (about 4 characters a token)
+          const chars = JSON.stringify(parts).length + String(opts.systemInstruction ?? "").length;
+          recordLlmCall({ provider: "gemini", model: modelName, tier, feature, ok: true, usage: { input: Math.ceil(chars / 4), cached: 0, output: Math.ceil(written / 4), thinking: 0 } });
         }
         yield { type: "done", model: modelName, key: `…${state.key.slice(-4)}`, paid: Boolean(state.paid) };
         return;
@@ -573,8 +586,8 @@ export const embedQueryText = (q: string) => `task: search result | query: ${q}`
 export const embedDocumentText = (title: string, text: string) => `title: ${title || "none"} | text: ${text}`;
 
 /**
- * Embeds texts (already in one of the formats above) with Gemini embedding 2 at 768 dimensions (unit length), up to 100 per request. Candidate
- * text (resumes, feedback) goes to the paid key first (not used for training), free keys only as overflow.
+ * Embeds texts (already in one of the formats above) with Gemini embedding 2 at 768 dimensions (unit length), up to 100 per request. Free keys
+ * first, then the paid key when the chat may use it (CHAT_PAID_KEY=on: paid key first).
  * Returns null when no key could do it. Usage is metered like any other call (feature "chat-embed").
  */
 export async function geminiEmbed(texts: string[], feature = "chat-embed"): Promise<number[][] | null> {
@@ -586,7 +599,7 @@ export async function geminiEmbed(texts: string[], feature = "chat-embed"): Prom
   for (let i = 0; i < texts.length; i += 100) {
     const batch = texts.slice(i, i + 100);
     let done: number[][] | null = null;
-    for (const state of visitOrder(pool, feature, "paid")) {
+    for (const state of visitOrder(pool, feature, process.env.CHAT_PAID_KEY === "on" ? "paid" : undefined)) {
       if (state.cooldownUntil > now) continue;
       if (!paidAllowed(state, EMBED_MODEL, feature)) continue;
       try {
