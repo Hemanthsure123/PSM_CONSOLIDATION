@@ -49,6 +49,14 @@ const KEEP = new RegExp(
   String.raw`^(?:(?:academic |personal |key |major |minor |mini |main |final year |selected |technical |college |capstone |notable |other |relevant |software |web |freelance |team )?projects?(?: work| details| undertaken| highlights| experience)?|(?:(?:work|professional|internship|industry|industrial|relevant|research) )?(?:experience|experiences)|internships?(?: experience)?|employment(?: history)?|work history|career history|education(?:al)?(?: details| qualifications?| background)?|academic (?:details|qualifications?|background|profile|achievements)|qualifications?|certifications?(?: (?:&|and) (?:courses|trainings?|achievements))?|certificates|licenses? (?:&|and) certifications|trainings?|achievements?|accomplishments|awards?(?: (?:&|and) (?:honou?rs|achievements|recognitions?))?|honou?rs|recognitions?|publications?|research(?: work| papers?)?|hackathons?|competitions|open[ -]?source(?: contributions?)?|contributions|positions? of responsibility|leadership(?: experience)?|extra[ -]?curricular(?: activities)?|co[ -]?curricular(?: activities)?|volunteer(?:ing| experience| work)?|declaration|personal (?:details|information)|contact(?: details| info(?:rmation)?)?|references|strengths|links|profiles|coding profiles|online profiles)${JOIN}$`,
 );
 
+/**
+ * A work heading with the candidate's own words in front: "ML Projects", "Key Engineering Projects", "Full-Stack & Generative
+ * AI Projects", "Technical Experience". Until 17 Dec 2026 these weren't recognised, and the projects under them were thrown
+ * away with the Skills list above (a candidate with two deep-learning projects was scored 45 for it).
+ */
+const NAMED_WORK =
+  /^(?!(?:view|see|these|those|this|my|all|of|in|on|for|with|built|build|building|developed|led|managed|worked|working|completed|delivered|multiple|several|various|many|few|no|and|hands)\b)(?:[a-z0-9][a-z0-9+#.\/&-]* |& ){1,5}(?:projects|experiences?|internships|hackathons)(?: \(?continued\)?| \(?contd\.?\)?)?$/;
+
 /** "Skills: React, Node" / "Technical Skills - Java" — a labelled skills line outside projects and experience. */
 const SKILL_LABEL = /^\s*(?:[•\-*·▪●◦]\s*)?(?:technical |key |core |soft |programming |relevant )?skills?(?: set)?\s*[:\-–—|]/i;
 
@@ -68,11 +76,13 @@ function kindOf(line: string): Kind {
   const key = headingKey(line);
   if (!key || key.length > 48) return null;
   for (const [name, re] of DROP) if (re.test(key)) return name;
-  return KEEP.test(key) ? "keep" : null;
+  return KEEP.test(key) || NAMED_WORK.test(key) ? "keep" : null;
 }
 
 /** Projects / experience — a labelled "Skills:" line there describes the work, so it stays. */
-const WORK_SECTION = /^(?:.*projects?.*|.*experience.*|internships?.*|employment.*|work history|career history|open[ -]?source.*|contributions|hackathons?)$/;
+const WORK_SECTION = /^(?:.*projects?.*|.*experience.*|internships?.*|employment.*|work history|career history|open[ -]?source.*|contributions|hackathons?|.*research.*|publications?.*)$/;
+/** Achievements, awards, competitions: not work, but they tell strong people apart. */
+const ACHIEVEMENT_SECTION = /^(?:achievements?|accomplishments|awards?|honou?rs|recognitions?|competitions|academic achievements)\b.*$/;
 
 export interface WorkText {
   /** Only the projects / experience / internships / open-source sections. */
@@ -105,7 +115,33 @@ export function workText(resume: string): WorkText {
     if (inWork) out.push(line);
   });
   if (!found || sideBySide) return { text: "", trusted: false };
-  return { text: out.join("\n"), trusted: true };
+  const text = out.join("\n");
+  return workIsHidden(resume, text.length) ? { text: "", trusted: false } : { text, trusted: true };
+}
+
+/** A work section this long is taken as complete. */
+const FULL_WORK = 1_500;
+
+/**
+ * Designed résumés (Canva and the like) can come out of the PDF in the wrong order: the headings first and the projects
+ * below "Certifications" or "Skills". Their work section then holds one project or none (44 of 1,388 real résumés,
+ * 17 Dec 2026), so it isn't trusted when it is short and more text than that sits under the other headings.
+ */
+function workIsHidden(resume: string, work: number): boolean {
+  if (work >= FULL_WORK) return false;
+  const evidence = evidenceText(resume).text.length;
+  return evidence - work > Math.max(1_200, work) || resume.length - evidence > 1_800;
+}
+
+/** The achievements / awards sections only ("" when there is none). */
+export function achievementsText(resume: string): string {
+  const out: string[] = [];
+  let on = false;
+  for (const line of (resume ?? "").split(/\r?\n/)) {
+    if (kindOf(line)) on = ACHIEVEMENT_SECTION.test(headingKey(line));
+    else if (on) out.push(line);
+  }
+  return out.join("\n").slice(0, 900);
 }
 
 export function evidenceText(resume: string): EvidenceText {

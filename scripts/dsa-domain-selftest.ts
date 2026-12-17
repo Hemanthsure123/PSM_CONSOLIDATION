@@ -111,7 +111,7 @@ const chef = snap(null, null, { solved: 150, contests: 15, rating: 1800, maxRati
 ok("CodeChef-only profile scores 35", chef.score === 35, chef.score);
 const pool = [cand("A", 70, manav), cand("B", 90, snap(null, null, null)), cand("C", 75, chef), cand("D", 40, manav)];
 const opts = {
-  domain: "Backend", topN: 10, limitToTopN: false, runName: "t", resumesScanned: 4, useDsa: true, useGithub: false,
+  domain: "Backend", runName: "t", resumesScanned: 4, useDsa: true, useGithub: false,
   showDomainCommit: false, showStats: false, generateReport: false, minCommits: 0, mandatoryActive: false,
   requireExperience: false, checkPresentation: false, minPresentation: 0,
 };
@@ -160,7 +160,7 @@ const opts = {
     ratings: { codeforces: 1584, codechef: 1666, leetcode: null },
     githubCommits2y: 0, lastDomainCommit: null, showCoding: true,
   };
-  const html = buildDomainReportHtml({ runName: "t", domain: "Backend", resumesScanned: 1, candidatesConsidered: 1, candidates: [card], showStats: false, limitedToTopN: false });
+  const html = buildDomainReportHtml({ runName: "t", domain: "Backend", resumesScanned: 1, candidatesConsidered: 1, candidates: [card], showStats: false });
   ok("card shows the DSA score", html.includes("<b>71</b><i>DSA score /100</i>"));
   ok("card shows CF solved + rating", html.includes("<b>200</b><i>Codeforces · rating 1,584</i>"));
   ok("card shows CodeChef", html.includes("<b>100</b><i>CodeChef · rating 1,666</i>"));

@@ -83,7 +83,6 @@ export async function validate(ctx: RunContext, final = true): Promise<Validated
           domain: ctx.plan.brief,
           mandatory: ctx.plan.mandatory,
           settings: {
-            topN: ctx.plan.topN,
             dsa: ctx.plan.dsa,
             github: ctx.plan.github,
             review: ctx.plan.review,
@@ -92,7 +91,7 @@ export async function validate(ctx: RunContext, final = true): Promise<Validated
             internalFirst: true,
             engine: ctx.plan.engine ?? null,
           },
-          topN: ctx.plan.topN,
+          topN: null,
           runBy: "automation",
           startedAt,
           runMs: Math.max(0, Date.now() - new Date(startedAt).getTime()),
@@ -106,8 +105,6 @@ export async function validate(ctx: RunContext, final = true): Promise<Validated
     : undefined;
   const built = await buildDomainReport(candidates, {
     domain: ctx.plan.domainName,
-    topN: ctx.plan.topN ?? 10,
-    limitToTopN: ctx.plan.topN !== null,
     runName: `${ctx.job.companyName || ctx.plan.sourceTitle} — automation`,
     resumesScanned: all.filter((c) => c.state !== "duplicate").length,
     useDsa: ctx.plan.dsa.use,
@@ -122,6 +119,8 @@ export async function validate(ctx: RunContext, final = true): Promise<Validated
     checkPresentation: false,
     minPresentation: 0,
     poolChecked: true,
+    unscored: all.filter((c) => c.state === "error" || c.state === "pending").length,
+    notResumes: all.filter((c) => c.state === "invalid").length,
     ledger,
   });
   if (!built.ok) throw new JobError(`Ranking failed: ${built.error}`, true);
@@ -153,7 +152,7 @@ export async function validate(ctx: RunContext, final = true): Promise<Validated
   const shortlisted = report.candidates.filter((c) => c.shortlisted).length;
   const verdict = jobVerdict({
     shortlisted,
-    requested: ctx.plan.topN,
+    requested: null,
     unscored: final ? stats.unscored : 0,
     flaggedShortlisted: [...flags.entries()].filter(([id, f]) => shortlistedIds.has(id) && f.length).length,
     briefSource: ctx.plan.briefSource,
@@ -165,6 +164,12 @@ export async function validate(ctx: RunContext, final = true): Promise<Validated
     `${final ? "" : "Shortlist final before the full screening: "}${shortlisted} shortlisted of ${stats.scored} scored; ${verdict.status}${verdict.reasons.length ? `: ${verdict.reasons.join("; ")}` : ""}.` +
       (possibleMisses ? ` ${possibleMisses} not shortlisted marked "possible miss" by the second opinion.` : ""),
   );
+  await logEvent(
+    ctx.job.id,
+    "validating",
+    report.coverage.complete ? "info" : "warn",
+    `Nobody strong left out? ${report.bands.strong} strong, ${report.bands.good} good, ${report.bands.possible} possible. ${report.coverage.checks.map((c) => `${c.ok ? "OK" : "CHECK"}: ${c.text}`).join(" ")}`,
+  ).catch(() => undefined);
   return { report, flags, sourceTabOf, unscored, status: verdict.status, reasons: verdict.reasons, stats };
 }
 
@@ -279,7 +284,7 @@ export async function deliver(ctx: RunContext, v: Validated, only: "shortlist" |
     destinationUrl: `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit#gid=${written.gid}`,
     sourceTitle: ctx.plan.sourceTitle,
     shortlisted: v.report.candidates.filter((c) => c.shortlisted).length,
-    requested: ctx.plan.topN,
+    requested: null,
     read: v.stats.read,
     scored: v.stats.scored,
     notResumes: v.stats.notResumes,

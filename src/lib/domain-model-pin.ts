@@ -8,12 +8,12 @@
  */
 
 /** How far below the bar a fallback score can be and still be worth re-scoring. */
-export const PIN_MARGIN = 10;
+export const PIN_MARGIN = 20;
 /** At most this many re-scores per run (free-tier quotas). */
-export const PIN_LIMIT = 40;
+export const PIN_LIMIT = 120;
 
 /** First-choice providers, best first: the run's main model is the commonest model of the best provider used. */
-const PROVIDER_ORDER = ["gemini", "openai"];
+const PROVIDER_ORDER = ["anthropic", "gemini", "openai"];
 
 const providerOf = (scoredBy: string) => scoredBy.split("/")[0]?.toLowerCase() ?? "";
 
@@ -32,12 +32,12 @@ export function mainModel(scoredBy: readonly string[]): string {
 
 /** "gemini/gemini-3.6-flash" → "gemini:gemini-3.6-flash" (the judge's chain format); "" when it isn't one. */
 export function chainFor(scoredBy: string): string {
-  const m = /^(gemini|openai|mistral|groq)\/([A-Za-z0-9._-]{1,60})$/.exec(scoredBy.trim());
+  const m = /^(gemini|anthropic|openai|mistral|groq)\/([A-Za-z0-9._-]{1,60})$/.exec(scoredBy.trim());
   return m ? `${m[1]}:${m[2]}` : "";
 }
 
 /** A chain the analyze route accepts from the browser: exactly one known provider:model. */
-export const PINNED_CHAIN = /^(gemini|openai|mistral|groq):[A-Za-z0-9._-]{1,60}$/;
+export const PINNED_CHAIN = /^(gemini|anthropic|openai|mistral|groq):[A-Za-z0-9._-]{1,60}$/;
 
 export interface PinPlan<T> {
   /** The run's main model ("" = nothing scored). */

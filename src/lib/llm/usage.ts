@@ -14,7 +14,8 @@ import { release117SchemaReady } from "@/lib/mobile/pool/schema";
  * before migration 026 the meter only keeps today's paid spend in memory.
  */
 
-export type LlmProvider = "gemini" | "openai" | "mistral" | "groq";
+/** "anthropic" (Claude) is a paid key: its list cost is real spend, kept apart from the paid Gemini budget. */
+export type LlmProvider = "gemini" | "openai" | "mistral" | "groq" | "anthropic";
 export type KeyTier = "free" | "paid";
 
 interface Row {
@@ -38,6 +39,8 @@ interface Meter {
   timer: NodeJS.Timeout | null;
   paid: { day: string; spent: number; loadedFor: string | null };
   alerted: Set<string>;
+  /** When app.llm_usage last refused provider 'anthropic' (before migration 032). */
+  anthropicBlockedAt?: number;
 }
 
 const g = globalThis as unknown as { __llmMeter?: Meter };
@@ -50,6 +53,8 @@ const meter = (): Meter =>
   });
 
 const FLUSH_MS = 20_000;
+/** How long Claude's rows are held back after app.llm_usage refused them, before trying again. */
+const ANTHROPIC_RECHECK_MS = 10 * 60_000;
 
 /** YYYY-MM-DD in India time. */
 export function istDay(at = Date.now()): string {
@@ -76,10 +81,16 @@ export async function loadPaidSpend(): Promise<void> {
   p.loadedFor = p.day;
   try {
     if (!(await release117SchemaReady())) return;
-    const rows = await query<{ usd: string | null }>("select sum(cost_usd)::text as usd from app.llm_usage where day = $1 and tier = 'paid'", [p.day]);
+    // The paid GEMINI key's budget: Claude's spend (also tier 'paid') is not part of it.
+    const rows = await query<{ usd: string | null }>(
+      "select sum(cost_usd)::text as usd from app.llm_usage where day = $1 and tier = 'paid' and provider = 'gemini'",
+      [p.day],
+    );
     const stored = Number(rows[0]?.usd ?? 0);
     // What is in memory but not flushed yet is added on top of what the database has.
-    const pending = [...meter().rows.values()].filter((r) => r.day === p.day && r.tier === "paid").reduce((s, r) => s + r.cost, 0);
+    const pending = [...meter().rows.values()]
+      .filter((r) => r.day === p.day && r.tier === "paid" && r.provider === "gemini")
+      .reduce((s, r) => s + r.cost, 0);
     if (Number.isFinite(stored)) p.spent = Math.max(p.spent, stored + pending);
   } catch {
     p.loadedFor = null;
@@ -159,7 +170,12 @@ export function recordLlmCall(c: LlmCall): void {
       row.cached += u.cached;
       row.output += u.output;
       row.thinking += u.thinking;
-      if (c.provider !== "gemini") {
+      if (c.provider === "anthropic") {
+        // Claude runs on a paid key: list cost is what was spent (never counted in the Gemini budget).
+        const split = costSplit(c.provider, model, u);
+        row.list += split.input + split.output;
+        row.cost += split.input + split.output;
+      } else if (c.provider !== "gemini") {
         // OpenAI / Mistral run on free allowances: list cost only ("what it would cost").
         const split = costSplit(c.provider, model, u);
         row.list += split.input + split.output;
@@ -243,8 +259,16 @@ export async function flushLlmUsage(): Promise<void> {
     for (const [k, r] of m.rows) if (r.day !== today) m.rows.delete(k);
     return;
   }
-  const rows = [...m.rows.values()];
-  m.rows.clear();
+  // Before migration 032, app.llm_usage refuses provider 'anthropic': Claude's rows then stay in memory
+  // (today's only) so they never block the other providers' rows.
+  const claudeBlocked = Date.now() - (m.anthropicBlockedAt ?? 0) < ANTHROPIC_RECHECK_MS;
+  if (claudeBlocked) {
+    const today = istDay();
+    for (const [k, r] of m.rows) if (r.provider === "anthropic" && r.day !== today) m.rows.delete(k);
+  }
+  const rows = [...m.rows.values()].filter((r) => !(claudeBlocked && r.provider === "anthropic"));
+  if (!rows.length) return;
+  for (const r of rows) m.rows.delete(`${r.day}|${r.feature}|${r.provider}|${r.model}|${r.tier}`);
   try {
     await query(
       `insert into app.llm_usage (day, feature, provider, model, tier, calls, failures, input_tokens, cached_tokens, output_tokens, thinking_tokens, cost_usd, list_cost_usd)
@@ -280,12 +304,20 @@ export async function flushLlmUsage(): Promise<void> {
         for (const f of ["calls", "failures", "input", "cached", "output", "thinking", "cost", "list"] as const) now[f] += r[f];
       }
     }
-    console.warn("[llm-usage] write failed:", err instanceof Error ? err.message.slice(0, 160) : err);
+    const checkViolation = (err as { code?: unknown } | null)?.code === "23514";
+    const claudeRefused = checkViolation && rows.some((r) => r.provider === "anthropic");
+    if (claudeRefused) {
+      // Migration 032 not applied yet: hold Claude's rows back and write the rest on the next flush.
+      if (!m.anthropicBlockedAt) console.warn("[llm-usage] app.llm_usage does not accept provider 'anthropic' yet (migration 032); Claude usage kept in memory.");
+      m.anthropicBlockedAt = Date.now();
+    } else {
+      console.warn("[llm-usage] write failed:", err instanceof Error ? err.message.slice(0, 160) : err);
+    }
     if (!m.timer) {
       m.timer = setTimeout(() => {
         m.timer = null;
         void flushLlmUsage();
-      }, FLUSH_MS * 3);
+      }, claudeRefused ? 1_000 : FLUSH_MS * 3);
       m.timer.unref?.();
     }
   }

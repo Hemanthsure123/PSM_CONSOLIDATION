@@ -202,22 +202,19 @@ const opts: RankOptions = {
   checkPresentation: false,
   useDsa: false,
   internalFirst: false,
-  limitToTopN: true,
-  topN: 2,
 };
-const pool = [C("a", { domainScore: 62 }), C("b", { domainScore: 90 }), C("c", { domainScore: 40 }), C("d", { domainScore: 88, meetsMandatory: false }), C("e", { domainScore: 75 })];
+// d: fit under STRONG_FIT (75) and missing a must-have — dropped under the default "recall" policy too.
+const pool = [C("a", { domainScore: 62 }), C("b", { domainScore: 90 }), C("c", { domainScore: 40 }), C("d", { domainScore: 70, meetsMandatory: false }), C("e", { domainScore: 75 })];
 const r = rankCandidates(pool, opts);
 ok("ranking: bar and mandatory gate drop c and d", r.matches.map((c) => c.id).join() === "b,e,a", r.matches.map((c) => c.id));
-ok("ranking: top 2", r.ranked.map((c) => c.id).join() === "b,e");
+ok("ranking: everyone who cleared is shortlisted, no count", r.ranked.map((c) => c.id).join() === "b,e,a");
 ok("ranking: the mandatory gate is counted", r.excluded.mandatory === 1 && r.excluded.experience === 0, r.excluded);
 const outs = rankedOutcomes(r, opts);
 ok("outcomes: every candidate once", outs.length === 5 && new Set(outs.map((o) => o.id)).size === 5);
-ok("outcomes: shortlist ranks 1–2", outs[0].id === "b" && outs[0].rank === 1 && outs[0].shortlisted && outs[1].rank === 2);
-ok("outcomes: cleared but outside the top", outs[2].id === "a" && outs[2].rank === 3 && !outs[2].shortlisted && /outside the top 2/.test(outs[2].outcomeReason), outs[2]);
+ok("outcomes: shortlist ranks", outs[0].id === "b" && outs[0].rank === 1 && outs[0].shortlisted && outs[1].rank === 2);
+ok("outcomes: the third one is shortlisted too", outs[2].id === "a" && outs[2].rank === 3 && outs[2].shortlisted && outs[2].outcomeReason === "", outs[2]);
 ok("outcomes: dropped have rank 0 and a reason", outs.slice(3).every((o) => o.rank === 0 && o.outcomeReason.length > 0));
 ok("outcomes: the bar's reason names the bar", outs.some((o) => o.id === "c" && o.outcomeReason.includes(`${MIN_DOMAIN_SCORE} bar`)));
-const unlimited = rankCandidates(pool, { ...opts, limitToTopN: false });
-ok("ranking: no top-N cut keeps everyone who cleared", unlimited.ranked.length === 3);
 
 console.log(`golden-eval selftest: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

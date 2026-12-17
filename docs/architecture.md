@@ -384,7 +384,11 @@ the combined interview, a closed journey — then the person's other products th
 (`src/lib/pool/details.ts`, built from the stored records by `/api/pool/lookup`).
 
 Domain shortlisting looks up every row of the sheet first: by the phone column, then the user id column.
-It then ranks by one of two policies (the Domain panel's "Put internally assessed candidates first"):
+It then reads every resume, compares the people side by side (`lib/domain-compare.ts`: groups of 8, two or more
+readings each, one scale, a final round for the strongest) and puts each in a group: strong (75+), good (62+),
+possible, or not for the role (under 45). Everyone strong or good is shortlisted; there is no top N since 17 Dec
+2026. `lib/domain-coverage.ts` says after each run whether anything could hide a strong person. Within a group the
+order follows one of two policies (the Domain panel's "Put internally assessed candidates first"):
 
 - **Best résumé first** (web default since 2026-12-06): one bar (domain fit 55) and one order for
   everyone, by the rank score; internal standing is shown and only breaks exact ties. In the 6 Dec
@@ -400,12 +404,12 @@ It then ranks by one of two policies (the Domain panel's "Put internally assesse
 
 **One model per run** (web, fix 7): after the main pass, candidates a fallback model scored with fit 45+
 are re-scored with the run's main model (at most 40; `lib/domain-model-pin.ts`), and identical inputs
-reuse the stored judgement, so a re-run gives the same scores. The automation keeps its scores (its early
-shortlist is exact by construction) and sends near-cut candidates to a second opinion instead.
+reuse the stored judgement, so a re-run gives the same scores. Web and automation both do
+this only when the side-by-side comparison could not run.
 
 **Final-list check** (`lib/domain-crosscheck.ts`): the team's picks against the run — clear swaps (a pick
 dropped by a gate or under the bar while a left-out candidate with fit 80+ cleared every gate) and the
-share of picks inside the run's top N (target ≥ 70%).
+share of picks among the run's first N, N = the number of picks (target ≥ 70%).
 
 Either way it applies the gates the run sets (mandatory skills, experience, DSA, commits, presentation)
 to everyone, and treats a person who can't be found, or is tier 4, as external. The rank score adds a
@@ -432,7 +436,7 @@ so.
 
 **Deep project review** (`lib/domain-project-review.ts`, `/api/domain/review`):
 
-- Who: the strongest candidates who can still be shortlisted (at most 40, or about twice the top N).
+- Who: the strongest candidates who can still be shortlisted (at most 60).
 - What: their top one or two domain repositories are downloaded, and a dossier is built (file tree,
   manifests, README, then source in architectural order, 60k characters).
 - The model judges relevance, completeness and depth, and lists the features and requirements the code

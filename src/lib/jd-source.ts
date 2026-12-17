@@ -51,7 +51,7 @@ const htmlToText = (html: string) =>
 export async function readJdSource(input: JdSourceInput): Promise<JdSource> {
   const pasted = input.text.trim();
   if (!input.file) {
-    if (pasted.length < 40) return { ok: false, error: "Paste the job description (at least a few lines) or upload it.", status: 400 };
+    if (pasted.length < 20) return { ok: false, error: "Say a little more about the role (a line is enough), or upload the job description.", status: 400 };
     return { ok: true, kind: "text", name: "pasted text", text: pasted.slice(0, JD_MAX_TEXT), inline: null };
   }
   const { name, type, data } = input.file;

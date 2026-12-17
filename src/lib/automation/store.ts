@@ -438,6 +438,11 @@ export async function saveScreening(
   }
 }
 
+/** This row is the same person as a better one (the better row stays). */
+export async function markDuplicate(jobId: string, key: string, of: string): Promise<void> {
+  await query(`update automation.job_candidates set state = 'duplicate', duplicate_of = $3, updated_at = now() where job_id = $1 and key = $2`, [jobId, key, of]);
+}
+
 /** The candidate after GitHub inspection or project review. */
 export async function saveEvaluated(
   jobId: string,

@@ -252,19 +252,19 @@ async function main() {
       outcomeReason: "",
       ...o,
     }) as unknown as DomainCandidateOutcome;
-  const cfg = { topN: 3, useGithub: false, useDsa: false, mandatoryActive: true, dsaGates: { minSolved: 0, minContests: 0, minScore: 0, minRating: { leetcode: 0, codeforces: 0, codechef: 0 } } };
+  const cfg = { dsaGates: { minSolved: 0, minContests: 0, minScore: 0, minRating: { leetcode: 0, codeforces: 0, codechef: 0 } } };
   {
-    // External bar 55. Ranked clearing pool: a 95, b 90, c 80, d 75, e 70, f 66, g 60 (cut-off after c).
+    // External bar 55: only the fits close to it are doubtful.
     const pool = [c("a", 95), c("b", 90), c("c", 80), c("d", 75), c("e", 70), c("f", 66), c("g", 60), c("h", 30), c("o", 70, { meetsMandatory: false, mandatoryOverruled: ["Python"] }), c("z", 20, { meetsMandatory: false, mandatoryOverruled: ["SQL"] })];
-    const picks = secondOpinionPicks(pool, cfg);
+    const picks = secondOpinionPicks(pool);
     check("picks: an overruled must-have near the bar comes first", picks[0] === "o", picks);
     check("picks: an overruled candidate far below the bar is skipped", !picks.includes("z"), picks);
-    check("picks: the places around the top-N cut-off (3 above, 4 below)", ["a", "b", "c", "d", "e", "f", "g"].every((id) => picks.includes(id)), picks);
+    check("picks: the fits next to the bar", picks.includes("g") && !picks.includes("a"), picks);
     check("picks: a fit far below the bar isn't picked", !picks.includes("h"), picks);
-    check("picks: capped", secondOpinionPicks(Array.from({ length: 40 }, (_, i) => c(`n${i}`, 55 + (i % 5))), cfg).length === MAX_SECOND_OPINIONS);
-    check("picks: candidates with an opinion already are skipped", !secondOpinionPicks([c("a", 56, { secondOpinion: { scoredBy: "x", domainScore: 56, meetsMandatory: true, agrees: true, difference: "", at: "" } })], null).length);
-    check("picks: assessed candidates near the common bar (55) are picked", secondOpinionPicks([c("t", 50, { internal: tier(1) })], null).join() === "t");
-    check("picks: an assessed 44 is far below the common bar now", secondOpinionPicks([c("t", 44, { internal: tier(1) })], null).length === 0);
+    check("picks: capped", secondOpinionPicks(Array.from({ length: 40 }, (_, i) => c(`n${i}`, 55 + (i % 5)))).length === MAX_SECOND_OPINIONS);
+    check("picks: candidates with an opinion already are skipped", !secondOpinionPicks([c("a", 56, { secondOpinion: { scoredBy: "x", domainScore: 56, meetsMandatory: true, agrees: true, difference: "", at: "" } })]).length);
+    check("picks: assessed candidates near the common bar (55) are picked", secondOpinionPicks([c("t", 50, { internal: tier(1) })]).join() === "t");
+    check("picks: an assessed 44 is far below the common bar now", secondOpinionPicks([c("t", 44, { internal: tier(1) })]).length === 0);
   }
   {
     const first = c("a", 70);

@@ -1,4 +1,5 @@
-import { MIN_DOMAIN_SCORE, githubStrengthNotOnResume } from "@/lib/domain-scoring";
+import { GOOD_FROM } from "@/lib/domain-compare";
+import { MIN_DOMAIN_SCORE, STRONG_FIT, githubStrengthNotOnResume } from "@/lib/domain-scoring";
 import { personKeys } from "@/lib/past-interviews-text";
 import type { DomainCandidateOutcome } from "@/lib/types";
 
@@ -15,6 +16,9 @@ import type { DomainCandidateOutcome } from "@/lib/types";
 
 /** How close below the last shortlisted rank score still counts as "just below the cut". */
 export const NEAR_CUT_POINTS = 5;
+/** Compared with the pool this close under "good", or with readings this far apart: a person looks. */
+export const NEAR_GOOD_POINTS = 3;
+export const READINGS_APART = 15;
 /** A model score at least this high that the evidence check capped is worth reading by hand. */
 const CAPPED_RAW_MIN = 70;
 
@@ -35,16 +39,28 @@ export function secondLook(candidates: DomainCandidateOutcome[]): SecondLook[] {
     if (c.shortlisted) continue;
     const score = c.rankScore ?? c.domainScore;
     const reasons: string[] = [];
-    if (c.rank > 0 && Number.isFinite(cut) && score >= cut - NEAR_CUT_POINTS) {
+    if (c.compared) {
+      if (c.compared.score < GOOD_FROM && c.compared.score >= GOOD_FROM - NEAR_GOOD_POINTS) reasons.push(`Just under the "good" line: ${Math.round(c.compared.score)}/100`);
+      else if (c.compared.spread >= READINGS_APART && c.compared.score + c.compared.spread / 2 >= GOOD_FROM) reasons.push(`The readings next to the pool differ by ${Math.round(c.compared.spread)} points — read the résumé`);
+    } else if (c.rank > 0 && Number.isFinite(cut) && score >= cut - NEAR_CUT_POINTS) {
       reasons.push(`Just below the cut: rank #${c.rank}, rank score ${score} vs ${cut} for the last one shortlisted`);
     }
-    if (c.domainCapped && (c.rawDomainScore ?? 0) >= CAPPED_RAW_MIN) {
+    if (!c.compared && c.domainCapped && (c.rawDomainScore ?? 0) >= CAPPED_RAW_MIN) {
       reasons.push(`The model rated the fit ${c.rawDomainScore}, the evidence check lowered it to ${c.domainScore} (${c.domainCapped}) — read the resume`);
     }
-    if (c.mandatoryOverruled?.length) {
+    if (!c.compared && c.mandatoryOverruled?.length) {
       reasons.push(`The model saw every must-have, but the resume's projects / experience never name ${c.mandatoryOverruled.join(", ")} — check the wording`);
     }
     if (githubStrengthNotOnResume(c)) reasons.push(`Strong domain code on GitHub (score ${c.githubScore}) that the resume doesn't show`);
+    // The KPI: no strong profile is ever left out silently. A strong fit dropped by any gate is listed here.
+    if (c.rank === 0 && (c.compared ? c.compared.score >= GOOD_FROM : c.domainScore >= STRONG_FIT)) reasons.push(`Strong profile (${c.compared ? `${Math.round(c.compared.score)}/100 next to the pool` : `fit ${c.domainScore}`}) dropped only by a gate: ${c.outcomeReason} — decide by hand`);
+    else if (!c.compared && c.rank === 0 && c.hasDomainExperience && c.domainScore >= MIN_DOMAIN_SCORE) {
+      reasons.push(`Domain internship / job (${c.experience || "on the résumé"}) but dropped: ${c.outcomeReason}`);
+    }
+    if (c.injection) reasons.push("Résumé contains text aimed at AI screeners — read it yourself before deciding");
+    if (!c.compared && c.recallPass && c.recallPass.second >= 0 && Math.abs(c.recallPass.second - c.recallPass.first) >= 20) {
+      reasons.push(`The two readings disagree a lot (${c.recallPass.first} vs ${c.recallPass.second}) — read the résumé`);
+    }
     if (reasons.length) out.push({ candidate: c, reason: reasons.join(" · ") });
   }
   return out.sort((a, b) => (b.candidate.rankScore ?? b.candidate.domainScore) - (a.candidate.rankScore ?? a.candidate.domainScore));

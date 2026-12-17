@@ -1,5 +1,6 @@
 import "server-only";
 import { autofillDomain } from "@/lib/domain-autofill";
+import { BRIEF_MAX } from "@/lib/domain-autofill-rules";
 import { detectDomainColumns } from "@/lib/domain-columns";
 import { dsaGatesActive } from "@/lib/dsa-scoring";
 import { env } from "@/lib/env";
@@ -12,13 +13,13 @@ import type { AutomationPlan, PlanTab } from "@/lib/automation/types";
 
 /**
  * Planner agent — turns the instructions cell into a checked plan:
- *  1. read the cell (deterministic: tabs, focus, GitHub scope, DSA, top N);
+ *  1. read the cell (deterministic: tabs, focus, GitHub scope, DSA);
  *  2. open the candidates' spreadsheet (the row's "Internal Sheets" link, or a link in the cell)
  *     and match the tab names; find each tab's header row and its name / resume / phone / user-id
  *     columns;
  *  3. draft the scoring brief and the mandatory skills from the focus text with the same JD
  *     autofill Domain shortlisting uses (grounded: a must-have the text doesn't state is dropped);
- *  4. settle the defaults (GitHub domain-fit, DSA off, top N from "No. of Profiles Required").
+ *  4. settle the defaults (GitHub domain-fit, DSA off; no count limit).
  * Anything the user must fix ends the job as FAILED with a sentence saying what to change.
  */
 
@@ -92,7 +93,11 @@ export async function planJob(input: { instructions: string; internalSheetUrl: s
       brief = draft.data.definesIt.trim() ? `${domainName} — ${draft.data.definesIt.trim()}` : domainName;
       mandatory = draft.data.mandatory.trim();
       briefSource = "llm";
-      if (draft.data.dropped.length) notes.push(`must-haves not stated in the focus text were left out: ${draft.data.dropped.slice(0, 3).join("; ")}`);
+      if (draft.data.dropped.length) notes.push(`must-haves changed from the draft: ${draft.data.dropped.slice(0, 3).join("; ")}`);
+      // One brief for two jobs blends them (16 Dec 2026: AI and Cloud in one run found 0 of the 5 strong Cloud people).
+      if (draft.data.roles.length > 1) {
+        notes.push(`IMPORTANT: the request describes ${draft.data.roles.length} different roles (${draft.data.roles.join(", ")}); this run screened for ${domainName || draft.data.roles[0]} only. Start a separate run for each of the others`);
+      }
     } else if (draft.status < 500 && draft.status !== 429) {
       break;
     } else if (attempt < 3) {
@@ -101,7 +106,7 @@ export async function planJob(input: { instructions: string; internalSheetUrl: s
   }
   if (briefSource === "focus") {
     domainName = focus.split(/\n|[.;]/)[0].trim().slice(0, 60);
-    brief = focus.slice(0, 1_500);
+    brief = focus.slice(0, BRIEF_MAX);
     notes.push("the model couldn't draft the criteria, so the focus text is used as is (no mandatory skills)");
   }
 
@@ -114,10 +119,10 @@ export async function planJob(input: { instructions: string; internalSheetUrl: s
   }
   const dsaUse = parsed.dsa.use || dsaGatesActive(parsed.dsa.gates);
   const fromRow = profilesRequiredOf(input.profilesRequired);
-  const topN = parsed.topN ?? fromRow;
-  const topNSource: AutomationPlan["topNSource"] = parsed.topN ? "instructions" : fromRow ? "profiles-required" : "none";
-  if (topNSource === "profiles-required") notes.push(`top ${topN} from No. of Profiles Required`);
-  if (topNSource === "none") notes.push("no count given: everyone who clears every requirement is shortlisted");
+  // No top-N since 17 Dec 2026: a count cut strong people out of every pool that held more of them. A number someone
+  // still types (or the row's "No. of Profiles Required") is noted, never applied.
+  const asked = parsed.topN ?? fromRow;
+  notes.push(`everyone strong or good for the role is delivered, best first${asked ? ` (the count of ${asked} is not used as a limit)` : ""}`);
 
   return {
     version: 1,
@@ -132,8 +137,8 @@ export async function planJob(input: { instructions: string; internalSheetUrl: s
     github,
     review: parsed.review ?? github !== "off",
     dsa: { use: dsaUse, gates: parsed.dsa.gates },
-    topN,
-    topNSource,
+    topN: null,
+    topNSource: "none",
     notes,
     requireExperience: Boolean(parsed.requireExperience),
   };

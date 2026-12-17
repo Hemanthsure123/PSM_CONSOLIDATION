@@ -1,4 +1,4 @@
-import { githubStrengthNotOnResume, githubTechsNotOnResume, rankParts } from "@/lib/domain-scoring";
+import { githubStrengthNotOnResume, githubTechsNotOnResume, mandatoryGapText, rankParts } from "@/lib/domain-scoring";
 import { bestRating } from "@/lib/dsa-scoring";
 import { DSA_PLATFORMS } from "@/lib/dsa-types";
 import { isAssessed } from "@/lib/pool/match";
@@ -125,14 +125,20 @@ export function candidateSignals(c: DomainCandidateOutcome, ctx: SignalsContext)
   else if (c.rank) out.push(`${c.outcomeReason}${prio ? ` · ${prio}` : ""}`);
   else out.push(`Not shortlisted — ${c.outcomeReason}`);
   if (c.rank) {
-    const bits = [`domain fit ${parts.fit}`];
+    const bits = [c.compared ? `compared with the pool ${parts.fit}` : `domain fit ${parts.fit}`];
     if (parts.evidence) bits.push(`work evidence +${parts.evidence}`);
     if (ctx.useGithub) bits.push(`GitHub +${parts.github}`);
     if (ctx.useDsa) bits.push(`DSA +${parts.dsa}`);
     if (ctx.checkPresentation) bits.push(`presentation +${parts.presentation}`);
+    if (parts.mustHave) bits.push(`must-have gaps ${parts.mustHave}`);
     out.push(
       `Rank score ${parts.total} = ${bits.join(" + ")}${isAssessed(c.internal) && ctx.internalFirst !== false ? " — assessed candidates are ordered by internal stage first (TR-2 → TR-1 → assessment), then by this score" : ""}`,
     );
+  }
+
+  if (c.compared) {
+    out.push(`Next to the rest of the pool: ${Math.round(c.compared.score)}/100 in ${c.compared.readings} reading${c.compared.readings === 1 ? "" : "s"}${c.compared.spread >= 12 ? ` (they differ by ${Math.round(c.compared.spread)})` : ""}${c.compared.why ? ` — ${clip(c.compared.why, 200)}` : ""}`);
+    if (c.compared.gap) out.push(`Main gap: ${clip(c.compared.gap, 160)}`);
   }
 
   // Internal assessments.
@@ -152,7 +158,21 @@ export function candidateSignals(c: DomainCandidateOutcome, ctx: SignalsContext)
     out.push(`Resume ${p.source === "skill" ? `— ${p.skill}` : `(${p.source})`}: “${clip(p.quote, 160)}”`);
   }
   if (c.coreSkills.length) out.push(`Skills shown in projects / experience: ${c.coreSkills.join(", ")}`);
-  if (ctx.mandatoryActive) out.push(c.meetsMandatory ? "Meets every mandatory requirement" : "Misses at least one mandatory requirement");
+  if (ctx.mandatoryActive) {
+    const gap = mandatoryGapText(c);
+    if ((c.mandatoryTotal ?? 0) > 0 && Array.isArray(c.mandatoryMissing)) {
+      out.push(gap ? `Must-haves: ${c.mandatoryTotal! - c.mandatoryMissing.length - (c.mandatoryListed?.length ?? 0)} of ${c.mandatoryTotal} shown in work — ${gap}` : `Shows all ${c.mandatoryTotal} must-haves in projects / work`);
+    } else out.push(c.meetsMandatory ? "Meets every mandatory requirement" : "Misses at least one mandatory requirement");
+  }
+  for (const f of c.integrityFlags ?? []) out.push(`Integrity: ${clip(f, 200)}`);
+  if (c.recallPass) {
+    const r = c.recallPass;
+    out.push(
+      r.second < 0
+        ? `Second reading (${r.trigger}) failed — first reading ${r.first} kept`
+        : `Second reading (${r.trigger}): ${r.first} → ${r.second} by ${r.scoredBy}${r.adopted ? " — the higher reading is used" : " — first reading kept"}`,
+    );
+  }
   if (c.hasDomainExperience && c.experience) out.push(`Domain experience: ${clip(c.experience, 160)}`);
   else if (ctx.requireExperience) out.push("No domain internship / job on the resume (required)");
 

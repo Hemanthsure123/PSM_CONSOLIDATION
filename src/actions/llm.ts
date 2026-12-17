@@ -9,6 +9,8 @@ import { pdfBufferToText } from "@/lib/pdf-text";
 import { readJudgement, sha256, writeJudgement } from "@/lib/resume-cache";
 import { env } from "@/lib/env";
 import { stripInstructions } from "@/lib/domain-autofill-rules";
+import { anthropicJson, hasAnthropicKey } from "@/lib/llm/anthropic";
+import { normalizeVerdicts, numberedMandatory, parseMandatory, type ItemVerdict, type MandatoryItem } from "@/lib/mandatory-items";
 import type {
   ActionResult,
   DomainProof,
@@ -503,10 +505,21 @@ Return JSON only:
 2) "coreSkills": the domain-specific skills the candidate is GENUINELY STRONG in, each as {"skill", "quote"}: "skill" a short name (e.g. "RAG", "LangChain", "Fine-tuning", "Vector DBs", "React"); "quote" 3-20 consecutive words copied EXACTLY from a project, internship / job, certification or achievement line of the resume that shows the skill being USED (never from the Skills list or the summary). 4-8 max, strongest first. A skill you can't quote from that kind of line must be left out. If the candidate does not fit the domain, return an empty array.
 3) "evidence": ONE short, factual line naming the strongest domain proof (e.g. "Built a production RAG assistant and interned on an LLM team"). No hype, no pronouns, no "the candidate". Empty string when there is no fit.
    "proofs": the 1-5 strongest pieces of domain evidence behind domainScore, each {"source": "project" | "experience" | "achievement" | "certification", "quote": 5-25 consecutive words copied EXACTLY from that part of the resume}. A program checks every quote against the resume and lowers domainScore when the quotes don't hold it up, so give real quotes — never paraphrase. Empty when there is no domain evidence.
-4) "meetsMandatory" (boolean): when MANDATORY REQUIREMENTS are given, set true ONLY if EVERY one is USED in a real project, internship or job described on the resume. A mention in the Skills list, the summary, a certification or an achievement does NOT count on its own. If any single mandatory item is missing, only listed, or only name-dropped, set false. When no mandatory requirements are given, set true.
+4) "mandatoryItems" + "meetsMandatory": when NUMBERED MANDATORY REQUIREMENTS are given, answer EACH item separately in "mandatoryItems" as {"n": the item's number, "status", "quote"}:
+   - "shown": the item is USED in a real project, internship or job described on the resume — "quote" = 5-20 consecutive words copied EXACTLY from that line;
+   - "listed": named only in the Skills list, the summary, a certification or a course — not used in work ("quote" may be empty);
+   - "missing": not on the resume at all.
+   An item that offers alternatives ("AWS / Azure / GCP (at least one)") is "shown" when ANY one alternative is used in work. Judge skill areas ("ML fundamentals", "practical LLM experience") by the work described, not by the exact words. Answer every item; never skip one. "meetsMandatory" = true only if every item is "shown". When no mandatory requirements are given, return an empty "mandatoryItems" and meetsMandatory true.
 5) "hasDomainExperience" (boolean) + "experience" (string): does the resume show INTERNSHIP or WORK experience that is genuinely RELEVANT to this domain (and to the mandatory requirements)? Set hasDomainExperience true ONLY for a real internship or job where domain-relevant work was actually done — NOT a personal project, a course, or an unrelated job. Give "experience" as ONE short factual line naming the most relevant one (company + what was done), e.g. "Backend intern at Acme — built Node/Express REST APIs". Empty string and false when there is no relevant internship/work experience.
 
 6) "presentationScore" (0-100) + "presentationNotes" (string): ONLY when a RESUME PRESENTATION CHECK is requested in the instruction. Judge the DOCUMENT ITSELF — how well structured, aligned, organised and visually presentable it is against industry-standard resume conventions — SEPARATELY from the candidate's skills. A weak candidate can have a beautiful resume and a strong one a messy resume; never let domainScore leak into this number. Return 0 and an empty string when no presentation check was requested.
+
+HOW A SENIOR REVIEWER READS (apply to domainScore):
+- Real work beats keywords: what was BUILT, for WHOM, and with what RESULT. A long tool list with nothing built is weak.
+- Early-career candidates: an internship or a current job doing the domain's work is the strongest signal there is — a fresher whose job is exactly this work (e.g. building and shipping LLM agents for users) is a strong fit even without every listed tool. Do not under-score such a profile because a named tool is absent; the mandatory items are judged separately.
+- Tutorial, course and clone projects (well-known datasets, "chat with PDF", Titanic, house prices, MNIST, movie recommenders) are light evidence; original projects with measured results are strong.
+- Numbers with a method or a baseline are stronger than bare percentages; implausible claims (huge scale in a short internship) are weaker, not stronger.
+- Judge the whole résumé before deciding; a strong internship lower on the page counts as much as one at the top.
 
 Never invent projects, skills, companies, tools or numbers.`;
 
@@ -556,6 +569,18 @@ const DOMAIN_SCHEMA: Schema = {
         required: ["source", "quote"],
       },
     },
+    mandatoryItems: {
+      type: SchemaType.ARRAY,
+      items: {
+        type: SchemaType.OBJECT,
+        properties: {
+          n: { type: SchemaType.NUMBER },
+          status: { type: SchemaType.STRING, format: "enum", enum: ["shown", "listed", "missing"] },
+          quote: { type: SchemaType.STRING },
+        },
+        required: ["n", "status", "quote"],
+      },
+    },
     meetsMandatory: { type: SchemaType.BOOLEAN },
     hasDomainExperience: { type: SchemaType.BOOLEAN },
     experience: { type: SchemaType.STRING },
@@ -566,7 +591,7 @@ const DOMAIN_SCHEMA: Schema = {
 };
 
 const DOMAIN_SHAPE_HINT = `Return ONLY a JSON object with exactly this shape:
-{"domainScore":number,"coreSkills":[{"skill":string,"quote":string}],"evidence":string,"proofs":[{"source":"project"|"experience"|"achievement"|"certification","quote":string}],"meetsMandatory":boolean,"hasDomainExperience":boolean,"experience":string,"presentationScore":number,"presentationNotes":string}`;
+{"domainScore":number,"coreSkills":[{"skill":string,"quote":string}],"evidence":string,"proofs":[{"source":"project"|"experience"|"achievement"|"certification","quote":string}],"mandatoryItems":[{"n":number,"status":"shown"|"listed"|"missing","quote":string}],"meetsMandatory":boolean,"hasDomainExperience":boolean,"experience":string,"presentationScore":number,"presentationNotes":string}`;
 
 // Temperature 0 and a fixed seed (2026-12-07, golden-set gate): at 0.15 an identical re-run flipped 15% of shortlist
 // verdicts and 21% of "meets mandatory" verdicts. A screening verdict must not depend on the draw.
@@ -591,6 +616,8 @@ export interface DomainFit {
   proofs: DomainProof[];
   /** Whether ALL mandatory requirements are met (true when none were given). */
   meetsMandatory: boolean;
+  /** The judge's answer per must-have item (null = none given / not answered per item). */
+  mandatoryItems: ItemVerdict[] | null;
   /** Whether the resume shows domain-relevant internship/work experience. */
   hasDomainExperience: boolean;
   /** One-line summary of the most relevant internship/experience ("" = none). */
@@ -615,7 +642,15 @@ export interface DomainJudgeOptions {
   remarks?: string;
   /** What the company advanced / rejected in earlier batches (domain-batches.ts), reviewed by the team. */
   companyLearning?: string;
+  /** "second": the recall pass's independent second reading (domain-screen.ts) — a hiring manager's lens. */
+  lens?: "first" | "second";
 }
+
+/**
+ * The recall pass's lens. It never sees the first reading's score (no anchoring); it reads as the hiring manager
+ * who would lose a good hire if this résumé were wrongly dropped.
+ */
+const SECOND_READING = `SECOND READING: you are the hiring manager for this role, reading this résumé from scratch because a quick first screen may have under-read it. Read EVERY line of the experience and projects sections. Ask: would I want to interview this person for this exact role? Credit real internships and jobs doing this work, and original projects with results, at their full value. Apply the same evidence rules and the same calibration as always — do not inflate; only correct what a hurried reading misses.`;
 
 /**
  * The team's remarks and the earlier batches' lessons, as prompt blocks. Both are typed or reviewed
@@ -669,7 +704,7 @@ function parseJsonObject(raw: string): Record<string, unknown> | null {
  * An unusable answer must never pass as "score 0, no fit": the caller tries the next
  * provider and, failing that, reports a retryable error.
  */
-function normalizeDomainFit(raw: string): Omit<DomainFit, "scoredBy"> | null {
+function normalizeDomainFit(raw: string, items: MandatoryItem[] = []): Omit<DomainFit, "scoredBy"> | null {
   const p = parseJsonObject(raw);
   if (!p) return null;
   const rawScore = typeof p.domainScore === "number" ? p.domainScore : Number(p.domainScore);
@@ -703,6 +738,7 @@ function normalizeDomainFit(raw: string): Omit<DomainFit, "scoredBy"> | null {
     evidence,
     proofs,
     meetsMandatory,
+    mandatoryItems: normalizeVerdicts(p.mandatoryItems, items),
     hasDomainExperience: Boolean(p.hasDomainExperience),
     experience: str(p.experience).replace(/\s+/g, " ").trim(),
     presentationScore: clamp100(p.presentationScore),
@@ -728,16 +764,18 @@ export async function analyzeCandidateForDomain(
   checkPresentation = false,
   opts: DomainJudgeOptions = {},
 ): Promise<ActionResult<DomainFit>> {
+  const items = parseMandatory(mandatory);
   const base =
-    `Domain to shortlist for:\n${domain.trim().slice(0, 1500)}\n\n` +
-    (mandatory.trim()
-      ? `MANDATORY REQUIREMENTS (candidate must genuinely satisfy EVERY one, with real evidence): ${mandatory.trim().slice(0, 600)}\n\n`
+    `Domain to shortlist for:\n${domain.trim().slice(0, 3_000)}\n\n` +
+    (items.length
+      ? `NUMBERED MANDATORY REQUIREMENTS (answer each one in "mandatoryItems"):\n${numberedMandatory(items).slice(0, 1200)}\n\n`
       : "") +
     (requireExperience
       ? `EXPERIENCE IS REQUIRED: set hasDomainExperience true ONLY if there is a genuine internship or job with domain-relevant work (not a project or course).\n\n`
       : "") +
     (dsaContext.trim() ? `Coding-platform activity (secondary signal): ${dsaContext.trim()}\n\n` : "") +
     guidanceBlock(opts) +
+    (opts.lens === "second" ? `${SECOND_READING}\n\n` : "") +
     `Assess this resume's fit for the domain, its core skills, the strongest evidence, whether every mandatory requirement is met, and any domain-relevant internship/work experience.`;
 
   // The presentation rubric is layout-aware, so it only fully applies when the
@@ -764,7 +802,7 @@ export async function analyzeCandidateForDomain(
   };
   // A model's raw answer → a judgement, or "unusable" (never a silent score of 0).
   const judge = (raw: string): TierResult<Omit<DomainFit, "scoredBy">> => {
-    const fit = normalizeDomainFit(raw);
+    const fit = normalizeDomainFit(raw, items);
     return fit
       ? { ok: true, value: fit }
       : { ok: false, kind: "unusable", detail: "unreadable JSON, no domainScore, or a score with no evidence" };
@@ -818,6 +856,30 @@ export async function analyzeCandidateForDomain(
           return res.ok ? judge(res.text) : { ok: false, kind: res.kind, detail: res.detail };
         },
       });
+    } else if (provider === "anthropic") {
+      // Claude reads the PDF itself (or the cleaned text), with adaptive thinking — opt-in only (paid; DOMAIN_LLM_CHAIN
+      // or a pinned "anthropic:<model>" chain), never in the default free-first chain.
+      tiers.push({
+        provider,
+        model,
+        label: `anthropic/${model}`,
+        run: async () => {
+          try {
+            const { text } = await anthropicJson({
+              model,
+              system: DOMAIN_TASK.system,
+              user: isTextResume ? await textPrompt() : visualInstruction,
+              pdf: isTextResume ? null : { mimeType: resume.mimeType || "application/pdf", data: resume.data.toString("base64") },
+              jsonSchema: strictJsonSchema(DOMAIN_TASK.schema),
+              timeoutMs: 240_000,
+              feature: "domain_screening",
+            });
+            return judge(text);
+          } catch (err) {
+            return poolFailure(err);
+          }
+        },
+      });
     } else if (provider === "openai") {
       // The PDF itself first (same view Gemini gets), then its text — a file OpenAI
       // can't read must not cost the candidate an OpenAI judgement.
@@ -854,7 +916,7 @@ export async function analyzeCandidateForDomain(
     if (res.provider !== chain[0].provider) console.warn(`[llm:domain] judged by fallback ${res.label}`);
     const scoredBy = `${res.provider}/${res.model}`;
     // Only judgements from the strong providers are reused; a last-resort fallback is re-asked next time.
-    if (cacheKey && (res.provider === "gemini" || res.provider === "openai")) await writeJudgement(cacheKey, scoredBy, res.value);
+    if (cacheKey && (res.provider === "gemini" || res.provider === "openai" || res.provider === "anthropic")) await writeJudgement(cacheKey, scoredBy, res.value);
     return { ok: true, data: { ...res.value, scoredBy } };
   }
   return { ok: false, error: `${DOMAIN_RETRY_PREFIX} (${res.error})` };
@@ -864,7 +926,7 @@ export async function analyzeCandidateForDomain(
 const DOMAIN_RETRY_PREFIX = "Could not assess the resume for the domain";
 
 /** Bump to invalidate every cached domain judgement (the prompt, schema and models are part of the key already). */
-const DOMAIN_CACHE_VERSION = 1;
+const DOMAIN_CACHE_VERSION = 2;
 
 /**
  * Domain judgement chain — quality first, never a "lite" model:
@@ -877,7 +939,7 @@ const DOMAIN_CACHE_VERSION = 1;
  * Models checked against these keys on 2026-10-14 (2.5-flash answers only on keys created
  * before its retirement). Override with DOMAIN_LLM_CHAIN="provider:model,…".
  */
-function domainChain(override?: string): { provider: "gemini" | ChatProvider; model: string }[] {
+function domainChain(override?: string): { provider: "gemini" | "anthropic" | ChatProvider; model: string }[] {
   const gemini = Array.from(
     new Set([
       ...env.gemini.model.split(",").map((m) => m.trim()).filter((m) => m && !/lite/i.test(m)),
@@ -891,20 +953,21 @@ function domainChain(override?: string): { provider: "gemini" | ChatProvider; mo
     override?.trim() ||
     env.domain.llmChain.trim() ||
     [...gemini.map((m) => `gemini:${m}`), ...env.openai.models.map((m) => `openai:${m}`), "mistral:ministral-14b-latest"].join(",");
-  const out: { provider: "gemini" | ChatProvider; model: string }[] = [];
+  const out: { provider: "gemini" | "anthropic" | ChatProvider; model: string }[] = [];
   for (const entry of spec.split(",")) {
     const [p, ...rest] = entry.trim().split(":");
     const provider = p?.trim().toLowerCase();
     const model = rest.join(":").trim();
     if (!model) continue;
     if (provider === "gemini" && env.gemini.apiKeys.length) out.push({ provider, model });
+    else if (provider === "anthropic" && hasAnthropicKey()) out.push({ provider, model });
     else if ((provider === "openai" || provider === "mistral" || provider === "groq") && hasProviderKeys(provider)) out.push({ provider, model });
   }
   return out;
 }
 
 /** Leave Gemini on any failure (OpenAI is as capable); leave OpenAI only when it is throttled. */
-const DOMAIN_LEAVE_ON: Record<string, "any" | "throttle"> = { gemini: "any", openai: "throttle", mistral: "throttle", groq: "throttle" };
+const DOMAIN_LEAVE_ON: Record<string, "any" | "throttle"> = { gemini: "any", anthropic: "throttle", openai: "throttle", mistral: "throttle", groq: "throttle" };
 
 /** One Gemini request is cut off after this; the model is then skipped briefly on every key. */
 const DOMAIN_GEMINI_TIMEOUT_MS = 75_000;

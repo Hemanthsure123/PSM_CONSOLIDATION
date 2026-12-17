@@ -18,6 +18,7 @@
     "scores:import": "npx tsx scripts/scores-import.ts"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.21.0",
     "@google-cloud/bigquery": "^7.9.1",
     "@google/generative-ai": "^0.21.0",
     "@langchain/core": "^1.2.17",

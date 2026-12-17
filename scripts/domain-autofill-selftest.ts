@@ -10,13 +10,16 @@ import "./server-only-shim";
 import { deflateRawSync } from "node:zlib";
 import {
   BRIEF_MAX,
+  alsoWanted,
   MANDATORY_ITEMS_MAX,
   MANDATORY_MAX,
   briefOf,
   clean,
   cutAtBoundary,
+  distinctRoles,
   finishDraft,
   parseDraft,
+  requiredPart,
   stripInstructions,
   supported,
 } from "@/lib/domain-autofill-rules";
@@ -109,6 +112,32 @@ const capped = finishDraft(many, { sourceText: "", domainName: "X" });
 ok(`at most ${MANDATORY_ITEMS_MAX} items and ${MANDATORY_MAX} characters`, capped.mandatoryItems.length <= MANDATORY_ITEMS_MAX && capped.mandatory.length <= MANDATORY_MAX, capped);
 ok("no JD text (scanned file) → not verified, nothing dropped for grounding", !capped.verified && capped.dropped.every((d) => d.includes("limit")));
 
+ok("items past the limit move into What defines it", capped.dropped.every((d) => d.includes("What defines it")) && capped.definesIt.includes("Also wanted:"), capped);
+
+section("must-haves stay few and real");
+{
+  const pref = finishDraft(
+    parseDraft({
+      domainName: "Backend",
+      definesIt: "Builds REST services in Java and Spring Boot for a payments platform.",
+      mandatory: [{ item: "Java", quote: "Strong proficiency in Java" }, { item: "Kafka or RabbitMQ", quote: "" }, { item: "Docker", quote: "Docker, Kubernetes" }, { item: "Good projects", quote: "" }],
+    }),
+    { sourceText: `${JD}\nGood projects are expected.`, domainName: "" },
+  );
+  ok("only preferred in the JD → not a must-have", pref.mandatory === "Java", pref);
+  ok("…but still looked for", /Also wanted: Kafka or RabbitMQ, Docker\./.test(pref.definesIt), pref.definesIt);
+  ok("nothing a resume can't be checked for", pref.dropped.some((d) => d.startsWith("Good projects")), pref.dropped);
+  const listed = requiredPart("Requirements\n- Python\n- SQL; exposure to Spark is a plus\nGood to have\n- Airflow\n- dbt\nResponsibilities\n- Build data pipelines in Python");
+  ok("a good-to-have heading covers its list, up to the next heading", !/Airflow|dbt|Spark/.test(listed) && /SQL/.test(listed) && /Build data pipelines/.test(listed), listed);
+  ok("already in the brief → not added twice", alsoWanted("Uses Kafka and Docker.", ["Kafka", "Redis"], 500) === "Uses Kafka and Docker. Also wanted: Redis.", alsoWanted("Uses Kafka and Docker.", ["Kafka", "Redis"], 500));
+  ok("never over the limit", alsoWanted("Long text here. ".repeat(200), ["Kafka", "Redis"], 900).length <= 900);
+}
+
+section("several roles in one document");
+ok("two jobs are two roles", distinctRoles(["AI Engineer", "Cloud Engineer"]).length === 2);
+ok("one job at two levels is one role", distinctRoles(["AI Engineer", "AI Engineer Intern", "Junior AI Developer"]).length === 1, distinctRoles(["AI Engineer", "AI Engineer Intern", "Junior AI Developer"]));
+ok("the draft carries them", finishDraft(parseDraft({ definesIt: "x".repeat(50), mandatory: [], roles: ["AI Engineer", "Cloud Engineer"] }), { sourceText: JD, domainName: "" }).roles.length === 2);
+
 const longName = "A very long domain name for a role that goes on for a while";
 const huge = parseDraft({ domainName: "", definesIt: `${"Java and Spring Boot services for payments. ".repeat(60)}`, mandatory: [] });
 const fitted = finishDraft(huge, { sourceText: JD, domainName: longName });
@@ -175,6 +204,9 @@ async function main() {
   ok("pasted text", pasted.ok && pasted.kind === "text" && pasted.text.includes("Spring Boot"), pasted);
   const tooShort = await readAutofillSource({ text: "Java dev", file: null, domainName: "" });
   ok("a few words aren't enough", !tooShort.ok && tooShort.status === 400);
+
+  const note = await readAutofillSource({ text: "AI engineer fresher, Python and RAG", file: null, domainName: "" });
+  ok("one line of context is enough", note.ok);
 
   const html = await readAutofillSource({
     text: "",

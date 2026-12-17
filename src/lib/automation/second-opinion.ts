@@ -1,5 +1,4 @@
 import { shortlistBar } from "@/lib/domain-scoring";
-import { clearsGates, rankedPlaces, type BoundsConfig } from "@/lib/automation/ranking-bounds";
 import type { InternalStanding } from "@/lib/pool/types";
 import type { DomainCandidate, SecondOpinion } from "@/lib/types";
 
@@ -7,8 +6,8 @@ import type { DomainCandidate, SecondOpinion } from "@/lib/types";
  * Second opinions — who gets one, and when two judgements disagree (pure; tested in
  * scripts/screening-perf-selftest.ts).
  *
- * A model's judgement is least reliable exactly where it matters most: next to the shortlist's
- * cut-off. Those candidates are judged again by an independent model (OpenAI, which reads the
+ * A model's judgement is least reliable exactly where it matters most: next to the
+ * shortlist's bar. Those candidates are judged again by an independent model (OpenAI, which reads the
  * same file), grounded by the same evidence checks. The second opinion NEVER changes a score or
  * the ranking — a disagreement becomes a review flag ("needs a human look"), so the result stays
  * deterministic and a person decides the close calls.
@@ -18,8 +17,6 @@ type Cand = DomainCandidate & { internal?: InternalStanding | null };
 
 /** Fit scores this close to the domain bar count as "near the bar". */
 export const NEAR_BAR_POINTS = 8;
-/** Places on either side of the top-N cut-off that get a second opinion. */
-export const AROUND_CUTOFF = { above: 3, below: 4 };
 /** At most this many second opinions per job (cost and time stay bounded). */
 export const MAX_SECOND_OPINIONS = 15;
 /** Fit scores further apart than this disagree even on the same side of the bar. */
@@ -29,30 +26,20 @@ export const SCORE_GAP = 15;
  * The candidates (ids) to judge again, most useful first:
  *  1. the model said every must-have was met but the evidence never names one (overruled) and
  *     the fit would otherwise reach the bar — a wrongly dropped candidate is the costliest miss;
- *  2. the places just above and below the top-N cut-off;
- *  3. fit within NEAR_BAR_POINTS of the bar (with the must-haves met).
+ *  2. fit within NEAR_BAR_POINTS of the bar (with the must-haves met).
  * Candidates who already have a second opinion are skipped.
  */
-export function secondOpinionPicks(cands: Cand[], cfg: BoundsConfig | null, max = MAX_SECOND_OPINIONS): string[] {
+export function secondOpinionPicks(cands: Cand[], mandatoryActive = true, max = MAX_SECOND_OPINIONS): string[] {
   const todo = cands.filter((c) => !c.secondOpinion);
   const out: string[] = [];
   const add = (c: Cand) => {
     if (out.length < max && !out.includes(c.id)) out.push(c.id);
   };
-  const mandatoryActive = cfg?.mandatoryActive ?? true;
 
   todo
     .filter((c) => (c.mandatoryOverruled ?? []).length > 0 && c.domainScore >= shortlistBar(c) - NEAR_BAR_POINTS)
     .sort((a, b) => b.domainScore - a.domainScore)
     .forEach(add);
-
-  if (cfg?.topN) {
-    const ranked = rankedPlaces(cands.filter((c) => clearsGates(c, cfg)), cfg);
-    const from = Math.max(0, cfg.topN - AROUND_CUTOFF.above);
-    const to = Math.min(ranked.length, cfg.topN + AROUND_CUTOFF.below);
-    const ids = new Set(todo.map((c) => c.id));
-    for (const c of ranked.slice(from, to)) if (ids.has(c.id)) add(c);
-  }
 
   todo
     .filter((c) => (!mandatoryActive || c.meetsMandatory) && Math.abs(c.domainScore - shortlistBar(c)) <= NEAR_BAR_POINTS)

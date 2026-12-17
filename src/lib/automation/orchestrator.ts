@@ -3,12 +3,11 @@ import { writeControlStatus } from "@/lib/automation/control-sheet";
 import { LeaseLostError, RunContext } from "@/lib/automation/context";
 import { deliver, validate } from "@/lib/automation/delivery";
 import { isRetryable, JobError, messageOf } from "@/lib/automation/errors";
-import { boundsOf, evaluateGithub, evaluateReviews, evaluateSecondOpinions, noteUninspected } from "@/lib/automation/evaluation";
+import { evaluateGithub, evaluateReviews, compareCandidates, evaluateSecondOpinions, noteUninspected, pinToMainModel } from "@/lib/automation/evaluation";
 import { describeEngine, engineStamp } from "@/lib/automation/engine";
 import { planJob } from "@/lib/automation/planner";
-import { readCandidates, screenCandidates } from "@/lib/automation/screening";
+import { keepBestResume, readCandidates, screenCandidates } from "@/lib/automation/screening";
 import { finishJob, heartbeat, loadCandidates, logEvent, releaseForRetry, savePlan, saveResult, type JobRow } from "@/lib/automation/store";
-import { shortlistFinal } from "@/lib/automation/ranking-bounds";
 import { JOB_STEPS, type AutomationPlan, type JobProgress, type JobStep } from "@/lib/automation/types";
 
 /**
@@ -16,11 +15,10 @@ import { JOB_STEPS, type AutomationPlan, type JobProgress, type JobStep } from "
  *
  *   planning → screening → evaluating → validating → delivering → done
  *
- * Fastest shortlist first: screening runs by internal stage (TR-2, TR-1, assessment, others), and
- * after each wave the orchestrator checks whether the top N is already final (nobody left
- * unscreened can enter it — ranking-bounds.ts). If so it checks GitHub and reviews code for the
- * contenders only, validates and delivers the shortlist right away, then finishes the complete
- * screening and writes everyone else below it.
+ * Nobody strong left out: every résumé is read (by internal stage: TR-2, TR-1, assessment, others), then
+ * everyone who could fit is compared side by side, GitHub and code are checked for whoever can be shortlisted,
+ * and the whole ranked list is delivered at once. There is no count and no early shortlist: until the last
+ * résumé is compared, a stronger person may still turn up.
  *
  * The step is the checkpoint: a job taken up again (after a restart, a deploy, a passing
  * failure) skips finished steps, and inside a step the per-candidate checkpoints skip finished
@@ -64,31 +62,6 @@ function sheetUpdater(job: JobRow) {
   };
 }
 
-/**
- * After each screening wave: when the shortlist can no longer change, deliver it now (once).
- * The rest of the screening continues afterwards.
- */
-async function deliverShortlistEarly(ctx: RunContext, sheet: ReturnType<typeof sheetUpdater>): Promise<void> {
-  const bounds = boundsOf(ctx);
-  if (!bounds || ctx.progress.shortlistUrl) return;
-  const all = (await loadCandidates(ctx.job.id)).filter((c) => c.state !== "duplicate");
-  const screenedNow = all.filter((c) => c.state === "screened" && c.candidate).map((c) => ({ ...c.candidate!, internal: c.internal }));
-  const unscreened = all.filter((c) => c.state === "pending" || (c.state === "error" && c.retryable)).map((c) => c.internal);
-  if (!unscreened.length || !shortlistFinal(screenedNow, unscreened, bounds)) return;
-  await logEvent(ctx.job.id, "evaluating", "info", `The top ${bounds.topN} can't change any more (${unscreened.length} still to screen rank below it) — delivering the shortlist now.`);
-  // The saved step stays "screening": the rest still has to be screened, so a failure here (e.g. no
-  // edit access to the sheet) must resume the screening, not jump past it. The sheet shows the work.
-  await ctx.beat("screening", { note: "shortlist is final — checking its GitHub" }, true);
-  await sheet.now("evaluating", ctx.progress);
-  await evaluateGithub(ctx);
-  await evaluateReviews(ctx);
-  await evaluateSecondOpinions(ctx);
-  const validated = await validate(ctx, false);
-  const result = await deliver(ctx, validated, "shortlist");
-  await ctx.beat("screening", { shortlistTab: result.destinationTab, shortlistUrl: result.destinationUrl, shortlistCount: result.shortlisted, note: undefined }, true);
-  await sheet.now("screening", ctx.progress);
-}
-
 export async function runJob(job: JobRow, owner: string): Promise<void> {
   if (job.attempts > MAX_ATTEMPTS) {
     const error = `Stopped after ${MAX_ATTEMPTS} attempts. Last error: ${job.error ?? "unknown"}`;
@@ -114,13 +87,13 @@ export async function runJob(job: JobRow, owner: string): Promise<void> {
         job.id,
         "planning",
         "info",
-        `Plan: tabs ${plan.tabs.map((t) => `"${t.name}"`).join(", ")} in "${plan.sourceTitle}"; domain "${plan.domainName}"; mandatory: ${plan.mandatory || "none"}; GitHub ${plan.github}${plan.review ? " + code review" : ""}; DSA ${plan.dsa.use ? "on" : "off"}; ${plan.topN ? `top ${plan.topN}` : "no limit"}.${plan.notes.length ? ` Notes: ${plan.notes.join("; ")}.` : ""}`,
+        `Plan: tabs ${plan.tabs.map((t) => `"${t.name}"`).join(", ")} in "${plan.sourceTitle}"; domain "${plan.domainName}"; mandatory: ${plan.mandatory || "none"}; GitHub ${plan.github}${plan.review ? " + code review" : ""}; DSA ${plan.dsa.use ? "on" : "off"}; no count limit.${plan.notes.length ? ` Notes: ${plan.notes.join("; ")}.` : ""}`,
       );
       step = "screening";
       await ctx.beat(step, { note: undefined }, true);
     }
 
-    // 2. Screening agent — wave by wave, with the shortlist delivered as soon as it is final. A job
+    // 2. Screening agent — wave by wave. A job
     //    taken up again past this step with candidates still unscreened (older checkpoints) screens them first.
     if (stepIndex(step) > stepIndex("screening") && !ctx.stopRequested && !(await ctx.checkStopRequested())) {
       const left = (await loadCandidates(job.id)).filter((c) => c.state === "pending").length;
@@ -132,7 +105,7 @@ export async function runJob(job: JobRow, owner: string): Promise<void> {
     if (stepIndex(step) <= stepIndex("screening")) {
       await logEvent(job.id, "screening", "info", describeEngine(engineStamp()));
       await readCandidates(ctx);
-      await screenCandidates(ctx, () => deliverShortlistEarly(ctx, sheet));
+      await screenCandidates(ctx);
       if (ctx.stopped) throw new LeaseLostError();
       step = "evaluating";
       await ctx.beat(step, {}, true);
@@ -144,12 +117,15 @@ export async function runJob(job: JobRow, owner: string): Promise<void> {
       await logEvent(ctx.job.id, "evaluating", "info", "Stop requested by user — preparing delivery of candidates screened so far.");
     }
 
-    // 3. Evaluation agent: the contenders (if the shortlist went out early, already done), and with
-    //    "(all candidates)" everyone else's GitHub too.
+    // 3. Evaluation agent: everyone who can be shortlisted, and with "(all candidates)" everyone else's GitHub too.
     if (stepIndex(step) <= stepIndex("evaluating")) {
+      // One scale for everyone: the side-by-side comparison, or (no model free) the first readings by one model.
+      const compared = !stoppedEarly && (await compareCandidates(ctx));
+      await keepBestResume(ctx);
+      if (!stoppedEarly && !compared) await pinToMainModel(ctx);
       await evaluateGithub(ctx);
       await evaluateReviews(ctx);
-      if (!stoppedEarly) await evaluateSecondOpinions(ctx);
+      if (!stoppedEarly && !compared) await evaluateSecondOpinions(ctx);
       if (ctx.plan.github === "all" && !stoppedEarly) await evaluateGithub(ctx, true);
       await noteUninspected(ctx);
       if (ctx.stopped) throw new LeaseLostError();

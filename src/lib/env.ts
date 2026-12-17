@@ -185,6 +185,12 @@ export const env = {
       return optional("MISTRAL_MODEL", "ministral-8b-latest");
     },
   },
+  /** Anthropic Claude: an optional, paid judge provider (src/lib/llm/anthropic.ts). One key, no pool. */
+  anthropic: {
+    get apiKey() {
+      return optional("ANTHROPIC_API_KEY", "").trim().replace(/^["']|["']$/g, "");
+    },
+  },
   assignment: {
     /**
      * Top-to-bottom model chain for Assignment Evaluation, as comma-separated

@@ -13,9 +13,13 @@
  * first model, pinned so every résumé is scored by one model) · --concurrency 4 · --max-usd 3 (stop starting résumés
  * past this spend).
  *
+ * Since 17 Dec 2026 the shortlist is decided by the comparison stage (src/lib/domain-compare.ts), so after the single
+ * readings every job's people are compared side by side and ranked together, as in production.
+ *
  * The set holds real résumés, so it lives outside this public repository. The run is hermetic: DATABASE_URL and
  * DIRECT_URL are removed for this process, so no cache, ledger or usage row is read or written — only model calls go
- * out. Stored runs (<set>/runs/) carry ids, scores and verdicts only, never résumé text or names.
+ * out. Stored runs (<set>/runs/) carry ids, scores and verdicts only, never résumé text or names; what the
+ * comparison reads is kept next to them in <run>.candidates.json, so --resume can finish a run.
  */
 import "./server-only-shim";
 import { execSync } from "node:child_process";
@@ -23,7 +27,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, extname, isAbsolute, join, resolve } from "node:path";
 import type { GoldenLabels, GoldenPrediction, Thresholds } from "../src/lib/evals/golden-metrics";
-import type { DomainCandidateRow } from "../src/lib/types";
+import type { DomainCandidate, DomainCandidateRow } from "../src/lib/types";
 
 try {
   process.loadEnvFile(".env.local");
@@ -200,6 +204,8 @@ async function main() {
   const { rankCandidates } = await import("../src/lib/domain-ranking");
   const { combinedScore } = await import("../src/lib/domain-scoring");
   const { PINNED_CHAIN } = await import("../src/lib/domain-model-pin");
+  const { comparePool } = await import("../src/lib/domain-compare");
+  const { readCompareGroup } = await import("../src/lib/domain-compare-judge");
 
   const chain = (value("chain") || chainSpec().split(",")[0] || "").trim();
   if (!PINNED_CHAIN.test(chain)) throw new Error(`--chain must be one "provider:model" (got "${chain}").`);
@@ -221,6 +227,7 @@ async function main() {
   };
 
   const preds = new Map<string, GoldenPrediction & { error?: string }>();
+  const cands = new Map<string, DomainCandidate>();
   let spent = 0;
   // --resume <run>: keep that run's screened / not-a-résumé results (same model only) and screen the rest — for a
   // quota-limited model, a run can be finished the next day without paying for it twice.
@@ -233,6 +240,9 @@ async function main() {
     if (resumed.pinned !== pinned) throw new Error(`--resume: that run used ${resumed.pinned}, this one ${pinned}; a run must stay on one model.`);
     for (const pr of resumed.predictions) if (pr.status !== "failed") preds.set(pr.id, pr);
     spent = resumed.totalUsd;
+    const kept = p.replace(/\.json$/, ".candidates.json");
+    if (existsSync(kept)) for (const c of JSON.parse(readFileSync(kept, "utf8")) as DomainCandidate[]) cands.set(c.id, c);
+    for (const id of [...preds.keys()]) if (preds.get(id)!.status === "screened" && !cands.has(id)) preds.delete(id);
   }
   const queue = todo.filter((i) => !preds.has(i.id));
   if (resumed) console.log(`Resuming ${resumed.runId}: ${preds.size} kept, ${queue.length} to screen.`);
@@ -293,24 +303,14 @@ async function main() {
       pred.costUsd += usage.costUsd;
       if (res.ok) {
         const c = res.candidate;
-        // The production decision for this résumé: with no top-N cut, clearing the bar and the gates depends on the
-        // candidate alone, so ranking it on its own gives the same verdict as ranking the whole job.
-        const cleared = rankCandidates([c], {
-          gates: { mandatoryActive: Boolean(job.mandatory.trim()), requireExperience: false, minLeetcode: 0, minCommits: 0, checkPresentation: false, minPresentation: 0 },
-          useGithub: false,
-          checkPresentation: false,
-          useDsa: false,
-          internalFirst: false,
-          limitToTopN: false,
-          topN: 0,
-        }).ranked.length === 1;
+        cands.set(it.id, c);
         pred = {
           ...pred,
           status: "screened",
           domainScore: c.domainScore,
           rankScore: Math.round(combinedScore(c, false, false, false) * 100) / 100,
           meetsMandatory: Boolean(c.meetsMandatory),
-          shortlisted: cleared,
+          shortlisted: false, // decided below, next to the others of the job
           scoredBy: c.scoredBy ?? "",
           error: undefined,
         };
@@ -342,6 +342,43 @@ async function main() {
     }),
   );
 
+  // Stage 2, job by job: compare, then the production ranking. Nothing is compared while résumés are still unread (finish
+  // the run with --resume first), so a job's pool is always whole.
+  const unread = [...preds.values()].filter((p) => p.status === "failed").length;
+  let uncompared = 0;
+  if (unread) console.log(`${unread} résumés are still unread: the comparison waits for --resume.`);
+  else
+    for (const id of [...new Set(todo.map((i) => i.job))]) {
+      const job = jobs[id];
+      const pool = todo.filter((i) => i.job === id && cands.has(i.id)).map((i) => cands.get(i.id)!);
+      const wanted = pool.filter((c) => !c.compared);
+      if (wanted.length) {
+        const { tally, done: work } = collectLlmUsage(() =>
+          comparePool(pool, { concurrency: 2, ask: (g) => readCompareGroup(g, { domain: job.domain, mandatory: job.mandatory, chain: value("compare-chain", chain) }) }),
+        );
+        const res = await work;
+        spent += callUsage(tally, 0).costUsd;
+        for (const c of pool) c.compared = res.scores.get(c.id);
+        uncompared += res.unread.length;
+        console.log(`  compared ${id}: ${res.scores.size} of ${pool.length}`);
+      }
+      const mandatoryActive = Boolean(job.mandatory.trim());
+      const r = rankCandidates(pool, {
+        gates: { mandatoryActive, requireExperience: false, minLeetcode: 0, minCommits: 0, checkPresentation: false, minPresentation: 0 },
+        useGithub: false,
+        checkPresentation: false,
+        useDsa: false,
+        internalFirst: false,
+      });
+      const ranked = new Set(r.ranked.map((c) => c.id));
+      for (const { c } of r.judged) {
+        const p = preds.get(c.id)!;
+        p.shortlisted = ranked.has(c.id);
+        p.rankScore = Math.round(combinedScore(c, false, false, false) * 100) / 100;
+      }
+    }
+  if (uncompared) console.log(`${uncompared} people could not be compared (they count on their first reading); --resume tries again.`);
+
   const predictions = todo.filter((i) => preds.has(i.id)).map((i) => preds.get(i.id)!);
   const run: StoredRun = {
     runId,
@@ -359,6 +396,7 @@ async function main() {
   mkdirSync(RUNS, { recursive: true });
   const file = join(RUNS, `${runId}.json`);
   writeFileSync(file, JSON.stringify(run, null, 1));
+  writeFileSync(join(RUNS, `${runId}.candidates.json`), JSON.stringify([...cands.values()]));
   console.log(`\nStored ${file}  ($${run.totalUsd.toFixed(3)}, ${((Date.parse(run.finishedAt) - Date.parse(startedAt)) / 60000).toFixed(1)} min)\n`);
 
   const baseline = existsSync(BASELINE) ? (JSON.parse(readFileSync(BASELINE, "utf8")) as { run: string }) : null;

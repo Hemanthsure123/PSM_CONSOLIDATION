@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { Building2, Check, ExternalLink, Loader2, Undo2, X } from "lucide-react";
+import { Building2, Check, ExternalLink, Loader2, Sparkles, Undo2, X } from "lucide-react";
 import { getHubspotRequirement, listHubspotRequirements } from "@/actions/hubspot";
 import type { DomainFields } from "@/components/domain-shortlist/jd-autofill";
 import { Badge } from "@/components/ui/badge";
@@ -9,14 +9,17 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Notice } from "@/components/ui/notice";
-import { BRIEF_MAX, MANDATORY_MAX } from "@/lib/domain-autofill-rules";
+import { BRIEF_MAX, MANDATORY_ITEMS_MAX, MANDATORY_MAX } from "@/lib/domain-autofill-rules";
 import type { HubspotRequirementDto } from "@/lib/hubspot/requirements";
+import { parseMandatory } from "@/lib/mandatory-items";
 
 interface Props {
   current: DomainFields;
   onApply: (next: DomainFields) => void;
   /** The requirement applied: its company, role, CRPs key and job id (for the screening history). */
   onPick?: (req: { key: string; company: string; role: string; jobId: string }) => void;
+  /** Hands everything ticked, as one text, to the JD draft. */
+  onDraft?: (text: string) => void;
   disabled?: boolean;
 }
 
@@ -57,10 +60,11 @@ function addBlock(text: string, block: string): string {
  * "From HubSpot" (1.16.0): pick a recent CRPs requirement and see what its HubSpot deal says it
  * needs — the Mandatory and Optional Technologies Required, the Other Technologies, the Profiling &
  * Shortlisting Remarks and the Nurturing Team Remarks. Nothing is used unless ticked and applied:
- * mandatory technologies go to Mandatory skills, optional ones and remarks to What defines it. Undo
+ * mandatory technologies go to Mandatory skills (the first few), optional ones and remarks to What defines it.
+ * "Draft the fields from this" hands everything ticked to the JD draft instead (remarks often hold the whole JD). Undo
  * puts the fields back. The server reads HubSpot with GET only; the browser never sees its key.
  */
-export function HubspotRequirement({ current, onApply, onPick, disabled }: Props) {
+export function HubspotRequirement({ current, onApply, onPick, onDraft, disabled }: Props) {
   const [open, setOpen] = React.useState(false);
   const [q, setQ] = React.useState("");
   const [items, setItems] = React.useState<Item[] | null>(null);
@@ -102,10 +106,10 @@ export function HubspotRequirement({ current, onApply, onPick, disabled }: Props
     setPicked(r.data);
     setUse({
       mandatory: r.data.mandatoryTech.length > 0,
-      optional: false,
-      other: false,
-      shortlisting: false,
-      nurturing: false,
+      optional: r.data.optionalTech.length > 0,
+      other: Boolean(r.data.otherTech),
+      shortlisting: Boolean(r.data.shortlistingRemarks),
+      nurturing: Boolean(r.data.nurturingRemarks),
     });
   };
 
@@ -114,7 +118,14 @@ export function HubspotRequirement({ current, onApply, onPick, disabled }: Props
     setUndo(current);
     let mandatory = current.mandatory;
     let definesIt = current.definesIt;
-    if (use.mandatory) mandatory = addToList(mandatory, picked.mandatoryTech);
+    if (use.mandatory) {
+      // A HubSpot deal often ticks ten tools as mandatory: the first few stay must-haves, the rest are still looked for.
+      const room = Math.max(0, MANDATORY_ITEMS_MAX - parseMandatory(mandatory).length);
+      const known = new Set(parseMandatory(mandatory).flatMap((i) => [i.label, ...i.options]).map((s) => s.toLowerCase()));
+      const extra = picked.mandatoryTech.filter((t) => !known.has(t.trim().toLowerCase()));
+      mandatory = addToList(mandatory, extra.slice(0, room));
+      if (extra.length > room) definesIt = addBlock(definesIt, `Also wanted: ${extra.slice(room).join(", ")}.`);
+    }
     if (use.optional && picked.optionalTech.length) definesIt = addBlock(definesIt, `Good to have: ${picked.optionalTech.join(", ")}.`);
     if (use.other && picked.otherTech) definesIt = addBlock(definesIt, `Also: ${picked.otherTech}.`);
     if (use.shortlisting && picked.shortlistingRemarks) definesIt = addBlock(definesIt, `Shortlisting remarks: ${picked.shortlistingRemarks}`);
@@ -125,6 +136,21 @@ export function HubspotRequirement({ current, onApply, onPick, disabled }: Props
     setClipped(briefFit !== definesIt || mandatoryFit !== mandatory);
     onApply({ domainName: current.domainName.trim() ? current.domainName : picked.role || picked.company, definesIt: briefFit, mandatory: mandatoryFit });
     onPick?.({ key: picked.key, company: picked.company, role: picked.role, jobId: picked.jobId });
+  };
+
+  /** Everything ticked as one text for the JD draft: a long remark (often the whole JD) is read, not cut. */
+  const draftFrom = () => {
+    if (!picked || !onDraft) return;
+    const parts = [
+      picked.role ? `Role: ${picked.role}` : "",
+      use.mandatory && picked.mandatoryTech.length ? `Required technologies: ${picked.mandatoryTech.join(", ")}` : "",
+      use.shortlisting && picked.shortlistingRemarks ? `Job description and shortlisting remarks:\n${picked.shortlistingRemarks}` : "",
+      use.nurturing && picked.nurturingRemarks ? `Remarks about the company's need:\n${picked.nurturingRemarks}` : "",
+      use.optional && picked.optionalTech.length ? `Good to have: ${picked.optionalTech.join(", ")}` : "",
+      use.other && picked.otherTech ? `Good to have: ${picked.otherTech}` : "",
+    ];
+    onPick?.({ key: picked.key, company: picked.company, role: picked.role, jobId: picked.jobId });
+    onDraft(parts.filter(Boolean).join("\n\n"));
   };
 
   const anyTicked = Object.values(use).some(Boolean);
@@ -208,7 +234,7 @@ export function HubspotRequirement({ current, onApply, onPick, disabled }: Props
                   </Button>
                 </div>
               </div>
-              {clipped ? <Notice tone="info">Shortened to fit the field limits ({BRIEF_MAX} characters for What defines it, {MANDATORY_MAX} for Mandatory skills). Edit the fields if something important was cut.</Notice> : null}
+              {clipped ? <Notice tone="info">Shortened to fit the field limits ({BRIEF_MAX} characters for What defines it, {MANDATORY_MAX} for Mandatory skills). Use &ldquo;Draft the fields from this&rdquo; instead: it reads all of it.</Notice> : null}
               {picked.error ? <Notice tone="warning">HubSpot couldn&apos;t be read for this deal: {picked.error}</Notice> : null}
               <Choice
                 label="Mandatory technologies → Mandatory skills"
@@ -238,13 +264,18 @@ export function HubspotRequirement({ current, onApply, onPick, disabled }: Props
                 <p className="whitespace-pre-wrap leading-relaxed">{picked.nurturingRemarks || "None in HubSpot."}</p>
               </Choice>
               <p className="text-xs text-muted-foreground">
-                {picked.fetchedAt ? `Read from HubSpot ${new Date(picked.fetchedAt).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })}.` : "Not read from HubSpot yet."} Nothing changes until you
-                apply; Undo puts the fields back.
+                {picked.fetchedAt ? `Read from HubSpot ${new Date(picked.fetchedAt).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })}.` : "Not read from HubSpot yet."} &ldquo;Draft the fields from this&rdquo; reads
+                everything ticked and shows a draft to check. Nothing changes until you apply; Undo puts the fields back.
               </p>
-              <div className="flex justify-end">
-                <Button type="button" size="sm" onClick={apply} disabled={!anyTicked || disabled}>
-                  <Check className="h-4 w-4" /> Apply what&apos;s ticked
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <Button type="button" size="sm" variant={onDraft ? "outline" : "default"} onClick={apply} disabled={!anyTicked || disabled}>
+                  <Check className="h-4 w-4" /> Apply word for word
                 </Button>
+                {onDraft ? (
+                  <Button type="button" size="sm" onClick={draftFrom} disabled={!anyTicked || disabled}>
+                    <Sparkles className="h-4 w-4" /> Draft the fields from this
+                  </Button>
+                ) : null}
               </div>
             </div>
           ) : null}

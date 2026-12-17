@@ -161,7 +161,8 @@ const report = (candidates: DomainCandidateOutcome[]): DomainReportResult => ({
   considered: candidates.length,
   candidates,
   excluded: { mandatory: 0, leetcode: 0, dsa: 0, commits: 0, experience: 0, presentation: 0 },
-  limitedToTopN: false,
+  bands: { strong: 0, good: 0, possible: 0 },
+  coverage: { complete: true, checks: [], heldBack: [] },
   reportSkipped: true,
 });
 const st: InternalStanding = { tier: 2, label: "Academy · Bucket A TR-1 Strong hire", product: "academy", score: 60, eligible: true, matchedBy: "phone", standings: [] };
@@ -218,8 +219,8 @@ const plan: AutomationPlan = {
   github: "off",
   review: false,
   dsa: { use: false, gates: { minSolved: 0, minContests: 0, minScore: 0, minRating: { leetcode: 0, codeforces: 0, codechef: 0 } } },
-  topN: 5,
-  topNSource: "profiles-required",
+  topN: null,
+  topNSource: "none",
   notes: [],
 };
 {

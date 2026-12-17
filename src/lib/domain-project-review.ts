@@ -165,7 +165,7 @@ async function reviewRepo(repo: ProjectReviewInput["repos"][number], domain: str
   const r = fetched.repo;
   let dossier: Dossier = buildDossier(r, 1_000);
   const ask =
-    `DOMAIN:\n${domain.trim().slice(0, 1500)}\n\n` +
+    `DOMAIN:\n${domain.trim().slice(0, 3_000)}\n\n` +
     (mandatory.trim() ? `MANDATORY REQUIREMENTS: ${mandatory.trim().slice(0, 600)}\n\n` : "MANDATORY REQUIREMENTS: none given\n\n") +
     (repo.techs.length ? `Technologies a static scan found in this repository's manifests / imports: ${repo.techs.join(", ")}\n\n` : "") +
     `Repository: ${r.owner}/${r.repo}${r.subPath ? ` (folder ${r.subPath})` : ""} · ${r.files.length} files · primary language ${r.language || "unknown"}${r.forkOf ? ` · fork of ${r.forkOf}` : ""}`;

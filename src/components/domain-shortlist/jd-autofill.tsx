@@ -10,6 +10,7 @@ import {
   AUTOFILL_ACCEPT,
   AUTOFILL_MAX_BYTES,
   BRIEF_MAX,
+  CONTEXT_MIN,
   MANDATORY_MAX,
   briefOf,
   type DomainAutofill,
@@ -27,6 +28,8 @@ interface JdAutofillProps {
   current: DomainFields;
   onApply: (next: DomainFields) => void;
   disabled?: boolean;
+  /** Text handed over by another panel ("From HubSpot") to draft from at once; a new `id` starts a new draft. */
+  seed?: { id: number; text: string } | null;
 }
 
 const CLIENT_TIMEOUT_MS = 170_000;
@@ -38,7 +41,7 @@ const ACCEPTED = AUTOFILL_ACCEPT.split(",");
  * it" and "Mandatory skills". The draft is shown first; nothing changes until "Apply",
  * and "Undo" puts the previous values back. Every other setting stays the user's.
  */
-export function JdAutofill({ current, onApply, disabled }: JdAutofillProps) {
+export function JdAutofill({ current, onApply, disabled, seed }: JdAutofillProps) {
   const [open, setOpen] = React.useState(false);
   const [text, setText] = React.useState("");
   const [file, setFile] = React.useState<File | null>(null);
@@ -46,6 +49,9 @@ export function JdAutofill({ current, onApply, disabled }: JdAutofillProps) {
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState("");
   const [draft, setDraft] = React.useState<DomainAutofill | null>(null);
+  /** The role picked from a document that describes several ("" = none picked). */
+  const [role, setRole] = React.useState("");
+  const [roles, setRoles] = React.useState<string[]>([]);
   const [undo, setUndo] = React.useState<DomainFields | null>(null);
   const inputRef = React.useRef<HTMLInputElement>(null);
   const abortRef = React.useRef<AbortController | null>(null);
@@ -62,7 +68,7 @@ export function JdAutofill({ current, onApply, disabled }: JdAutofillProps) {
     setFile(f);
   };
 
-  const generate = async () => {
+  const generate = async (opts: { role?: string; text?: string; noFile?: boolean } = {}) => {
     abortRef.current?.abort();
     const ctrl = new AbortController();
     abortRef.current = ctrl;
@@ -72,13 +78,16 @@ export function JdAutofill({ current, onApply, disabled }: JdAutofillProps) {
     setDraft(null);
     try {
       const fd = new FormData();
-      fd.set("text", text);
-      fd.set("domainName", current.domainName);
-      if (file) fd.set("file", file);
+      fd.set("text", opts.text ?? text);
+      // Drafting for one of several roles: the name typed so far may belong to another of them.
+      fd.set("domainName", opts.role ? "" : current.domainName);
+      if (opts.role) fd.set("role", opts.role);
+      if (file && !opts.noFile) fd.set("file", file);
       const res = await fetch("/api/domain/autofill", { method: "POST", body: fd, signal: ctrl.signal });
       const data = (await res.json().catch(() => ({}))) as { result?: DomainAutofill; error?: string };
       if (!res.ok || !data.result) throw new Error(data.error || `The server returned HTTP ${res.status}.`);
       setDraft(data.result);
+      setRole(opts.role ?? "");
     } catch (err) {
       if (ctrl.signal.aborted && abortRef.current !== ctrl) return; // superseded by a newer request
       setError(
@@ -97,12 +106,31 @@ export function JdAutofill({ current, onApply, disabled }: JdAutofillProps) {
     }
   };
 
+  // The document's roles stay on screen while one of them is drafted, so the others are one click away.
+  React.useEffect(() => {
+    if (draft && draft.roles.length > 1) setRoles(draft.roles);
+    else if (draft && !role) setRoles([]);
+  }, [draft, role]);
+
+  const seeded = React.useRef(0);
+  React.useEffect(() => {
+    if (!seed || seed.id === seeded.current) return;
+    seeded.current = seed.id;
+    setOpen(true);
+    setFile(null);
+    setText(seed.text);
+    setRoles([]);
+    void generate({ text: seed.text, noFile: true });
+    // `generate` is rebuilt on every render; the seed's id is what starts a draft.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [seed]);
+
   const apply = () => {
     if (!draft) return;
     setUndo(current);
     onApply({
       // The name is the user's: only filled when they haven't typed one.
-      domainName: current.domainName.trim() ? current.domainName : draft.domainName,
+      domainName: current.domainName.trim() && !role ? current.domainName : draft.domainName,
       definesIt: draft.definesIt,
       mandatory: draft.mandatory,
     });
@@ -110,9 +138,9 @@ export function JdAutofill({ current, onApply, disabled }: JdAutofillProps) {
   };
 
   const hasCurrent = Boolean(current.definesIt.trim() || current.mandatory.trim());
-  const name = current.domainName.trim() || draft?.domainName || "";
+  const name = (role ? "" : current.domainName.trim()) || draft?.domainName || "";
   const briefLength = draft ? briefOf(name, draft.definesIt).length : 0;
-  const ready = Boolean(file || text.trim().length >= 40);
+  const ready = Boolean(file || text.trim().length >= CONTEXT_MIN);
 
   return (
     <div className="rounded-lg border border-dashed bg-muted/30">
@@ -122,7 +150,7 @@ export function JdAutofill({ current, onApply, disabled }: JdAutofillProps) {
             <Sparkles className="h-4 w-4 text-primary" aria-hidden /> Autofill from a job description
           </p>
           <p className="text-xs text-muted-foreground">
-            Paste or upload the JD (or any context about the role) to fill &ldquo;What defines it&rdquo; and &ldquo;Mandatory skills&rdquo;. You
+            Paste or upload the JD, or write a line about the role, to fill &ldquo;What defines it&rdquo; and &ldquo;Mandatory skills&rdquo;. You
             review it first; everything else stays yours to set.
           </p>
         </div>
@@ -224,7 +252,22 @@ export function JdAutofill({ current, onApply, disabled }: JdAutofillProps) {
           </Notice>
         ) : null}
 
-        {draft ? <DraftPreview draft={draft} name={name} briefLength={briefLength} nameFilled={!current.domainName.trim()} /> : null}
+        {roles.length > 1 ? (
+          <Notice tone="warning">
+            <p>
+              This document describes {roles.length} different roles. Screen each one in its own run: one brief for several roles leaves strong people out of all of
+              them. {role ? `Drafted for ${role}.` : "Pick the role for this run."}
+            </p>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {roles.map((r) => (
+                <Button key={r} type="button" size="sm" variant={r === role ? "default" : "outline"} aria-pressed={r === role} disabled={disabled || loading} onClick={() => void generate({ role: r })}>
+                  {r}
+                </Button>
+              ))}
+            </div>
+          </Notice>
+        ) : null}
+        {draft ? <DraftPreview draft={draft} name={name} briefLength={briefLength} nameFilled={!current.domainName.trim() || Boolean(role)} /> : null}
         {draft ? (
           <div className="flex flex-wrap items-center justify-end gap-2">
             <Button type="button" variant="ghost" size="sm" onClick={() => setDraft(null)}>
@@ -255,7 +298,7 @@ function DraftPreview({ draft, name, briefLength, nameFilled }: { draft: DomainA
       ) : null}
       {nameFilled && draft.domainName ? (
         <Row label="Domain name">
-          {draft.domainName} <span className="text-xs text-muted-foreground">(filled because the field is empty)</span>
+          {draft.domainName} <span className="text-xs text-muted-foreground">(goes into the Domain name field)</span>
         </Row>
       ) : null}
       <Row
@@ -286,9 +329,9 @@ function DraftPreview({ draft, name, briefLength, nameFilled }: { draft: DomainA
             ))}
           </div>
         ) : (
-          <p className="text-muted-foreground">None — the JD states no hard requirement a resume can show, so no one is gated out.</p>
+          <p className="text-muted-foreground">None: the JD states no hard requirement a resume can show.</p>
         )}
-        {draft.dropped.length ? <p className="mt-1.5 text-xs text-muted-foreground">Left out: {draft.dropped.join("; ")}</p> : null}
+        {draft.dropped.length ? <p className="mt-1.5 text-xs text-muted-foreground">Not a must-have: {draft.dropped.join("; ")}</p> : null}
       </Row>
       {draft.github.required.length || draft.github.lookedFor.length ? (
         <Row label="GitHub check">

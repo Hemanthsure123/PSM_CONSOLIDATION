@@ -50,11 +50,11 @@ import { useReportBusy } from "@/components/busy-context";
 import { cn, toCsv, formatDay } from "@/lib/utils";
 import {
   MIN_DOMAIN_SCORE,
-  GITHUB_INSPECT_CAP,
   DEFAULT_MIN_PRESENTATION,
   GITHUB_BUDGET_FLOOR,
   GITHUB_STRONG_SCORE,
   githubHoursFor,
+  INSPECT_FROM,
   githubStrengthNotOnResume,
   githubTechsNotOnResume,
   planGithubInspection,
@@ -63,6 +63,7 @@ import {
   combinedScore,
   comparePriority,
   gateFailure,
+  adjustForPool,
   PROJECT_REVIEW_CAP,
   PROJECT_REVIEW_PARALLEL,
   type GithubScope,
@@ -99,6 +100,9 @@ import { interviewsShort, interviewsText, mergeInterviews, personKeys, type Past
 import { ZERO_RUN_USAGE, addUsage, formatDuration, formatTokens, formatUsd, readCallUsage, type CallUsage, type RunUsage } from "@/lib/llm/run-usage";
 import type { LedgerInput, LedgerUnscored } from "@/lib/screening-ledger-rows";
 import { pinPlan } from "@/lib/domain-model-pin";
+import { NO_LINK, isPersonRow, linkInCell } from "@/lib/resume-link";
+import { BAND_LABEL, comparePool, isContender, type GroupAnswer } from "@/lib/domain-compare";
+import type { Coverage } from "@/lib/domain-coverage";
 import { detectDomainColumns, type DomainColumnKey } from "@/lib/domain-columns";
 import type { GithubInspectResult } from "@/lib/domain-screen";
 import type {
@@ -288,7 +292,6 @@ const COL_FIELDS: { key: ColKey; label: string; required?: boolean; match?: bool
   { key: "ctcColumn", label: "Package / CTC" },
 ];
 
-const TOP_N_CHOICES = [5, 10, 15, 20];
 /** The remarks box's limit (the judge reads at most this much of it). */
 const REMARKS_MAX = 1_200;
 
@@ -334,10 +337,10 @@ interface RunConfig {
   rankGithub: boolean;
   fetchGithub: boolean;
   requireExperience: boolean;
+  /** One must-have gap drops a candidate (off = recall: gaps are a rank penalty, strong profiles are kept). */
+  strictMandatory: boolean;
   checkPresentation: boolean;
   trackDomainCommit: boolean;
-  topN: number;
-  limitToTopN: boolean;
   runName: string;
   showStats: boolean;
   generateReport: boolean;
@@ -440,6 +443,25 @@ async function postGithub(c: DomainCandidate, cfg: RunConfig, onUsage: OnUsage):
   }
 }
 
+/** The KPI, checked after every run: did anything happen that could have left a strong person out? */
+function CoverageNotice({ coverage, action }: { coverage: Coverage; action?: React.ReactNode }) {
+  return (
+    <Notice
+      tone={coverage.complete ? "success" : "warning"}
+      title={coverage.complete ? "Nothing in this run points to a missed strong candidate" : "Check these before you send the list"}
+      action={action}
+    >
+      <ul className="space-y-0.5">
+        {coverage.checks.map((c) => (
+          <li key={c.text} className={c.ok ? "text-muted-foreground" : "font-medium"}>
+            {c.ok ? "✓" : "!"} {c.text}
+          </li>
+        ))}
+      </ul>
+    </Notice>
+  );
+}
+
 /** How a run matched its candidates to the eligible pool. */
 interface PoolInfo {
   /** matched = looked up; unmapped = no phone / user id column; unavailable = lookup failed; off = no database. */
@@ -537,7 +559,7 @@ function detectSub(name: string, headers: string[], rowCount: number): SubConfig
  *
  * Given candidates whose interviews are done, it reads each resume (projects,
  * experience, github/portfolio, optionally DSA), scores fit for a chosen domain,
- * and produces the top-N (or, with the limit off, everyone who clears the bar): a
+ * and produces the shortlist (everyone strong or good for the role, no count limit): a
  * ranked profile REPORT (Drive PDF) plus a downloadable CSV — each with core
  * domain skills and the full interview trail.
  *
@@ -590,8 +612,8 @@ export function DomainShortlist(_props: DomainShortlistProps) {
 
   const [domain, setDomain] = React.useState("");
   const [domainDetails, setDomainDetails] = React.useState("");
-  const [topN, setTopN] = React.useState(10);
-  const [limitToTopN, setLimitToTopN] = React.useState(true);
+  /** What the HubSpot panel handed to the JD draft. */
+  const [jdSeed, setJdSeed] = React.useState<{ id: number; text: string } | null>(null);
   const [useDsa, setUseDsa] = React.useState(false);
   const [useGithub, setUseGithub] = React.useState(true);
   const [trackDomainCommit, setTrackDomainCommit] = React.useState(false);
@@ -613,6 +635,8 @@ export function DomainShortlist(_props: DomainShortlistProps) {
   const [dsaGates, setDsaGates] = React.useState<DsaGates>(NO_DSA_GATES);
   const [minCommits, setMinCommits] = React.useState(0);
   const [requireExperience, setRequireExperience] = React.useState(false);
+  // Off (default): must-have gaps cost rank points and a strong profile is never dropped for them.
+  const [strictMandatory, setStrictMandatory] = React.useState(false);
   const [checkPresentation, setCheckPresentation] = React.useState(false);
   const [minPresentation, setMinPresentation] = React.useState(DEFAULT_MIN_PRESENTATION);
   // The team's remarks on the requirement: clarifications the judge reads with the domain.
@@ -654,6 +678,13 @@ export function DomainShortlist(_props: DomainShortlistProps) {
   const [pinNote, setPinNote] = React.useState("");
 
   const [running, setRunning] = React.useState(false);
+  // The run lives in this tab: ask before a reload or a closed tab throws it away.
+  React.useEffect(() => {
+    if (!running) return;
+    const ask = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener("beforeunload", ask);
+    return () => window.removeEventListener("beforeunload", ask);
+  }, [running]);
   useReportBusy(running);
   // A one-second tick while running, for the elapsed time in the action bar.
   React.useEffect(() => {
@@ -661,7 +692,9 @@ export function DomainShortlist(_props: DomainShortlistProps) {
     const t = window.setInterval(() => setNowTick(Date.now()), 1_000);
     return () => window.clearInterval(t);
   }, [running]);
-  const [phase, setPhase] = React.useState<"idle" | "analyze" | "github" | "review" | "build">("idle");
+  const [phase, setPhase] = React.useState<"idle" | "analyze" | "compare" | "github" | "review" | "build">("idle");
+  /** Groups of people read side by side (stage 2). */
+  const [compareProgress, setCompareProgress] = React.useState({ done: 0, total: 0 });
   const [progress, setProgress] = React.useState({ done: 0, total: 0, matched: 0 });
   const [ghProgress, setGhProgress] = React.useState({ done: 0, total: 0, reused: 0 });
   // Parallel screening: how many at once, and how many are running / waiting to retry now.
@@ -745,10 +778,9 @@ export function DomainShortlist(_props: DomainShortlistProps) {
       rankGithub,
       fetchGithub: rankGithub || trackDomainCommit,
       requireExperience,
+      strictMandatory,
       checkPresentation,
       trackDomainCommit,
-      topN,
-      limitToTopN,
       runName: runName.trim() || sheetTitle,
       showStats,
       generateReport,
@@ -896,17 +928,14 @@ export function DomainShortlist(_props: DomainShortlistProps) {
   };
 
   /**
-   * Deep GitHub inspection, several candidates at a time. Scope "fit": the domain-fit
-   * candidates not yet inspected, best first, capped to protect the API budget. Scope
-   * "all": every candidate with a GitHub link, domain-fit first, no cap — paced by
-   * GitHub's hourly budget. The 0-100 GitHub score folds into the final rank of
+   * Deep GitHub inspection, several candidates at a time. Scope "fit": everyone who can still
+   * be shortlisted, best first. Scope "all": every candidate with a GitHub link, domain-fit
+   * first. No count limit in either — paced by GitHub's hourly budget. The 0-100 GitHub score folds into the final rank of
    * domain-fit candidates; for the rest it is a signal (strong code the resume doesn't show).
    */
   const inspectGithub = async (cfg: RunConfig) => {
     const all = collectedRef.current;
-    const inspected = all.filter((c) => c.githubStatus !== "not-inspected" && c.githubStatus !== "off" && c.githubStatus !== "no-link").length;
-    const { pool, overCap, belowBar } = planGithubInspection(all, cfg.githubScope, inspected, cfg.internalFirst);
-    for (const c of overCap) c.githubNote = `Beyond the top-${GITHUB_INSPECT_CAP} GitHub inspection cap.`;
+    const { pool, belowBar } = planGithubInspection(all, cfg.githubScope, cfg.internalFirst);
     for (const c of belowBar) c.githubNote = `${BELOW_BAR_NOTE} — choose "All candidates" under Evidence sources to inspect it.`;
     if (!pool.length) return;
     setPhase("github");
@@ -969,6 +998,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
   const reviewTopProjects = async (cfg: RunConfig) => {
     const gates = {
       mandatoryActive: cfg.mandatory.trim().length > 0,
+      mandatoryPolicy: cfg.strictMandatory ? ("strict" as const) : ("recall" as const),
       requireExperience: cfg.requireExperience,
       minLeetcode: 0,
       dsaGates: cfg.dsaGates,
@@ -976,18 +1006,19 @@ export function DomainShortlist(_props: DomainShortlistProps) {
       checkPresentation: cfg.checkPresentation,
       minPresentation: cfg.minPresentation,
     };
-    const cap = cfg.limitToTopN ? Math.min(PROJECT_REVIEW_CAP, cfg.topN * 2 + 5) : PROJECT_REVIEW_CAP;
+    // Gates read the pool-wide must-have adjustment; the originals are kept so review results land on them.
+    const adjusted = new Map(adjustForPool(collectedRef.current).map((c) => [c.id, c]));
     const pool = collectedRef.current
       .filter(
         (c) =>
           c.githubStatus === "checked" &&
           c.githubTopRepos.length > 0 &&
-          c.domainScore >= shortlistBar(c, cfg.internalFirst) &&
-          !gateFailure(c, gates) &&
+          (c.compared ? c.compared.score >= INSPECT_FROM : c.domainScore >= shortlistBar(c, cfg.internalFirst)) &&
+          !gateFailure(adjusted.get(c.id) ?? c, gates) &&
           c.projectReview?.status !== "reviewed",
       )
       .sort((a, b) => comparePriority(a, b, (x) => combinedScore(x, true, cfg.checkPresentation, cfg.fetchDsa), cfg.internalFirst))
-      .slice(0, cap);
+      .slice(0, PROJECT_REVIEW_CAP);
     if (!pool.length) return;
     setPhase("review");
     let done = 0;
@@ -1051,7 +1082,6 @@ export function DomainShortlist(_props: DomainShortlistProps) {
         domain: cfg.scoringBrief,
         mandatory: cfg.mandatory,
         settings: {
-          topN: cfg.limitToTopN ? cfg.topN : null,
           internalFirst: cfg.internalFirst,
           github: cfg.rankGithub ? cfg.githubScope : "off",
           reviewProjects: cfg.reviewProjects,
@@ -1059,11 +1089,12 @@ export function DomainShortlist(_props: DomainShortlistProps) {
           dsaGates: cfg.dsaGates,
           minCommits: cfg.minCommits,
           requireExperience: cfg.requireExperience,
+          mandatoryPolicy: cfg.strictMandatory ? "strict" : "recall",
           presentation: cfg.checkPresentation ? cfg.minPresentation : null,
           earlierBatches: batch.on ? batch.batches : [],
           leftOutAsSent: sentRowsRef.current.length,
         },
-        topN: cfg.limitToTopN ? cfg.topN : null,
+        topN: null,
         remarks: cfg.remarks,
         companyLearning: cfg.companyLearning,
         runBy: screenedBy.trim() || "web",
@@ -1076,13 +1107,73 @@ export function DomainShortlist(_props: DomainShortlistProps) {
     };
   };
 
+  /**
+   * Stage 2 — everyone who could be strong is read again next to others, on one scale for the whole pool
+   * (src/lib/domain-compare.ts). This decides the order and who is shortlisted. `onlyMissing` = read again only when a
+   * busy model left someone out. A person no model answered for keeps the first reading and is named in the coverage.
+   */
+  const compareCandidates = async (cfg: RunConfig, onlyMissing = false) => {
+    const all = collectedRef.current;
+    // The sheet can hold the same id twice: the place in the list is the key.
+    const people = all.map((c, i) => ({ id: String(i), domainScore: c.domainScore, injection: c.injection, digest: c.digest }));
+    if (onlyMissing && !people.some((p, i) => isContender(p) && !all[i].compared)) return;
+    if (!people.some(isContender)) return;
+    setPhase("compare");
+    setCompareProgress({ done: 0, total: 0 });
+    const { scores } = await comparePool(people, {
+      concurrency: Math.min(4, concurrencyRef.current),
+      stopped: () => abortRef.current,
+      onProgress: (done, total) => setCompareProgress({ done, total }),
+      ask: async (g) => {
+        try {
+          const res = await fetch("/api/domain/compare", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ group: g.group, people: g.people, domain: cfg.scoringBrief, mandatory: cfg.mandatory, remarks: cfg.remarks, companyLearning: cfg.companyLearning }),
+          });
+          const data = (await res.json().catch(() => ({}))) as { result?: GroupAnswer; error?: string; usage?: unknown };
+          noteUsage(readCallUsage(data.usage));
+          return data.result ?? { ok: false, error: data.error || `Server returned HTTP ${res.status}` };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : "request failed" };
+        }
+      },
+    });
+    // A stopped or failed comparison must not mix two scales: it is used only when it reached most people.
+    if (scores.size * 2 < people.filter(isContender).length) return;
+    all.forEach((c, i) => {
+      const s = scores.get(String(i));
+      if (s) c.compared = s;
+    });
+  };
+
+  /** The comparison once more (a busy model left people out), then GitHub for anyone newly in reach, then the ranking. */
+  const compareAgain = async () => {
+    const cfg = cfgRef.current;
+    if (!cfg) return;
+    setError(null);
+    setRunning(true);
+    abortRef.current = false;
+    runStartRef.current = Date.now();
+    setNowTick(Date.now());
+    try {
+      await compareCandidates(cfg);
+      if (cfg.fetchGithub && !abortRef.current) await inspectGithub(cfg);
+      await finish(cfg);
+    } finally {
+      runMsRef.current += Date.now() - runStartRef.current;
+      setRunMs((ms) => ms + Date.now() - runStartRef.current);
+      setRunning(false);
+      setPhase("idle");
+      setActivity({ running: 0, waiting: 0 });
+    }
+  };
+
   /** Rank every screened candidate and build the report (and the CSV outcomes). */
   const finish = async (cfg: RunConfig) => {
     setPhase("build");
     const built = await buildDomainReport(collectedRef.current, {
       domain: cfg.domainName,
-      topN: cfg.topN,
-      limitToTopN: cfg.limitToTopN,
       runName: cfg.runName,
       resumesScanned: processedRef.current.size,
       useDsa: cfg.fetchDsa,
@@ -1093,11 +1184,14 @@ export function DomainShortlist(_props: DomainShortlistProps) {
       dsaGates: cfg.dsaGates,
       minCommits: cfg.minCommits,
       mandatoryActive: cfg.mandatory.trim().length > 0,
+      mandatoryPolicy: cfg.strictMandatory ? "strict" : "recall",
       requireExperience: cfg.requireExperience,
       checkPresentation: cfg.checkPresentation,
       minPresentation: cfg.minPresentation,
       poolChecked: poolCheckedRef.current,
       internalFirst: cfg.internalFirst,
+      notResumes: failedRef.current.filter((f) => f.kind === "invalid").length,
+      unscored: failedRef.current.filter((f) => f.kind !== "invalid").length + sheetRowsRef.current.filter((r) => !processedRef.current.has(r)).length,
       ledger: ledgerInput(cfg),
     });
     if (built.ok) setResult(built.data);
@@ -1165,15 +1259,16 @@ export function DomainShortlist(_props: DomainShortlistProps) {
       // 1. Read the selected tabs into candidate rows.
       const rows: DomainCandidateRow[] = [];
       for (const sub of selected) {
-        const res = await readSubsheet(url, sub.name);
+        const res = await readSubsheet(url, sub.name, sub.cols.resumeColumn);
         if (!res.ok) {
           setError(res.error);
           return;
         }
         const c = sub.cols;
         res.data.rows.forEach((row, i) => {
-          const resumeUrl = (row[c.resumeColumn] ?? "").trim();
-          if (!/^https?:\/\//i.test(resumeUrl)) return;
+          const resumeUrl = linkInCell(row[c.resumeColumn] ?? "");
+          // No link: kept and reported below, never skipped silently.
+          if (!resumeUrl && !isPersonRow({ name: row[c.nameColumn], phone: row[c.phoneColumn], userId: row[c.idColumn] })) return;
           rows.push({
             id: (row[c.idColumn] ?? "").trim() || `${sub.name}-${i}`,
             phone: (row[c.phoneColumn] ?? "").trim(),
@@ -1193,7 +1288,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
         });
       }
 
-      if (rows.length === 0) {
+      if (!rows.some((r) => r.resumeUrl)) {
         setError("No rows with a usable resume link were found in the selected tabs.");
         return;
       }
@@ -1284,15 +1379,28 @@ export function DomainShortlist(_props: DomainShortlistProps) {
       setSheetRows(rows);
       setProgress({ done: 0, total: rows.length, matched: 0 });
 
+      // People without a résumé link are listed at once; nothing can be read for them.
+      for (const row of rows.filter((r) => !r.resumeUrl)) {
+        processedRef.current.add(row);
+        failedRef.current.push({ row, error: NO_LINK, kind: "error", retryable: false });
+      }
+      if (failedRef.current.length) {
+        setFailedRows([...failedRef.current]);
+        setSkipped(failedRef.current.map((f) => `${f.row.name || f.row.id}: ${f.error}`));
+        setProgress({ done: processedRef.current.size, total: rows.length, matched: 0 });
+      }
+
       // 2. Score every candidate for the domain — several in parallel.
-      await screenRows(rows, cfg);
-      // 2b. One model per run: fallback-scored candidates near the cut re-scored with the main model.
-      if (!abortRef.current) await pinToMainModel(cfg);
-      // 3. Deep GitHub inspection of the domain-fit candidates — several in parallel.
+      await screenRows(rows.filter((r) => r.resumeUrl), cfg);
+      // 2b. Everyone who could be strong, read side by side on one scale: this decides the order.
+      if (!abortRef.current) await compareCandidates(cfg);
+      // 2c. No comparison (every model busy): at least one scale for the first readings.
+      if (!abortRef.current && !collectedRef.current.some((c) => c.compared)) await pinToMainModel(cfg);
+      // 3. Deep GitHub inspection of everyone still in reach — several in parallel.
       if (cfg.fetchGithub && !abortRef.current) await inspectGithub(cfg);
       // 3b. File-level review of the strongest candidates' top domain projects.
       if (cfg.reviewProjects && !abortRef.current) await reviewTopProjects(cfg);
-      // 4. Rank + build the report; return the top-N (or every candidate) for the CSV/preview.
+      // 4. Rank + build the report; every candidate comes back for the CSV / preview.
       await finish(cfg);
     } finally {
       runMsRef.current += Date.now() - runStartRef.current;
@@ -1328,7 +1436,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
     setProgress({ done: processedRef.current.size, total: sheetRowsRef.current.length, matched: matchedRef.current });
     try {
       await screenRows(targets, cfg);
-      if (!abortRef.current) await pinToMainModel(cfg);
+      if (!abortRef.current) await compareCandidates(cfg, true);
       if (cfg.fetchGithub && !abortRef.current) await inspectGithub(cfg);
       if (cfg.reviewProjects && !abortRef.current) await reviewTopProjects(cfg);
       await finish(cfg);
@@ -1343,7 +1451,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
 
   /**
    * Two exports cut from the same outcomes:
-   *  - "shortlisted": only the shortlist (top-N, or everyone who cleared every gate);
+   *  - "shortlisted": only the shortlist (everyone strong or good);
    *  - "complete": every candidate read from the sheet — shortlisted, not
    *    shortlisted (with the reason), resumes that couldn't be evaluated, and any
    *    rows a Stop left unscanned.
@@ -1441,7 +1549,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
     : "";
   const completeCount = result ? scored + failedRows.length + unreached.length : 0;
   const accountedFor = scored + notResumes + unevaluated + unreached.length === sheetRows.length;
-  // With a top-N limit the preview shows the shortlist unless "show all" is on.
+  // The preview shows the shortlist unless "show all" is on.
   // GitHub shows strong domain code the resume doesn't (only possible with "All candidates").
   // The policy the shown result was ranked with.
   const resultInternalFirst = cfgRef.current?.internalFirst ?? internalFirst;
@@ -1449,13 +1557,14 @@ export function DomainShortlist(_props: DomainShortlistProps) {
   const visible = result
     ? onlyGithubStrong && githubStrong.length
       ? githubStrong
-      : result.limitedToTopN && !showAll
+      : !showAll
         ? result.candidates.filter((c) => c.shortlisted)
         : result.candidates
     : [];
   // The results table's past-interviews column, when the lookup found anyone.
   const pastShown = pastState === "matched" && Object.keys(pastInterviews).length > 0;
-  const outcomeColumn = Boolean(result && (!result.limitedToTopN || showAll || (onlyGithubStrong && githubStrong.length)));
+  const comparedShown = Boolean(result?.candidates.some((c) => c.compared));
+  const outcomeColumn = Boolean(result && (showAll || (onlyGithubStrong && githubStrong.length)));
 
   // Display only: what the action bar says while idle, how many DSA minimums are set, and how
   // many rows ended without a score.
@@ -1605,6 +1714,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                 <JdAutofill
                   current={{ domainName: domain, definesIt: domainDetails, mandatory }}
                   disabled={running}
+                  seed={jdSeed}
                   onApply={(v) => {
                     setDomain(v.domainName);
                     setDomainDetails(v.definesIt);
@@ -1615,6 +1725,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                 <HubspotRequirement
                   current={{ domainName: domain, definesIt: domainDetails, mandatory }}
                   disabled={running}
+                  onDraft={(text) => setJdSeed((s) => ({ id: (s?.id ?? 0) + 1, text }))}
                   onPick={(r) => {
                     setCompany(r.company);
                     setRole(r.role);
@@ -1652,7 +1763,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                 >
                   <Textarea
                     id="dom-details"
-                    rows={3}
+                    rows={6}
                     value={domainDetails}
                     onChange={(e) => setDomainDetails(e.target.value)}
                     placeholder="e.g. Supervised/unsupervised learning, deep learning (CNNs, Transformers), NLP, CV, model training & fine-tuning, PyTorch/TensorFlow, Hugging Face. Strong if trained real models with measurable results or interned on an AI/ML team."
@@ -1662,8 +1773,12 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                   label="Mandatory skills"
                   htmlFor="dom-mandatory"
                   optional
-                  hint="Each needs real evidence. A candidate missing one is not shortlisted."
-                  info="A strict requirement, checked before ranking together with the ones under Strict requirements. Every technology named here must be on the resume and is checked on GitHub; write alternatives as “Java or Kotlin”."
+                  hint={
+                    strictMandatory
+                      ? "One per line. Each needs real evidence; a candidate missing one is not shortlisted."
+                      : "One per line. Checked one by one; gaps lower the rank, and strong profiles are never dropped for them."
+                  }
+                  info="Write one must-have per line and keep the list short (3–5 core skills): long lists of tools push good freshers down. Each line is checked separately — shown in work, only listed, or missing — and the CSV names the gaps. Write alternatives on one line as “AWS / Azure / GCP (at least one)”. Tools the role only prefers belong in the domain details, not here."
                   aside={
                     <span className={cn("tabular-nums", mandatory.trim().length > MANDATORY_MAX && "font-medium text-destructive")} title="Anything past the limit isn't read.">
                       {mandatory.trim().length}/{MANDATORY_MAX}
@@ -1712,30 +1827,9 @@ export function DomainShortlist(_props: DomainShortlistProps) {
               disabled={running}
             />
 
-            {/* Shortlist size */}
-            <Panel title="Shortlist size" icon={<ListOrdered />}>
+            {/* Order */}
+            <Panel title="Order" icon={<ListOrdered />} description="Everyone strong or good for the role is shortlisted, however many there are. There is no top 5, 10 or 20.">
               <SettingList>
-                <SettingRow
-                  id="dom-topn"
-                  title="Limit to the top N"
-                  description="When off, everyone who clears every requirement is shortlisted."
-                  info={
-                    <>
-                      On: only the best N candidates go into the report and the shortlist CSV. Off: everyone who clears the
-                      domain-fit bar and the strict requirements is shortlisted, and the table and CSV list every scanned
-                      candidate with their scores and, for those not shortlisted, the reason.
-                    </>
-                  }
-                  checked={limitToTopN}
-                  onCheckedChange={setLimitToTopN}
-                >
-                  <Segmented
-                    ariaLabel="Shortlist size"
-                    value={topN}
-                    onChange={(n) => setTopN(n)}
-                    options={TOP_N_CHOICES.map((n) => ({ value: n, label: `Top ${n}` }))}
-                  />
-                </SettingRow>
                 <SettingRow
                   id="dom-internal-first"
                   title="Put internally assessed candidates first"
@@ -1781,6 +1875,15 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                   info="Strictly requires a real internship or job with work matching this domain and the mandatory skills. The matched experience shows in the report and CSV."
                   checked={requireExperience}
                   onCheckedChange={setRequireExperience}
+                />
+                <SettingRow
+                  id="dom-strict-mandatory"
+                  icon={<ShieldCheck />}
+                  title="Drop anyone missing a single must-have"
+                  description="Off (recommended): must-have gaps cost rank points, and a strong profile is never dropped for them."
+                  info="Off, each must-have is checked one by one: a candidate missing a few is ranked lower and the CSV names the gaps; only someone missing too many (a third of the list, half for a strong profile with fit 75+) is dropped. On, one gap drops the candidate — use it only when a skill is truly non-negotiable for the company."
+                  checked={strictMandatory}
+                  onCheckedChange={setStrictMandatory}
                 />
                 <SettingRow
                   id="dom-presentation"
@@ -1940,7 +2043,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                   id="dom-github"
                   icon={<Github />}
                   title="Deep GitHub inspection"
-                  description="Reads the code in candidates' public repos. Adds up to +20 to a domain-fit candidate's rank."
+                  description="Reads the code in candidates' public repos. Adds up to +8 points; no GitHub to read counts as the middle, not zero."
                   info={
                     <>
                       After the resume pass, the public repos of the candidates chosen under &ldquo;Inspect GitHub for&rdquo; are opened and read: dependency
@@ -1962,8 +2065,8 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                         <p id="dom-gh-scope-label" className="flex items-center gap-1 text-[13px] font-medium">
                           Inspect GitHub for
                           <InfoHint align="start">
-                            Domain-fit candidates (default): only those who clear the domain-fit bar, best first, up to{" "}
-                            {GITHUB_INSPECT_CAP}. All candidates: everyone with a GitHub link, domain-fit first, with no cap.
+                            Domain-fit candidates (default): everyone who can still be shortlisted, best first, with no
+                            limit on how many. All candidates: everyone with a GitHub link.
                             Their GitHub score still only lifts the rank of domain-fit candidates; for the rest it shows strong
                             domain code their resume doesn&apos;t mention, flagged in the table and the CSV for a manual look. It
                             never shortlists anyone on its own.
@@ -1971,7 +2074,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                         </p>
                         <p className="text-xs leading-relaxed text-muted-foreground">
                           {githubScope === "fit"
-                            ? "Only candidates who clear the domain-fit bar. Fastest."
+                            ? "Everyone who can still be shortlisted."
                             : "Every candidate with a GitHub link, so strong code that isn't on the resume shows up too."}
                         </p>
                       </div>
@@ -2008,8 +2111,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                   description="Reads the strongest candidates' top domain repos file by file and judges the features against your requirements."
                   info={
                     <>
-                      After the GitHub inspection, the best candidates who can still be shortlisted (up to {PROJECT_REVIEW_CAP}; with a top-N
-                      limit, about twice N) get their top one or two domain repositories downloaded and read: the file tree, manifests,
+                      After the GitHub inspection, the best candidates who can still be shortlisted (up to {PROJECT_REVIEW_CAP}) get their top one or two domain repositories downloaded and read: the file tree, manifests,
                       README and the source in architectural order. A model judges the project as built — what it does, which features
                       really work, which requirements the code proves, how complete and how deep it is — and every feature it credits
                       must point at real files in the repo. The review weighs more than the package scan in the GitHub score. One model
@@ -2147,7 +2249,9 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                   <div className="space-y-2">
                     <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                       <span className="font-medium text-foreground">
-                        {phase === "github"
+                        {phase === "compare"
+                          ? "Comparing candidates side by side"
+                          : phase === "github"
                           ? "Inspecting GitHub"
                           : phase === "review"
                             ? "Reviewing project code"
@@ -2157,7 +2261,11 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                                 : "Ranking candidates…"
                               : "Scanning resumes"}
                       </span>
-                      {phase === "github" ? (
+                      {phase === "compare" ? (
+                        <span className="tabular-nums">
+                          {compareProgress.total ? `${compareProgress.done} of ${compareProgress.total} groups` : "starting"}
+                        </span>
+                      ) : phase === "github" ? (
                         <span className="tabular-nums">
                           {ghProgress.done} of {ghProgress.total}
                           {ghProgress.reused ? ` · ${ghProgress.reused} reused` : ""} · {activity.running} running
@@ -2190,8 +2298,8 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                     </div>
                     <Progress
                       label="Screening progress"
-                      value={phase === "build" ? undefined : phase === "github" ? ghProgress.done : phase === "review" ? reviewProgress.done : progress.done}
-                      max={phase === "github" ? ghProgress.total : phase === "review" ? reviewProgress.total : progress.total}
+                      value={phase === "build" ? undefined : phase === "compare" ? compareProgress.done : phase === "github" ? ghProgress.done : phase === "review" ? reviewProgress.done : progress.done}
+                      max={phase === "compare" ? compareProgress.total : phase === "github" ? ghProgress.total : phase === "review" ? reviewProgress.total : progress.total}
                     />
                   </div>
                 ) : (
@@ -2211,7 +2319,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                 className="h-auto min-h-11 whitespace-normal py-2 text-left sm:whitespace-nowrap"
               >
                 {running ? <Loader2 className="animate-spin" /> : <Play />}
-                {limitToTopN ? `Shortlist top ${topN} for the domain` : "Shortlist all candidates for the domain"}
+                Find every strong candidate
               </Button>
             </ActionBar>
           </>
@@ -2228,7 +2336,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
               label="Shortlisted"
               value={result.shortlisted}
               tone="highlight"
-              hint={`Of ${result.considered} domain match${result.considered === 1 ? "" : "es"}`}
+              hint={`${result.bands.strong} strong · ${result.bands.good} good · ${result.bands.possible} possible (not shortlisted)`}
               icon={<CheckCircle2 />}
             />
             <Stat
@@ -2251,7 +2359,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
 
           {result.excluded.mandatory + result.excluded.leetcode + (result.excluded.dsa ?? 0) + result.excluded.commits + result.excluded.experience + result.excluded.presentation > 0 ? (
             <p className="text-[13px] text-muted-foreground">
-              Strict gates removed{" "}
+              Not shortlisted because of the limits you set:{" "}
               {[
                 result.excluded.mandatory ? `${result.excluded.mandatory} missing a mandatory skill` : "",
                 result.excluded.experience ? `${result.excluded.experience} without domain experience` : "",
@@ -2265,6 +2373,17 @@ export function DomainShortlist(_props: DomainShortlistProps) {
               .
             </p>
           ) : null}
+
+          <CoverageNotice
+            coverage={result.coverage}
+            action={
+              result.candidates.some((c) => isContender(c) && !c.compared) ? (
+                <Button size="sm" variant="outline" disabled={running} onClick={() => void compareAgain()}>
+                  <RotateCcw /> Compare again
+                </Button>
+              ) : null
+            }
+          />
 
           {/* Completeness: every row read from the sheet ends somewhere; retry what a retry can fix. */}
           <Notice
@@ -2289,7 +2408,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
               <span>
                 {" "}
                 · {unevaluated} could not be evaluated
-                {unevaluated - retryableCount ? ` (${unevaluated - retryableCount} file not shared / unreadable — see the CSV)` : ""}
+                {unevaluated - retryableCount ? ` (${unevaluated - retryableCount} with no link, or a file not shared / unreadable: see the CSV)` : ""}
               </span>
             ) : null}
             {unreached.length ? <span> · {unreached.length} not reached (stopped)</span> : null}
@@ -2343,7 +2462,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
             title={
               onlyGithubStrong && githubStrong.length
                 ? "Strong on GitHub, not on the resume"
-                : result.limitedToTopN && !showAll
+                : !showAll
                   ? "Shortlist"
                   : "Every evaluated candidate"
             }
@@ -2370,7 +2489,7 @@ export function DomainShortlist(_props: DomainShortlistProps) {
               </>
             }
           >
-            {result.limitedToTopN ? (
+            {result.candidates.length ? (
               <div className="flex flex-wrap items-center justify-between gap-3 border-t px-4 py-2.5">
                 <label className="flex cursor-pointer items-center gap-2 text-[13px] text-muted-foreground">
                   <Switch checked={showAll} onCheckedChange={setShowAll} /> Show every evaluated candidate
@@ -2388,7 +2507,9 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                       <TableHead>Name</TableHead>
                       <TableHead>Internal</TableHead>
                       {outcomeColumn ? <TableHead>Outcome</TableHead> : null}
-                      <TableHead className="text-right">Fit</TableHead>
+                      {comparedShown ? <TableHead>Group</TableHead> : null}
+                      {comparedShown ? <TableHead>Why</TableHead> : null}
+                      <TableHead className="text-right">{comparedShown ? "First reading" : "Fit"}</TableHead>
                       {dsaShown ? <TableHead>DSA</TableHead> : null}
                       {ghShown ? <TableHead>GitHub</TableHead> : null}
                       {ghShown ? <TableHead className="text-right">Commits</TableHead> : null}
@@ -2434,6 +2555,19 @@ export function DomainShortlist(_props: DomainShortlistProps) {
                             )}
                           </TableCell>
                         )}
+                        {comparedShown ? (
+                          <TableCell className="whitespace-nowrap">
+                            {c.band ? <Badge variant={c.band === "strong" ? "success" : c.band === "good" ? "default" : "outline"}>{BAND_LABEL[c.band]}</Badge> : "—"}
+                            {c.compared ? <span className="ml-1.5 text-xs tabular-nums text-muted-foreground">{Math.round(c.compared.score)}</span> : null}
+                          </TableCell>
+                        ) : null}
+                        {comparedShown ? (
+                          <TableCell>
+                            <div className="line-clamp-2 min-w-[240px] max-w-[380px]" title={c.compared?.gap ? `${c.compared.why}\nMain gap: ${c.compared.gap}` : c.compared?.why}>
+                              {c.compared?.why || "—"}
+                            </div>
+                          </TableCell>
+                        ) : null}
                         <TableCell
                           className="text-right tabular-nums"
                           title={c.domainCapped ? `The model said ${c.rawDomainScore}; lowered because ${c.domainCapped}` : c.evidence || undefined}
@@ -2575,9 +2709,9 @@ export function DomainShortlist(_props: DomainShortlistProps) {
               <div className="border-t p-4">
                 <EmptyState
                   icon={<ListOrdered />}
-                  title={result.limitedToTopN && !showAll ? "No candidate shortlisted" : "No candidates to show"}
+                  title={!showAll ? "No candidate shortlisted" : "No candidates to show"}
                   description={
-                    result.limitedToTopN && !showAll
+                    !showAll
                       ? "Turn on “Show every evaluated candidate” to see why each one was left out."
                       : "No resume could be scored in this run. The complete screening CSV lists every row and its status."
                   }

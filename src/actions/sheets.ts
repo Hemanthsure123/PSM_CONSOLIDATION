@@ -2,6 +2,7 @@
 
 import { describeGoogleError } from "@/lib/google-errors";
 import { getSheets, extractSpreadsheetId, withSheetsRetry } from "@/lib/sheets";
+import { fillHiddenLinks } from "@/lib/sheet-links";
 import { coerceCell } from "@/lib/utils";
 import type { ActionResult } from "@/lib/types";
 
@@ -84,11 +85,13 @@ export async function listSubsheets(
 
 /**
  * Read the full contents of one subsheet (tab) as header-keyed rows.
- * Blank rows are dropped.
+ * Blank rows are dropped. `linkColumn` = a column whose cells may show a word or a file chip
+ * with the link behind it: the link is returned instead.
  */
 export async function readSubsheet(
   spreadsheetUrl: string,
   sheetName: string,
+  linkColumn?: string,
 ): Promise<ActionResult<SubsheetData>> {
   const spreadsheetId = extractSpreadsheetId(spreadsheetUrl);
   if (!spreadsheetId) {
@@ -110,6 +113,10 @@ export async function readSubsheet(
       }
 
       const headers = (matrix[0] ?? []).map((c) => coerceCell(c));
+      if (linkColumn) {
+        const text = matrix.map((r) => r.map((c) => coerceCell(c)));
+        if (await fillHiddenLinks(sheets, spreadsheetId, sheetName, text, headers.indexOf(linkColumn))) matrix.splice(0, matrix.length, ...text);
+      }
       const rows: Record<string, string>[] = [];
       for (let r = 1; r < matrix.length; r++) {
         const raw = matrix[r] ?? [];
@@ -118,7 +125,8 @@ export async function readSubsheet(
         headers.forEach((h, i) => {
           if (!h) return;
           const v = coerceCell(raw[i]);
-          rec[h] = v;
+          // Two columns with one name: an empty one never hides the filled one.
+          if (v || !rec[h]) rec[h] = v;
           if (v) any = true;
         });
         if (any) rows.push(rec);

@@ -1,12 +1,11 @@
 /**
  * Domain Shortlisting — "Inspect GitHub for: domain-fit / all candidates", self-test
- * (no network). Covers who gets inspected and in what order, the cap, and the
+ * (no network). Covers who gets inspected and in what order (no cap), and the
  * "strong on GitHub, not on the resume" signal.
  *
  *   npx tsx scripts/domain-github-scope-selftest.ts
  */
 import {
-  GITHUB_INSPECT_CAP,
   GITHUB_STRONG_SCORE,
   MIN_DOMAIN_SCORE,
 
@@ -47,23 +46,23 @@ section("who is inspected");
     cand("repoOnly", 20, { githubProfile: "", githubRepos: ["https://github.com/x/y"] }),
     cand("done", 80, { githubStatus: "checked" }),
   ];
-  const fit = planGithubInspection(all, "fit", 1);
+  const fit = planGithubInspection(all, "fit");
   ok("fit: only domain-fit candidates, best first", fit.pool.map((c) => c.id).join() === "fit90,fit70", fit.pool.map((c) => c.id));
   ok("fit: below-bar candidates listed (not inspected)", fit.belowBar.map((c) => c.id).join() === "mid50,low,repoOnly", fit.belowBar.map((c) => c.id));
-  const every = planGithubInspection(all, "all", 1);
+  const every = planGithubInspection(all, "all");
   ok("all: everyone with a link, domain-fit first, then by fit", every.pool.map((c) => c.id).join() === "fit90,fit70,mid50,low,repoOnly", every.pool.map((c) => c.id));
-  ok("all: nothing left out as below the bar", every.belowBar.length === 0 && every.overCap.length === 0);
+  ok("all: nothing left out as below the bar", every.belowBar.length === 0);
   ok("no link / already inspected never queued", !every.pool.some((c) => c.id === "nolink" || c.id === "done"));
 }
 
-section("cap");
+section("no cap");
 {
-  const many = Array.from({ length: GITHUB_INSPECT_CAP + 30 }, (_, i) => cand(`c${i}`, MIN_DOMAIN_SCORE + (i % 40)));
-  const fit = planGithubInspection(many, "fit", 0);
-  ok(`fit: capped at ${GITHUB_INSPECT_CAP}`, fit.pool.length === GITHUB_INSPECT_CAP && fit.overCap.length === 30, { pool: fit.pool.length, over: fit.overCap.length });
-  ok("fit: the cap keeps the strongest fits", Math.min(...fit.pool.map((c) => c.domainScore)) >= Math.max(...fit.overCap.map((c) => c.domainScore)));
-  ok("fit: room shrinks by what's already inspected", planGithubInspection(many, "fit", GITHUB_INSPECT_CAP - 5).pool.length === 5);
-  ok("all: no cap", planGithubInspection(many, "all", 0).pool.length === many.length);
+  const many = Array.from({ length: 480 }, (_, i) => cand(`c${i}`, MIN_DOMAIN_SCORE + (i % 40)));
+  ok("fit: everyone over the bar is inspected, however many", planGithubInspection(many, "fit").pool.length === many.length);
+  ok("all: no cap", planGithubInspection(many, "all").pool.length === many.length);
+  const read = (score: number) => ({ score, readings: 2, spread: 1, why: "", gap: "", scoredBy: "m" });
+  const compared = planGithubInspection([{ ...cand("up", 45), compared: read(58) }, { ...cand("down", 90), compared: read(40) }], "fit");
+  ok("compared: that score says who is worth inspecting", compared.pool.map((c) => c.id).join() === "up" && compared.belowBar.map((c) => c.id).join() === "down", compared);
   ok("budget estimate: 2,000 candidates ≈ 8 h", Math.round(githubHoursFor(2000)) === 8, githubHoursFor(2000));
 }
 

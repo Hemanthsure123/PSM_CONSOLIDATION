@@ -23,9 +23,14 @@ import {
   type JdTechSpec,
 } from "@/lib/github-analysis";
 import { coalesce, inspectionCacheKey, readInspectionCache, writeInspectionCache } from "@/lib/github-inspect-cache";
-import { evidenceText, workText } from "@/lib/resume-sections";
+import { achievementsText, evidenceText, workText } from "@/lib/resume-sections";
+import { digestOf } from "@/lib/domain-compare";
+import { MIN_DOMAIN_SCORE } from "@/lib/domain-scoring";
 import { githubIdentity, groundDomainFit } from "@/lib/domain-evidence";
 import { analyzeCandidateForDomain } from "@/actions/llm";
+import { checkMandatory, parseMandatory } from "@/lib/mandatory-items";
+import { checkIntegrity, integrityFlags } from "@/lib/screening-integrity";
+import { recallTrigger } from "@/lib/recall-pass";
 import type {
   DomainCandidate,
   DomainCandidateRow,
@@ -34,6 +39,7 @@ import type {
   DomainGithubGap,
   DomainGithubRepo,
   DomainGithubStatus,
+  RecallPass,
 } from "@/lib/types";
 
 /**
@@ -92,6 +98,8 @@ export interface DomainScreenOptions {
   companyLearning?: string;
   /** Where the résumé bytes come from (default: the sheet link via Drive / HTTP). The golden-set eval reads frozen copies. */
   fetchResume?: (url: string) => Promise<ResumeFetch>;
+  /** The recall pass: a second, independent reading when the first may have under-read a résumé (default on). */
+  recallPass?: boolean;
 }
 
 /** Where one candidate's screening time went (stored per candidate; summarised per job). */
@@ -343,11 +351,20 @@ export async function screenDomainCandidate(row: DomainCandidateRow, opts: Domai
     // Links: a PDF's hidden link annotations come from the file itself; otherwise the text.
     const forLinks: ResumeBytes = content.source === "pdf" ? bytes : asText(resumeText);
 
+    // Integrity: text aimed at AI screeners and hidden keyword dumps are cut out of everything the model and the
+    // checks read. A PDF can't be cleaned in place, so such a résumé is judged from its cleaned TEXT.
+    const integrity = checkIntegrity(resumeText);
+    if (integrity.injections.length || integrity.keywordBlocks) {
+      resumeText = integrity.cleaned;
+      forModel = asText(resumeText);
+      if (integrity.injections.length) console.warn(`[domain] ${row.id}: résumé text aimed at AI screeners removed (${integrity.injections.length})`);
+    }
+
     // Evidence only: without the Skills / Summary sections. When the sections were found
     // cleanly the model reads that text (the presentation grade needs the page itself, so a
     // run that grades presentation keeps the PDF and relies on the prompt's rule).
     const evidence = evidenceText(resumeText);
-    if (evidence.trusted && evidence.removed.length && !checkPresentation) forModel = asText(evidence.text);
+    if (evidence.trusted && evidence.removed.length && (!checkPresentation || forModel.mimeType.startsWith("text/"))) forModel = asText(evidence.text);
 
     // 3. GitHub links (independent of the model — read alongside it).
     const githubLinks = useGithub
@@ -367,20 +384,21 @@ export async function screenDomainCandidate(row: DomainCandidateRow, opts: Domai
 
     // 5. The judgement.
     t = performance.now();
-    const [res, gh, dsa] = await Promise.all([
+    const judgeOnce = (lens: "first" | "second") =>
       analyzeCandidateForDomain(forModel, domain, "", mandatory, requireExperience, checkPresentation, {
         chain: opts.chain,
         cache: opts.cache,
         remarks: opts.remarks,
         companyLearning: opts.companyLearning,
-      }),
+        lens,
+      });
+    const [first, gh, dsa] = await Promise.all([
+      judgeOnce("first"),
       githubLinks,
       dsaRead,
     ]);
-    m.judgeMs = since(t);
-    if (!res.ok) return fail(res.error, true);
-    m.scoredBy = res.data.scoredBy;
-    m.judgementFromCache = Boolean(res.data.fromCache);
+    if (!first.ok) return fail(first.error, true);
+    let res = first;
     const leetcodeSolved = dsa?.leetcode.solved ?? 0;
     const codeforcesSolved = dsa?.codeforces.solved ?? 0;
 
@@ -389,20 +407,53 @@ export async function screenDomainCandidate(row: DomainCandidateRow, opts: Domai
     //    need their quote there, the domain score needs quoted evidence (domain-evidence.ts),
     //    and every plainly required technology the model says is met must be named there.
     const proof = evidence.text;
-    const grounded = proof
-      ? groundDomainFit(res.data, proof, { sectionsRemoved: evidence.removed.length > 0 })
-      : { domainScore: res.data.domainScore, rawScore: res.data.domainScore, coreSkills: res.data.coreSkills, proofs: res.data.proofs, capped: "" };
+    const ground = (data: typeof first.data) =>
+      proof
+        ? groundDomainFit(data, proof, { sectionsRemoved: evidence.removed.length > 0 })
+        : { domainScore: data.domainScore, rawScore: data.domainScore, coreSkills: data.coreSkills, proofs: data.proofs, capped: "" };
+    let grounded = ground(first.data);
+
+    // 5b. The recall pass (KPI: never leave a strong profile out). A second, independent reading — the hiring
+    //     manager's lens, never shown the first score — when the first reading may have under-read the résumé:
+    //     a domain internship / job but a fit under the bar, a fit just under the bar, or a high raw score the
+    //     evidence check cut below the bar. The higher grounded reading is used, and both are reported.
+    let recallPass: RecallPass | undefined;
+    const worked = workText(resumeText);
+    const roleTechs = grounded.domainScore < MIN_DOMAIN_SCORE ? techsNamedIn(specLabels(buildJdTechSpec(mandatory, domain, { modelledOnly: true })), worked.trusted ? worked.text : proof).length : 0;
+    const trigger = opts.recallPass === false ? "" : recallTrigger(first.data, grounded, MIN_DOMAIN_SCORE, roleTechs);
+    if (trigger) {
+      const second = await judgeOnce("second");
+      if (second.ok) {
+        const g2 = ground(second.data);
+        const adopted = g2.domainScore > grounded.domainScore;
+        recallPass = { trigger, first: grounded.domainScore, second: g2.domainScore, scoredBy: second.data.scoredBy, adopted };
+        if (adopted) {
+          res = second;
+          grounded = g2;
+        }
+      } else {
+        recallPass = { trigger, first: grounded.domainScore, second: -1, scoredBy: "", adopted: false };
+      }
+    }
+    m.judgeMs = since(t);
+    m.scoredBy = res.data.scoredBy;
+    m.judgementFromCache = Boolean(res.data.fromCache);
+    // Must-haves one by one (mandatory-items.ts): the judge's per-item answer, checked against the résumé.
+    const items = parseMandatory(mandatory);
+    const work = items.length ? workText(resumeText) : { text: "", trusted: false };
+    const must = items.length
+      ? checkMandatory(items, res.data.mandatoryItems, { work: work.trusted ? work.text : proof || resumeText, full: resumeText, workTrusted: work.trusted }, res.data.meetsMandatory)
+      : null;
     const absent = res.data.meetsMandatory && mandatory.trim() ? mandatoryTechsAbsent(mandatory, proof) : [];
     // A must-have counts only when it is USED in a project, internship or job: one named only in a
     // certification or achievement line is "listed", not shown in work (2026-12-06 evals: the old
     // check passed 400 résumés whose must-haves never appeared in their projects or work). Checked
     // only when the projects / experience headings were found cleanly.
-    const work = absent.length === 0 && res.data.meetsMandatory && mandatory.trim() ? workText(resumeText) : { text: "", trusted: false };
-    const notInWork = work.trusted ? mandatoryTechsAbsent(mandatory, work.text).filter((t) => !absent.includes(t)) : [];
+    const notInWork = absent.length === 0 && res.data.meetsMandatory && work.trusted ? mandatoryTechsAbsent(mandatory, work.text).filter((t) => !absent.includes(t)) : [];
     // The domain's technologies the resume's evidence names — compared later with what the GitHub code proves.
     const resumeTechs = useGithub && proof ? techsNamedIn(specLabels(buildJdTechSpec(mandatory, domain, { modelledOnly: true })), proof) : [];
     if (absent.length) console.warn(`[domain] ${row.id}: ${res.data.scoredBy} said every mandatory item is met, but the evidence never names ${absent.join(", ")}`);
-    const overruled = [...absent, ...notInWork.map((t) => `${t} (only outside projects / work)`)];
+    const overruled = [...new Set([...absent, ...notInWork.map((t) => `${t} (only outside projects / work)`), ...(must?.overruled ?? [])])];
     if (grounded.capped) console.warn(`[domain] ${row.id}: fit ${grounded.rawScore} → ${grounded.domainScore} (${grounded.capped})`);
     const domainScore = grounded.domainScore;
     const coreSkills = grounded.coreSkills;
@@ -418,7 +469,15 @@ export async function screenDomainCandidate(row: DomainCandidateRow, opts: Domai
         evidence: grounded.capped && grounded.domainScore <= 35 && !grounded.proofs.length ? "No domain work quoted from the projects, experience or achievements" : res.data.evidence,
         domainProofs: grounded.proofs,
         ...(grounded.capped ? { rawDomainScore: grounded.rawScore, domainCapped: grounded.capped } : {}),
-        meetsMandatory: res.data.meetsMandatory && overruled.length === 0,
+        // With per-item answers the per-item result decides; otherwise the old single answer and text checks.
+        // What the comparison stage reads (stage 2): the jobs, projects and research; achievements when they fit. The
+        // whole résumé when its sections can't be told apart, so no project is missed.
+        digest: digestOf(worked.trusted && worked.text.trim().length >= 400 ? `${worked.text}\n${achievementsText(resumeText)}` : resumeText),
+        meetsMandatory: must ? must.missing.length === 0 && must.listedOnly.length === 0 : res.data.meetsMandatory && overruled.length === 0,
+        ...(must ? { mandatoryMissing: must.missing, mandatoryListed: must.listedOnly, mandatoryTotal: must.total } : {}),
+        ...(integrity.injections.length || integrity.keywordBlocks ? { integrityFlags: integrityFlags(integrity) } : {}),
+        ...(integrity.injections.length ? { injection: true } : {}),
+        ...(recallPass ? { recallPass } : {}),
         // The model said every must-have is met but the evidence never names these, or names them only
         // outside projects / work (kept for review / second opinions).
         ...(overruled.length ? { mandatoryOverruled: overruled } : {}),

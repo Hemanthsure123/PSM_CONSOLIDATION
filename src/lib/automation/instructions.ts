@@ -10,7 +10,7 @@ import type { GithubScopeChoice, ParsedInstructions } from "@/lib/automation/typ
  *   Focus: Flutter developers who shipped apps; Firebase is a must
  *   GitHub: (domain-fit candidates)            ← or (all candidates) / no
  *   DSA: yes                                   ← or no / CF 1400 / 300 solved
- *   Top: 10                                    ← optional; else the row's "No. of Profiles Required"
+ *   Top: 10                                    ← still read, so it never becomes focus text; not used as a limit
  *
  * Unlabeled lines are matched against the real tab names (by the planner), and anything else
  * is the focus text. Instructions are data: nothing in them is executed or sent anywhere but the

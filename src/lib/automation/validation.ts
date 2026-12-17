@@ -1,4 +1,5 @@
-import { shortlistBar } from "@/lib/domain-scoring";
+import { GOOD_FROM } from "@/lib/domain-compare";
+import { STRONG_FIT, mandatoryGapText, shortlistBar } from "@/lib/domain-scoring";
 import { possibleMissFlag, secondOpinionFlag } from "@/lib/automation/second-opinion";
 import type { AutomationPlan } from "@/lib/automation/types";
 import type { DomainCandidateOutcome } from "@/lib/types";
@@ -30,7 +31,9 @@ export function mainModelOf(candidates: { scoredBy?: string }[]): string {
 export function reviewFlags(c: DomainCandidateOutcome, plan: Pick<AutomationPlan, "github" | "dsa">, run: RunContextFacts = {}): string[] {
   const flags: string[] = [];
   const bar = shortlistBar(c);
-  if (c.domainScore - bar < NEAR_BAR) flags.push(`Borderline domain fit (${c.domainScore}, bar ${bar})`);
+  if (c.compared) {
+    if (c.compared.score < GOOD_FROM + NEAR_BAR) flags.push(`Near the "good" line (${Math.round(c.compared.score)}/100)`);
+  } else if (c.domainScore - bar < NEAR_BAR) flags.push(`Borderline domain fit (${c.domainScore}, bar ${bar})`);
   if (c.domainCapped) flags.push(`Domain score lowered from ${c.rawDomainScore}: ${c.domainCapped}`);
   if (!(c.domainProofs ?? []).length) flags.push("No resume evidence quoted for the domain fit");
   if (plan.github !== "off" && c.githubStatus === "checked") {
@@ -43,15 +46,25 @@ export function reviewFlags(c: DomainCandidateOutcome, plan: Pick<AutomationPlan
   if (plan.dsa.use && c.dsa?.partial) flags.push("A DSA profile couldn't be read in full");
   const second = secondOpinionFlag(c);
   if (second) flags.push(second);
+  // Recall policy: shortlisted with must-have gaps — the team confirms them before sending.
+  const gap = mandatoryGapText(c);
+  if (gap) flags.push(`Must-have gaps (${gap}) — confirm before sending`);
+  for (const f of c.integrityFlags ?? []) flags.push(f);
+  if (c.recallPass?.adopted) flags.push(`Fit raised by a second reading (${c.recallPass.first} → ${c.recallPass.second}) — check the résumé`);
   // Different models grade differently: a candidate judged by a fallback model ranks on another scale.
-  if (run.mainModel && c.scoredBy && c.scoredBy !== run.mainModel) flags.push(`Judged by ${c.scoredBy} (most of this job by ${run.mainModel})`);
+  if (!c.compared && run.mainModel && c.scoredBy && c.scoredBy !== run.mainModel) flags.push(`Judged by ${c.scoredBy} (most of this job by ${run.mainModel})`);
   return flags;
 }
 
 /** Flags for a candidate who was NOT shortlisted (only what suggests a person should look again). */
 export function missFlags(c: DomainCandidateOutcome, mandatoryActive: boolean): string[] {
+  const out: string[] = [];
   const miss = possibleMissFlag(c, mandatoryActive);
-  return miss ? [miss] : [];
+  if (miss) out.push(miss);
+  // The KPI: a strong profile is never dropped silently.
+  if (!c.shortlisted && c.rank === 0 && (c.compared ? c.compared.score >= GOOD_FROM : c.domainScore >= STRONG_FIT)) out.push(`Strong profile (fit ${c.domainScore}) not shortlisted: ${c.outcomeReason} — decide by hand`);
+  if (c.injection) out.push("Résumé contains text aimed at AI screeners — read it yourself");
+  return out;
 }
 
 export interface RunFacts {

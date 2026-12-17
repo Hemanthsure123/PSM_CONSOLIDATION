@@ -391,6 +391,8 @@ export interface DomainCandidate extends DomainCandidateRow {
   scoredBy?: string;
   /** The fallback model whose score this replaced, when re-scored with the run's main model (domain-model-pin.ts). */
   rescoredFrom?: string;
+  /** The run's main model a re-score was tried with but couldn't be had (automation; not tried again). */
+  pinTried?: string;
   /** Internal assessment standing from the eligible pool (null = external; absent = not looked up). */
   internal?: InternalStanding | null;
   /** Code review of the top domain repositories (absent = not reviewed). */
@@ -407,8 +409,40 @@ export interface DomainCandidate extends DomainCandidateRow {
   githubIdentity?: "match" | "mismatch" | "unknown";
   /** Must-haves the model said were met but the resume's evidence never names (meetsMandatory was set false). */
   mandatoryOverruled?: string[];
+  /** Must-have items the résumé doesn't show at all (per-item check, src/lib/mandatory-items.ts; absent in older runs). */
+  mandatoryMissing?: string[];
+  /** Must-have items named only in the Skills list / summary / a certificate, not shown in work. */
+  mandatoryListed?: string[];
+  /** Must-have items most of this pool lacks (moved out of missing / listed by the ranking, not penalised). */
+  mandatoryPoolWide?: string[];
+  /** How many must-have items the run had (0 / absent = none or older run). */
+  mandatoryTotal?: number;
+  /** Integrity findings: text aimed at AI screeners, hidden keyword dumps (src/lib/screening-integrity.ts). */
+  integrityFlags?: string[];
+  /** The résumé contains text aimed at AI screeners — never auto-shortlisted, always sent to a person. */
+  injection?: boolean;
+  /** The recall pass: a second, independent reading of a résumé the first reading may have under-scored. */
+  recallPass?: RecallPass;
   /** An independent second judgement for a candidate near the shortlist cut-off (automation). */
   secondOpinion?: SecondOpinion;
+  /** The résumé's work (jobs, projects, research) in short — what the comparison stage reads. No contact details. */
+  digest?: string;
+  /** Stage 2: how the person did next to the rest of the pool (src/lib/domain-compare.ts; absent = not compared). */
+  compared?: import("@/lib/domain-compare").ComparedScore;
+}
+
+/** The recall pass (domain-screen.ts): why it ran and what each reading gave. */
+export interface RecallPass {
+  /** Why the second reading ran (e.g. "domain internship / job but fit under the bar"). */
+  trigger: string;
+  /** Fit from the first reading (after the evidence checks). */
+  first: number;
+  /** Fit from the second reading (after the same checks); -1 = the second reading failed. */
+  second: number;
+  /** "provider/model" of the second reading. */
+  scoredBy: string;
+  /** The second reading was adopted (it scored higher). */
+  adopted: boolean;
 }
 
 /** A second model's judgement of the same resume, grounded the same way, compared with the first. */
@@ -428,10 +462,12 @@ export interface SecondOpinion {
 /** A scored candidate plus where they landed in the shortlist. */
 export interface DomainCandidateOutcome extends DomainCandidate {
   /**
-   * 1-based position among the candidates who cleared every gate (the shortlist
-   * first, then — with a top-N limit — those ranked below it); 0 = dropped by a gate.
+   * 1-based position among the candidates who cleared every gate (the shortlist first, then the
+   * "Possible" ones below it); 0 = dropped by a gate.
    */
   rank: number;
+  /** How good the person is for this role: strong / good are shortlisted, however many there are (absent = dropped, or an older run). */
+  band?: import("@/lib/domain-compare").Band;
   shortlisted: boolean;
   /** Why the candidate was not shortlisted ("" when shortlisted). */
   outcomeReason: string;
@@ -455,14 +491,12 @@ export interface DomainReportResult {
   storage: "drive" | "local";
   shortlisted: number;
   considered: number;
-  /**
-   * For the CSV and preview table. With the top-N limit on: the top-N shortlisted.
-   * With it off: EVERY scanned candidate — shortlisted first (ranked), then the
-   * rest with the reason they were not shortlisted.
-   */
+  /** EVERY scanned candidate — shortlisted first (ranked), then the rest with the reason they were not shortlisted. */
   candidates: DomainCandidateOutcome[];
-  /** Whether the shortlist was cut to the top N. */
-  limitedToTopN: boolean;
+  /** How many are in each band. */
+  bands: { strong: number; good: number; possible: number };
+  /** How sure this run is that nobody strong was left out (src/lib/domain-coverage.ts). */
+  coverage: import("@/lib/domain-coverage").Coverage;
   /** How many domain-fit candidates each strict gate removed (funnel transparency). */
   /** Removed per gate. `leetcode` is the old LeetCode-only gate (0 in new runs); `dsa` = the DSA gates. */
   excluded: { mandatory: number; leetcode: number; dsa?: number; commits: number; experience: number; presentation: number };

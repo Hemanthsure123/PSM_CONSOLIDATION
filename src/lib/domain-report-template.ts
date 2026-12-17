@@ -65,8 +65,6 @@ export interface DomainReportInput {
   candidates: DomainCardInput[];
   /** Show the scan-summary stat strip (scanned / matches / shortlisted). */
   showStats: boolean;
-  /** The shortlist was cut to a top N (headline reads "Top N"); off = everyone who cleared the gates. */
-  limitedToTopN: boolean;
 }
 
 function esc(value: string): string {
@@ -132,7 +130,7 @@ const ARROW =
  * top margin (see @page rules).
  */
 export function buildDomainReportHtml(input: DomainReportInput): string {
-  const { runName, domain, resumesScanned, candidatesConsidered, candidates, showStats, limitedToTopN } = input;
+  const { runName, domain, resumesScanned, candidatesConsidered, candidates, showStats } = input;
   const titleLabel = shortLabel(domain, 56);
   const skillLabel = shortLabel(domain, 34);
 
@@ -433,7 +431,7 @@ export function buildDomainReportHtml(input: DomainReportInput): string {
     <div class="hero-row">
       <div>
         <div class="eyebrow">Domain shortlist</div>
-        <div class="h1">${limitedToTopN ? `Top ${candidates.length}` : `${candidates.length} shortlisted`} — ${esc(titleLabel)}</div>
+        <div class="h1">${candidates.length} shortlisted — ${esc(titleLabel)}</div>
       </div>
       ${runName ? `<div class="curated">Curated for<b>${esc(runName)}</b></div>` : ""}
     </div>

@@ -144,6 +144,26 @@ export function ledgerRows(outcomes: DomainCandidateOutcome[], input: Pick<Ledge
     if (c.secondOpinion) detail.secondOpinion = { scoredBy: clip(c.secondOpinion.scoredBy, 80), domainScore: score100(c.secondOpinion.domainScore), agrees: c.secondOpinion.agrees };
     if (c.githubIdentity === "mismatch") detail.githubMismatch = true;
     if (c.rescoredFrom) detail.rescoredFrom = clip(c.rescoredFrom, 80);
+    // Recall evals (2026-12-15): which must-haves were missing, integrity findings, and the second reading.
+    if (c.mandatoryTotal) {
+      detail.mustHaves = {
+        total: int(c.mandatoryTotal),
+        missing: (c.mandatoryMissing ?? []).slice(0, 15).map((t) => clip(t, 60)),
+        listed: (c.mandatoryListed ?? []).slice(0, 15).map((t) => clip(t, 60)),
+      };
+    }
+    if (c.injection) detail.injection = true;
+    // Flags only, never the résumé's words (the ledger keeps no résumé text).
+    if (c.integrityFlags?.length) detail.keywordDump = c.integrityFlags.some((t) => t.startsWith("Hidden keyword dump"));
+    if (c.recallPass) {
+      detail.recallPass = {
+        trigger: clip(c.recallPass.trigger, 120),
+        first: score100(c.recallPass.first),
+        second: c.recallPass.second < 0 ? null : score100(c.recallPass.second),
+        scoredBy: clip(c.recallPass.scoredBy, 80),
+        adopted: c.recallPass.adopted,
+      };
+    }
     rows.push({
       candidate_key: key,
       phone: phoneKey(c.phone),

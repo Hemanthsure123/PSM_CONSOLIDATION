@@ -122,7 +122,7 @@ export async function learnFromBatches(input: LearnInput): Promise<LearnResult> 
         .map((p, i) => `[${label}${i + 1}] company decision: ${p.furthest || "—"}${p.feedback ? ` | company feedback: ${stripInstructions(p.feedback).text.slice(0, 200)}` : ""}\n${scrub(stripInstructions(texts.get(p) ?? "").text).slice(0, PER_RESUME_CHARS)}`)
         .join("\n\n");
     const ask =
-      `Job / requirement:\n${input.domain.slice(0, 1_500)}\n${input.mandatory.trim() ? `Mandatory: ${input.mandatory.slice(0, 600)}\n` : ""}\n` +
+      `Job / requirement:\n${input.domain.slice(0, 3_000)}\n${input.mandatory.trim() ? `Mandatory: ${input.mandatory.slice(0, 600)}\n` : ""}\n` +
       `GROUP A — taken forward by the company (${passedTexts.length}):\n${block("A", passed)}\n\n` +
       `GROUP R — rejected at resume screening (${rejectedTexts.length}):\n${block("R", rejected)}`;
     const res = await runLlmChain({

@@ -1,11 +1,12 @@
 "use server";
 
+import { coverageOf } from "@/lib/domain-coverage";
 import { htmlToPdf } from "@/lib/pdf";
 import { buildDomainReportHtml, type DomainCardInput } from "@/lib/domain-report-template";
 import { storePdf } from "@/lib/report-storage";
 import { buildJdTechSpec, checkGithubAccess, describeJdTechSpec } from "@/lib/github-analysis";
 import { mapWithConcurrency } from "@/lib/rate-limit";
-import { GITHUB_BATCH_SIZE, combinedScore, githubEvidenceScore } from "@/lib/domain-scoring";
+import { GITHUB_BATCH_SIZE, combinedScore, githubEvidenceScore, type MandatoryPolicy } from "@/lib/domain-scoring";
 import { rankCandidates, rankedOutcomes } from "@/lib/domain-ranking";
 import { candidateKeywordSignals, candidateSignals } from "@/lib/domain-signals";
 import { isAssessed } from "@/lib/pool/match";
@@ -71,19 +72,14 @@ export async function inspectGithubBatch(
 }
 
 /**
- * Keep the domain-fit candidates, rank them, take the best `topN` (or all of them
- * when `limitToTopN` is off), render the shortlist report and store it (Drive,
- * falling back to a local file). The returned `candidates` feed the CSV +
- * preview table: the top-N, or with the limit off every scanned candidate with
- * its shortlist outcome.
+ * Keep the candidates who fit, rank them, shortlist everyone strong or good (no count limit), render the
+ * shortlist report and store it (Drive, falling back to a local file). The returned `candidates` feed the
+ * CSV + preview table: every scanned candidate with its outcome.
  */
 export async function buildDomainReport(
   candidates: DomainCandidate[],
   opts: {
     domain: string;
-    topN: number;
-    /** Cut the shortlist to the best `topN`; off = shortlist everyone who clears the gates. */
-    limitToTopN: boolean;
     runName: string;
     resumesScanned: number;
     useDsa: boolean;
@@ -101,6 +97,8 @@ export async function buildDomainReport(
     dsaGates?: DsaGates;
     minCommits: number;
     mandatoryActive: boolean;
+    /** "recall" (default): must-have gaps are a rank penalty and strong profiles are never dropped for them; "strict": one gap drops. */
+    mandatoryPolicy?: MandatoryPolicy;
     requireExperience: boolean;
     /** Resume presentation was graded (shows the score in the report/CSV). */
     checkPresentation: boolean;
@@ -113,14 +111,19 @@ export async function buildDomainReport(
      * policy). Off = best résumé first: one bar and one order by the rank score for everyone.
      */
     internalFirst?: boolean;
+    /** Résumés that couldn't be read or scored (they count against the run's coverage). */
+    unscored?: number;
+    /** Links that open a photo, a certificate or a blank file. */
+    notResumes?: number;
     /** Record the run in the screening ledger (migration 027) — best effort, never fails the report. */
     ledger?: LedgerInput;
   },
 ): Promise<ActionResult<DomainReportResult>> {
-  const { domain, topN, limitToTopN, runName, resumesScanned, useDsa, useGithub, showDomainCommit, showStats, minCommits, mandatoryActive, requireExperience, checkPresentation, minPresentation } = opts;
+  const { domain, runName, resumesScanned, useDsa, useGithub, showDomainCommit, showStats, minCommits, mandatoryActive, requireExperience, checkPresentation, minPresentation } = opts;
   const internalFirst = opts.internalFirst !== false;
   const gates = {
     mandatoryActive,
+    mandatoryPolicy: opts.mandatoryPolicy ?? ("recall" as const),
     requireExperience,
     minLeetcode: opts.minLeetcode ?? 0,
     dsaGates: opts.dsaGates,
@@ -130,7 +133,7 @@ export async function buildDomainReport(
   };
 
   // Domain-fit floor, the strict gates and the order (src/lib/domain-ranking.ts — shared with the golden-set eval).
-  const rankOpts = { gates, useGithub, checkPresentation, useDsa, internalFirst, limitToTopN, topN };
+  const rankOpts = { gates, useGithub, checkPresentation, useDsa, internalFirst };
   const rankResult = rankCandidates(candidates, rankOpts);
   const { matches, ranked, excluded } = rankResult;
   const considered = matches.length;
@@ -188,8 +191,7 @@ export async function buildDomainReport(
   // Every evaluated candidate gets an outcome (the shortlist CSV and the
   // complete-screening CSV are both cut from this on the client):
   //   1. the shortlist, best first — rank = position;
-  //   2. with a top-N limit, those who cleared every gate but ranked below it —
-  //      their rank continues (N+1, N+2 …);
+  //   2. those who cleared every gate but are only "possible" — their rank continues;
   //   3. everyone a gate or the domain-fit bar dropped — strongest first, with the reason.
   const outcomes: DomainCandidateOutcome[] = rankedOutcomes(rankResult, rankOpts);
   // The rank score and, line by line, why each candidate is where they are (the CSV's Signals).
@@ -209,7 +211,15 @@ export async function buildDomainReport(
     o.signals = candidateSignals(o, signalCtx);
     o.signalsUsed = candidateKeywordSignals(o, signalCtx);
   }
-  const base = { shortlisted: cards.length, considered, candidates: outcomes, excluded, limitedToTopN: limitToTopN };
+  const inBand = (b: string) => outcomes.filter((o) => o.band === b).length;
+  const base = {
+    shortlisted: cards.length,
+    considered,
+    candidates: outcomes,
+    excluded,
+    bands: { strong: inBand("strong"), good: inBand("good"), possible: inBand("possible") },
+    coverage: coverageOf(outcomes, { unscored: opts.unscored ?? 0, notResumes: opts.notResumes, useGithub }),
+  };
   // The screening ledger: best effort (bounded wait), never fails the report.
   const ledger = async (link = ""): Promise<{ ledger?: LedgerStatus }> => (opts.ledger ? { ledger: await recordScreeningRun(outcomes, opts.ledger, link) } : {});
 
@@ -226,11 +236,10 @@ export async function buildDomainReport(
       candidatesConsidered: considered,
       candidates: cards,
       showStats,
-      limitedToTopN: limitToTopN,
     });
-    // Multi-page: a top-10 will not fit on one A4 and must not be clipped.
+    // Multi-page: ten cards will not fit on one A4 and must not be clipped.
     const pdf = await htmlToPdf(html, { singlePage: false });
-    const fileName = `Domain-${slugify(domain || "shortlist")}-${limitToTopN ? "top" : "shortlisted"}${cards.length}.pdf`;
+    const fileName = `Domain-${slugify(domain || "shortlist")}-shortlisted${cards.length}.pdf`;
     const stored = await storePdf(pdf, fileName);
     return { ok: true, data: { link: stored.link, storage: stored.storage, ...base, ...(await ledger(stored.storage === "drive" ? stored.link : "")) } };
   } catch (err) {

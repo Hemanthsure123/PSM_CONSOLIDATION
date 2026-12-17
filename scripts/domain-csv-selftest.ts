@@ -198,7 +198,7 @@ section("rank order and tie-breaks");
   const theirs = cand("theirs", 70, checkedGh(80));
   const notTheirs = cand("notTheirs", 70, checkedGh(80, { githubIdentity: "mismatch", githubAccountName: "Brad Traversy" }));
   ok("a mismatched account scores 0 GitHub evidence", githubEvidenceScore(notTheirs) === 0 && githubEvidenceScore(theirs) === 80);
-  ok("…and adds no rank points", rankParts(notTheirs, true).github === 0 && rankParts(theirs, true).github === 16, [rankParts(notTheirs, true), rankParts(theirs, true)]);
+  ok("…and earns the middle points, as no GitHub does: the wrong link says nothing about them", rankParts(notTheirs, true).github === 4 && rankParts(theirs, true).github === 6, [rankParts(notTheirs, true), rankParts(theirs, true)]);
   ok("…nor a 'strong GitHub, not on resume' flag", !githubStrengthNotOnResume({ ...notTheirs, domainScore: 30, githubScore: 90 }));
   const commitsGate = gateFailure(notTheirs, { mandatoryActive: false, requireExperience: false, minLeetcode: 0, minCommits: 10, checkPresentation: false, minPresentation: 0 });
   ok("…nor counts toward a commits gate", commitsGate?.gate === "commits" && commitsGate.reason.includes("Brad Traversy"), commitsGate);
@@ -260,10 +260,10 @@ const outcome = (c: DomainCandidate, o: Partial<DomainCandidateOutcome> = {}): D
   const s = candidateSignals(c, ctx());
   ok("first line: where they landed and the priority", s[0].startsWith("Shortlisted at rank 1 of 3") && s[0].includes("priority 3"), s[0]);
   const total = combinedScore(c, true);
-  ok("the rank-score line matches the score the shortlist used", s.some((l) => l.startsWith(`Rank score ${total} = domain fit 82 + GitHub +14`)), s);
+  ok("the rank-score line matches the score the shortlist used", s.some((l) => l.startsWith(`Rank score ${total} = domain fit 82 + GitHub +6`)), s);
   ok("an external candidate says so when the pool was checked", s.some((l) => l.startsWith("External")), s);
   ok("resume quotes with their source", s.some((l) => l.startsWith("Resume (project): “built a MERN")) && s.some((l) => l.startsWith("Resume — Redis: “Redis pub/sub”")), s);
-  ok("GitHub line with repos, commits and proven tech", s.some((l) => l.startsWith("GitHub 70/100 (+14 rank points): 2 domain repos, 120 commits in 2 years; their code proves React, Node.js")), s);
+  ok("GitHub line with repos, commits and proven tech", s.some((l) => l.startsWith("GitHub 70/100 (+6 rank points): 2 domain repos, 120 commits in 2 years; their code proves React, Node.js")), s);
   ok("mandatory and experience lines", s.includes("Meets every mandatory requirement") && s.some((l) => l.startsWith("Domain experience: Backend intern")), s);
   const used = candidateKeywordSignals(c, ctx());
   ok("Signals Used: the evidence kinds as keywords, apart from the Signals lines", used.startsWith("Resume, GitHub") && used.includes("Domain Experience (Backend intern at Acme") && !s.includes(used), used);
@@ -291,7 +291,7 @@ const outcome = (c: DomainCandidate, o: Partial<DomainCandidateOutcome> = {}): D
 
   const mismatch = candidateSignals(outcome(cand("Dev", 70, checkedGh(90, { githubIdentity: "mismatch", githubAccountName: "Brad Traversy" }))), ctx());
   ok("a mismatched GitHub account is called out", mismatch.some((l) => l.includes("“Brad Traversy” doesn't match the candidate")), mismatch);
-  ok("…and earns +0", mismatch.some((l) => l.startsWith("GitHub 90/100 (+0 rank points)")), mismatch);
+  ok("…and earns the middle points only", mismatch.some((l) => l.startsWith("GitHub 90/100 (+4 rank points)")), mismatch);
 
   const dsa = candidateSignals(outcome(cand("Esha", 70, { dsa: dsaOf(1600, 300) })), ctx({ useDsa: true, useGithub: false, githubChecked: false }));
   ok("DSA line with the platform stats", dsa.some((l) => /^DSA \d+\/100 \(\+\d+ rank points\): Codeforces 300 solved 20 contests rating 1600$/.test(l)), dsa);
@@ -305,7 +305,8 @@ const result = (candidates: DomainCandidateOutcome[]): DomainReportResult => ({
   considered: candidates.length,
   candidates,
   excluded: { mandatory: 0, leetcode: 0, dsa: 0, commits: 0, experience: 0, presentation: 0 },
-  limitedToTopN: false,
+  bands: { strong: 0, good: 0, possible: 0 },
+  coverage: { complete: true, checks: [], heldBack: [] },
   reportSkipped: true,
 });
 const input = (o: Partial<DomainCsvInput> & Pick<DomainCsvInput, "result">): DomainCsvInput => ({
@@ -478,8 +479,6 @@ section("end to end (buildDomainReport → CSV)");
   ];
   const built = await buildDomainReport(pool, {
     domain: "MERN backend",
-    topN: 10,
-    limitToTopN: false,
     runName: "t",
     resumesScanned: 4,
     useDsa: false,
@@ -498,13 +497,13 @@ section("end to end (buildDomainReport → CSV)");
   if (built.ok) {
     const r = built.data;
     const order = r.candidates.filter((c) => c.shortlisted).map((c) => c.id);
-    ok("assessed first, then by rank score — a borrowed GitHub doesn't lift Dev over Asha", order.join() === "Bala,Asha,Dev", order);
+    ok("strong before good, then by rank score, whoever is assessed", order.join() === "Dev,Bala,Asha", order);
     const dev = r.candidates.find((c) => c.id === "Dev")!;
     const asha = r.candidates.find((c) => c.id === "Asha")!;
-    ok("rank scores", asha.rankScore === 82 + 14 && dev.rankScore === 85, { asha: asha.rankScore, dev: dev.rankScore });
+    ok("rank scores", asha.rankScore === 82 + 6 && dev.rankScore === 85 + 4, { asha: asha.rankScore, dev: dev.rankScore });
     ok("every outcome carries Signals", r.candidates.every((c) => (c.signals ?? []).length >= 2), r.candidates.map((c) => c.signals?.length));
     const csv = domainCsv(input({ result: r, githubOn: true }));
-    ok("CSV rows follow the outcomes", csv.rows.map((x) => x.Name).join() === "Bala,Asha,Dev,Chetan", csv.rows.map((x) => x.Name));
+    ok("CSV rows follow the outcomes", csv.rows.map((x) => x.Name).join() === "Dev,Bala,Asha,Chetan", csv.rows.map((x) => x.Name));
     ok("the dropped candidate's reason", csv.rows[3]["Not Shortlisted Because"] === "Domain fit 35 is below the 55 bar", csv.rows[3]);
   }
   console.log(`\n${passed} passed, ${failed} failed`);

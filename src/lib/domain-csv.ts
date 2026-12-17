@@ -1,4 +1,5 @@
-import { GITHUB_INSPECT_CAP, githubEvidenceScore, githubStrengthNotOnResume, githubTechsNotOnResume } from "@/lib/domain-scoring";
+import { BAND_LABEL } from "@/lib/domain-compare";
+import { githubEvidenceScore, githubStrengthNotOnResume, githubTechsNotOnResume, mandatoryGapText } from "@/lib/domain-scoring";
 import { DSA_PLATFORMS, type DsaPlatformResult } from "@/lib/dsa-types";
 import { internalColumns } from "@/lib/pool/lookup";
 import { ASSIGNED_MENTOR_HEADER } from "@/lib/pool/mentor-label";
@@ -68,7 +69,6 @@ export function stamp(iso: string | undefined): string {
 export function githubCheckLabel(c: DomainCandidate): string {
   if (c.githubStatus !== "not-inspected") return GITHUB_STATUS_LABEL[c.githubStatus];
   if (c.githubNote.startsWith(BELOW_BAR_NOTE)) return "Not inspected (below domain-fit bar)";
-  if (c.githubNote.startsWith("Beyond")) return `Not inspected (beyond the top-${GITHUB_INSPECT_CAP} cap)`;
   if (c.githubNote.startsWith(STOPPED_NOTE)) return "Not inspected (run stopped)";
   return "Not inspected";
 }
@@ -245,11 +245,13 @@ export function domainCsv(input: DomainCsvInput): { headers: string[]; rows: Rec
   const mentorCell = (r: DomainCandidateRow) => ({ [mentorHeader]: input.mentorOf?.(r) ?? "" });
 
   const complete = kind === "complete";
+  const compared = outcomes.some((c) => c.compared);
   const headers = [
     "Rank",
     "Phone",
     ...(input.includeNames === false ? [] : ["Name"]),
     "Status",
+    ...(compared ? ["Group", "Score Out of 100", "Why", "Main Gap"] : []),
     "Not Shortlisted Because",
     ...(complete && input.secondLookOf ? ["Cross-check Suggestion"] : []),
     "Priority",
@@ -281,7 +283,9 @@ export function domainCsv(input: DomainCsvInput): { headers: string[]; rows: Rec
           ...(input.githubOn ? ["GitHub Score Used in Rank"] : []),
         ]
       : []),
-    ...(input.mandatoryActive ? ["Meets Mandatory"] : []),
+    ...(input.mandatoryActive ? ["Meets Mandatory", "Must-haves Shown", "Must-haves Not Shown"] : []),
+    ...(outcomes.some((c) => c.integrityFlags?.length) ? ["Integrity Flags"] : []),
+    ...(outcomes.some((c) => c.recallPass) ? ["Second Reading"] : []),
     "Has Domain Experience",
     "Domain Experience",
     ...(input.presentation ? ["Resume Presentation Score", "Resume Presentation Notes"] : []),
@@ -320,12 +324,24 @@ export function domainCsv(input: DomainCsvInput): { headers: string[]; rows: Rec
     ...mentorCell(c),
     Rank: c.rank ? String(c.rank) : "",
     Status: c.shortlisted ? "Shortlisted" : "Not shortlisted",
+    Group: c.band ? BAND_LABEL[c.band] : "",
+    "Score Out of 100": c.compared ? String(Math.round(c.compared.score)) : "",
+    Why: c.compared?.why ?? "",
+    "Main Gap": c.compared?.gap ?? "",
     "Not Shortlisted Because": c.outcomeReason,
     Priority: c.priority ? PRIORITY_SHORT[c.priority as 1 | 2 | 3] : "",
     "Rank Score": c.rank && typeof c.rankScore === "number" ? String(c.rankScore) : "",
     "Domain Score": String(c.domainScore),
     "Resume Core Skills": c.coreSkills.join(", "),
     "Meets Mandatory": c.meetsMandatory ? "Yes" : "No",
+    "Must-haves Shown": c.mandatoryTotal ? `${c.mandatoryTotal - (c.mandatoryMissing?.length ?? 0) - (c.mandatoryListed?.length ?? 0)} of ${c.mandatoryTotal}` : "",
+    "Must-haves Not Shown": mandatoryGapText(c),
+    "Integrity Flags": (c.integrityFlags ?? []).join("\n"),
+    "Second Reading": c.recallPass
+      ? c.recallPass.second < 0
+        ? `Failed (${c.recallPass.trigger})`
+        : `${c.recallPass.first} → ${c.recallPass.second}${c.recallPass.adopted ? " (used)" : ""} — ${c.recallPass.trigger}`
+      : "",
     "Has Domain Experience": c.hasDomainExperience ? "Yes" : "No",
     "Domain Experience": c.experience,
     "Resume Presentation Score": String(c.presentationScore),

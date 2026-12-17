@@ -8,8 +8,8 @@ import type { DomainCandidateRow, DomainReportResult } from "@/lib/types";
  * Delivery — the pure part (tested in scripts/automation-selftest.ts): the rows a job writes to
  * its psm_final_shortlisted_<date> tab and how they merge with what the tab already holds.
  *
- *  - Every candidate the job read, best first: the shortlist (top N), then those who cleared every
- *    requirement but ranked lower, then those left out (with the reason), then any that couldn't
+ *  - Every candidate the job read, best first: the shortlist (everyone strong or good), then the possible
+ *    ones, then those left out (with the reason), then any that couldn't
  *    be screened. "Status" says which.
  *  - The candidate's mobile number is the key column (user id, then the sheet row, when a row has
  *    none). With the Job ID it identifies a row, which is how a retried or second delivery

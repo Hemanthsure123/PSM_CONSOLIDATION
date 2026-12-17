@@ -3,7 +3,7 @@
  *   npx tsx scripts/resume-sections-selftest.ts
  */
 import "./server-only-shim";
-import { evidenceText } from "@/lib/resume-sections";
+import { evidenceText, workText } from "@/lib/resume-sections";
 import { mandatoryTechsAbsent } from "@/lib/github-analysis";
 
 let failed = 0;
@@ -81,6 +81,13 @@ check("nothing removed", e5.removed.length === 0 && e5.text === r5);
 const r6 = ["Technical Skills", "Back-End: Flask, FastAPI", "Achievements & Co-Curriculars", "Runner Up, IIIT Una Hackathon"].join("\n");
 const e6 = evidenceText(r6);
 check("joined heading ends the skills section", e6.text.includes("IIIT Una Hackathon") && !e6.text.includes("FastAPI"));
+
+// 8. A designed résumé whose projects come out below another heading: its work section isn't trusted.
+const point = "Built a retrieval pipeline over 2,000 documents with FastAPI and measured recall on a held-out set";
+const r7 = ["Projects", "Notes app", "Certifications", "SQL basics", ...Array.from({ length: 16 }, () => point)].join("\n");
+check("work hidden under another heading → not trusted", !workText(r7).trusted);
+const r8 = ["Projects", ...Array.from({ length: 6 }, () => point), "Certifications", "SQL basics", "Education", "B.Tech"].join("\n");
+check("a short, normal résumé stays trusted", workText(r8).trusted && !workText(r8).text.includes("SQL basics"));
 
 console.log(failed ? `\n${failed} check(s) failed` : "\nAll checks passed");
 process.exit(failed ? 1 : 0);

@@ -79,6 +79,7 @@ export function geminiCost(model: string, use: TokenUse, at = Date.now()): numbe
  * OpenAI and Mistral list prices, USD per 1M tokens (read 2026-12-06: openai.com/api/pricing,
  * docs.mistral.ai). Our OpenAI / Mistral keys are free allowances, so these are "what it would cost"
  * (the AI usage view's list cost), never money spent. Unknown models fall back by family.
+ * Claude (Anthropic) is a paid key: its list cost is also what was really spent (usage.ts).
  */
 const CHAT_TABLE: Array<[RegExp, Price]> = [
   [/^gpt-5\.5/, { input: 5, output: 30, cached: 0.5 }],
@@ -93,6 +94,16 @@ const CHAT_TABLE: Array<[RegExp, Price]> = [
   [/^mistral-small/, { input: 0.1, output: 0.3, cached: 0.01 }],
   [/^mistral-medium/, { input: 0.4, output: 2, cached: 0.04 }],
   [/^mistral-large/, { input: 2, output: 6, cached: 0.2 }],
+  // Anthropic Claude (paid key, real spend), read 2026-12-15. "cached" = cache reads. Haiku 5.5's
+  // price is for prompts up to 100K tokens ($0.50 / $2.50 above; résumé prompts stay well under).
+  // Opus 5 / 4.8 are the server-side refusal fallbacks of Opus 5.5.
+  [/^claude-opus-5-5/, { input: 4, output: 20, cached: 0.2 }],
+  [/^claude-sonnet-5-5/, { input: 2, output: 10, cached: 0.1 }],
+  [/^claude-haiku-5-5/, { input: 0.1, output: 0.5, cached: 0.01 }],
+  [/^claude-sonnet-5/, { input: 2, output: 10, cached: 0.2 }],
+  [/^claude-opus/, { input: 5, output: 25, cached: 0.5 }],
+  [/^claude-sonnet/, { input: 3, output: 15, cached: 0.3 }],
+  [/^claude-haiku/, { input: 1, output: 5, cached: 0.1 }],
 ];
 
 export function chatPrice(model: string): Price {

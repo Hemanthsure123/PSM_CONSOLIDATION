@@ -3,7 +3,7 @@
  *   npx tsx scripts/automation-selftest.ts
  *
  * Covers reading the instructions cell (labels, one-line "->" form, bullets, GitHub scopes, DSA
- * gates, top N, sheet links), matching tab names, the requested count, the destination tab's
+ * gates, sheet links), matching tab names, the requested count, the destination tab's
  * date, column detection on real header shapes, validation flags and the job verdict, the
  * delivery table / header merge / idempotency check, and the status text.
  */
@@ -12,7 +12,7 @@ import { detectDomainColumns } from "@/lib/domain-columns";
 import { dsaGatesActive } from "@/lib/dsa-scoring";
 import { destinationTabName, dsaGatesOf, githubScopeOf, istDate, parseInstructions, profilesRequiredOf, resolveTabs, withColumnSettings } from "@/lib/automation/instructions";
 import { KEY_COLUMNS, cellText, columnLetter, deliveredKeys, deliveryTable, placeholderRows, planHeaders, rowKey, sheetRows, unscoredRow } from "@/lib/automation/delivery-rules";
-import { contenders, scoreBounds, shortlistFinal, waveOf } from "@/lib/automation/ranking-bounds";
+import { clearsGates, waveOf } from "@/lib/automation/ranking-bounds";
 import { adaptiveConcurrency } from "@/lib/automation/load";
 import { buildJdTechSpec, mandatoryTechsAbsent, splitMandatoryItems } from "@/lib/github-analysis";
 import type { InternalStanding } from "@/lib/pool/types";
@@ -209,7 +209,8 @@ const planOf = (o: Partial<AutomationPlan> = {}): AutomationPlan => ({
       base({ id: "u2", name: "Bala", phone: "9123456780", rank: 0, shortlisted: false, outcomeReason: "Domain fit 40 is below the 55 bar", priority: 0 }),
     ],
     excluded: { mandatory: 0, leetcode: 0, dsa: 0, commits: 0, experience: 0, presentation: 0 },
-    limitedToTopN: true,
+    bands: { strong: 0, good: 0, possible: 0 },
+    coverage: { complete: true, checks: [], heldBack: [] },
     reportSkipped: true,
   };
   const ctx = {
@@ -253,29 +254,15 @@ const planOf = (o: Partial<AutomationPlan> = {}): AutomationPlan => ({
   check("cells capped under the Sheets limit", cellText("x".repeat(60_000)).length === 45_000 && cellText(null) === "");
 }
 
-// ── Ranking bounds: who can still reach the top N ────────────────────────────
+// ── Who can be shortlisted, however many they are ────────────────────────────
 {
   const tier = (t: 1 | 2 | 3): InternalStanding => ({ tier: t, label: `T${t}`, product: "edge2", score: 50, eligible: true, matchedBy: "phone", standings: [] });
-  const cfg = { topN: 2, useGithub: true, useDsa: false, mandatoryActive: true, dsaGates: { minSolved: 0, minContests: 0, minScore: 0, minRating: { leetcode: 0, codeforces: 0, codechef: 0 } } };
+  const cfg = { mandatoryActive: true, dsaGates: { minSolved: 0, minContests: 0, minScore: 0, minRating: { leetcode: 0, codeforces: 0, codechef: 0 } } };
   const c = (id: string, fit: number, t: 1 | 2 | 3 | null, o: Partial<DomainCandidateOutcome> = {}) => base({ id, domainScore: fit, internal: t ? tier(t) : null, ...o });
-  const pool = [c("a", 90, 1), c("b", 80, 1), c("c", 75, 1), c("d", 55, 1), c("e", 95, 2), c("x", 99, null), c("m", 95, 1, { meetsMandatory: false })];
-  const g = contenders(pool, cfg, "github");
-  // K = 2nd at the lowest = b (80). Contenders in tier 1 with max ≥ 80: a, b, c (75+20), not d (55+20 = 75).
-  check("contenders: within reach of the N-th place", [...g].sort().join() === "a,b,c", [...g]);
-  check("a lower stage or external can't overtake, whatever their fit", !g.has("e") && !g.has("x"));
-  check("a candidate missing a must-have is never a contender", !g.has("m"));
-  check("bounds before GitHub: up to +20", scoreBounds(c("q", 70, 1), cfg, "github").max === 90 && scoreBounds(c("q", 70, 1), cfg, "github").min === 70);
-  const after = c("r", 70, 1, { githubStatus: "checked", githubScore: 50, githubTopRepos: [{ name: "x", url: "u", matchPct: 80, techs: [] }] } as Partial<DomainCandidateOutcome>);
-  const rb = scoreBounds(after, cfg, "review");
-  check("bounds before the code review: 40% of GitHub up to +60", rb.min === 70 + 4 && rb.max === 70 + 16, rb);
-  check("GitHub off: no spread", scoreBounds(c("q", 70, 1), { ...cfg, useGithub: false }, "github").max === 70);
-  check("fewer than N clear: everyone is a contender", contenders([c("a", 90, 1)], { ...cfg, topN: 5 }, "github").size === 1);
-
-  // The shortlist is final once nobody unscreened can enter it.
-  const screenedTop = [c("a", 90, 1), c("b", 80, 1)];
-  check("final: N TR-2 fits, only TR-1 / external left", shortlistFinal(screenedTop, [tier(2), tier(3), null], cfg));
-  check("not final while a TR-2 is unscreened", !shortlistFinal(screenedTop, [tier(1)], cfg));
-  check("not final with fewer than N cleared", !shortlistFinal([c("a", 90, 1)], [tier(2)], cfg));
+  const read = (score: number) => ({ score, readings: 2, spread: 1, why: "", gap: "", scoredBy: "m" });
+  check("forty people over the bar: all forty are checked further", Array.from({ length: 40 }, (_, i) => c(`p${i}`, 60 + (i % 30), i % 2 ? 1 : null)).filter((x) => clearsGates(x, cfg)).length === 40);
+  check("under the bar, or a weak fit missing a must-have: not", !clearsGates(c("x", 40, null), cfg) && !clearsGates(c("m", 72, 1, { meetsMandatory: false }), cfg));
+  check("compared with the pool: that score decides", clearsGates(c("low-first", 45, null, { compared: read(70) }), cfg) && !clearsGates(c("high-first", 95, null, { compared: read(40) }), cfg));
   check("waves: TR-2, TR-1, assessment, then everyone else", waveOf(tier(1)) === 0 && waveOf(tier(3)) === 2 && waveOf(null) === 3);
 }
 

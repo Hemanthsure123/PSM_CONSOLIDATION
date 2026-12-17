@@ -175,7 +175,8 @@ test("config → control cells → the automation's own parser reads back the sa
   assert.equal(parsed.dsa.use, true);
   assert.equal(parsed.dsa.gates.minRating.codeforces, 1400);
   assert.equal(parsed.dsa.gates.minSolved, 300);
-  assert.equal(parsed.topN, 10);
+  assert.equal(parsed.topN, null); // an app that still sends a count: accepted, never used
+  assert.ok(!/Top:/.test(cells.instructions));
   assert.match(parsed.focus, /Backend interns/);
   assert.match(parsed.focus, /Java or Kotlin; SQL/);
   assert.equal(dsaGatesOf(configToCells({ ...config, dsa: { enabled: true } }).dsa).minSolved, 0); // "Yes"
@@ -234,7 +235,7 @@ test('counts read as shown: "10-15" → 15 (Sheets stores it as a date), "20+" �
 test("invalid configs are refused with a sentence", () => {
   assert.throws(() => validateConfig({ subsheets: [], focus: "x", github: "fit", dsa: { enabled: false }, topN: 5 }), /subsheet/);
   assert.throws(() => validateConfig({ subsheets: ["A"], focus: "", github: "fit", dsa: { enabled: false }, topN: 5 }), /focus/);
-  assert.throws(() => validateConfig({ subsheets: ["A"], focus: "x", github: "fit", dsa: { enabled: false }, topN: 0 }), /Top N/);
+  assert.doesNotThrow(() => validateConfig({ subsheets: ["A"], focus: "x", github: "fit", dsa: { enabled: false } }));
 });
 
 console.log(process.exitCode ? `\nSome mobile self-tests failed (${passed} passed).` : `All ${passed} mobile self-tests passed.`);

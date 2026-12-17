@@ -22,7 +22,8 @@ export interface ScreeningConfig {
   codeReview?: boolean;
   dsa: { enabled: boolean; minRating?: { codeforces?: number; codechef?: number; leetcode?: number }; minSolved?: number; minContests?: number; minScore?: number };
   experience?: string;
-  topN: number;
+  /** Sent by app versions up to 1.20; accepted and not used (no shortlist is cut to a count since 17 Dec 2026). */
+  topN?: number;
 }
 
 const q = (tab: string) => `'${tab.replace(/'/g, "''")}'`;
@@ -35,10 +36,8 @@ export function validateConfig(raw: unknown): ScreeningConfig {
   const subsheets = Array.isArray(c.subsheets) ? c.subsheets.map((s) => String(s).trim()).filter(Boolean).slice(0, 20) : [];
   const focus = String(c.focus ?? "").trim().slice(0, 4000);
   const mustHaves = Array.isArray(c.mustHaves) ? c.mustHaves.map((s) => String(s).trim()).filter(Boolean).slice(0, 20) : [];
-  const topN = pos(c.topN);
   if (!subsheets.length) throw new UserError(422, "Pick at least one subsheet.", "invalid_config");
   if (!focus && !mustHaves.length) throw new UserError(422, "Describe the focus or add a must-have.", "invalid_config");
-  if (topN < 1 || topN > 500) throw new UserError(422, "Top N must be between 1 and 500.", "invalid_config");
   const github = c.github === "off" || c.github === "all" ? c.github : "fit";
   const dsa = c.dsa && typeof c.dsa === "object" ? c.dsa : { enabled: false };
   return {
@@ -55,7 +54,6 @@ export function validateConfig(raw: unknown): ScreeningConfig {
       minScore: pos(dsa.minScore),
     },
     experience: String(c.experience ?? "").trim().slice(0, 200),
-    topN,
   };
 }
 
@@ -78,7 +76,6 @@ export function configToCells(c: ScreeningConfig) {
   const lines = [
     c.focus && `Focus: ${c.focus.replace(/\s*\n+\s*/g, " ")}`,
     c.mustHaves?.length && `Focus: Must have: ${c.mustHaves.join("; ")}`,
-    `Top: ${c.topN}`,
   ].filter(Boolean) as string[];
   return {
     subsheets: tabList,

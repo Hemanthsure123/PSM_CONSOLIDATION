@@ -5,15 +5,23 @@
  *
  * The two fields it fills are read by the scorer as:
  *  - brief = `${domainName} — ${definesIt}`, cut at BRIEF_MAX characters;
- *  - mandatory, cut at MANDATORY_MAX — every item is a hard gate, and every
- *    technology named in it must be on the resume and is checked on GitHub.
+ *  - mandatory, cut at MANDATORY_MAX — each item is checked on its own; a gap lowers
+ *    the rank (and is a gate only when the user turns the strict rule on).
+ *
+ * 17 Dec 2026: the brief grew from 1,500 to 2,600 characters — real JDs lost their
+ * requirements to the cut — and a must-have the draft can't keep (over the limit, or
+ * only preferred in the JD) moves into "What defines it" instead of vanishing.
  */
 
-export const BRIEF_MAX = 1500;
+import { parseMandatory } from "@/lib/mandatory-items";
+
+export const BRIEF_MAX = 2600;
 export const MANDATORY_MAX = 600;
 /** What the model aims for, so a long domain name never pushes the brief over BRIEF_MAX. */
-export const DEFINES_TARGET = 1100;
-export const MANDATORY_ITEMS_MAX = 6;
+export const DEFINES_TARGET = 1800;
+export const MANDATORY_ITEMS_MAX = 5;
+/** Fewer characters than this say nothing about a role. */
+export const CONTEXT_MIN = 20;
 /** Accepted uploads. */
 export const AUTOFILL_MAX_BYTES = 10 * 1024 * 1024;
 export const AUTOFILL_MAX_TEXT = 60_000;
@@ -34,6 +42,8 @@ export interface AutofillDraft {
   goodToHave: string[];
   notJudged: string[];
   settingsHints: string[];
+  /** Different jobs the document describes (one name for an ordinary JD). */
+  roles: string[];
 }
 
 export interface DomainAutofill {
@@ -50,6 +60,8 @@ export interface DomainAutofill {
   settingsHints: string[];
   /** Mandatory items dropped because the JD doesn't support them, with why. */
   dropped: string[];
+  /** Two or more when the document describes different jobs: each needs its own run. */
+  roles: string[];
   /** Technologies GitHub inspection will require / look for with these two fields. */
   github: { required: string[]; lookedFor: string[]; notInJd: string[] };
   /** The source could be checked word for word (false for a scanned PDF / image). */
@@ -151,6 +163,41 @@ export function supported(m: MandatoryItem, source: string): boolean {
   return alternatives.some((alt) => alt.every((w) => src.includes(` ${w} `) || src.includes(` ${w}s `)));
 }
 
+/** A heading or lead-in that starts the "nice to have" part of a JD. */
+const PREFERRED_HEAD = /^\W*(?:good|nice|great)[- ]to[- ]haves?\b|^\W*(?:preferred(?! (?:candidate|profile))|desirable|bonus|brownie|added advantage|additional skills|plus points|optional)\b/i;
+/** One line that is a preference on its own ("Experience with Kafka is a plus"). */
+const PREFERRED_LINE = /\b(?:is|are|would be|will be|as)\s+(?:an?\s+)?(?:(?:big|strong|huge|added|definite)\s+)?(?:plus|bonus|advantage|preferred|desirable|nice to have|good to have)\b|\((?:preferred|optional|good to have|nice to have|a plus|plus)\)/i;
+/** Any other heading ends that part. */
+const OTHER_HEAD = /^\W*(?:(?:key|core|minimum|basic|required|mandatory|technical|job|role|your|the)\s+)*(?:requirements?|responsibilit\w+|qualifications?|skills?|must[- ]haves?|eligibility|education|about|what you|who you|what we|location|benefits|perks|role|job description|ctc|compensation|experience)\b[^.]{0,40}:?\s*$/i;
+
+/** The JD without its preferred / good-to-have parts: what a must-have has to be found in. */
+export function requiredPart(text: string): string {
+  let preferred = false;
+  const out: string[] = [];
+  for (const line of text.split(/\n/)) {
+    if (PREFERRED_HEAD.test(line)) {
+      // "Good to have: Kafka, Redis" on one line is that line alone; a bare heading covers the list under it.
+      preferred = !/:\s*\S/.test(line);
+      continue;
+    }
+    if (preferred && (OTHER_HEAD.test(line) || /^\W*(?:must|required|mandatory|minimum)\b/i.test(line))) preferred = false;
+    if (preferred) continue;
+    out.push(line.split(/(?<=[.;])\s+/).filter((s) => !PREFERRED_LINE.test(s) && !PREFERRED_HEAD.test(s)).join(" "));
+  }
+  return out.join("\n");
+}
+
+/** Add names to the brief's "Also wanted" sentence, inside the limit; names already there are skipped. */
+export function alsoWanted(text: string, items: string[], max: number): string {
+  const have = ` ${norm(text)} `;
+  const extra = [...new Set(items.map((i) => i.trim()).filter(Boolean))].filter((i) => !have.includes(` ${norm(i)} `));
+  if (!extra.length) return cutAtBoundary(text, max);
+  const sentence = `Also wanted: ${extra.join(", ")}.`;
+  if (sentence.length > max * 0.5) return cutAtBoundary(`${text.trim()} ${sentence}`, max);
+  const base = cutAtBoundary(text, max - sentence.length - 2);
+  return base ? `${base}${/[.!?]$/.test(base) ? "" : "."} ${sentence}` : sentence;
+}
+
 const list = (v: unknown, max: number, each = 160): string[] =>
   Array.isArray(v)
     ? Array.from(new Set(v.map((x) => clean(x, each)).filter(Boolean))).slice(0, max)
@@ -173,21 +220,25 @@ export function parseDraft(json: unknown): AutofillDraft {
     goodToHave: list(o.goodToHave, 16, 60),
     notJudged: list(o.notJudged, 10),
     settingsHints: list(o.settingsHints, 4, 220),
+    roles: list(o.roles, 8, 80),
   };
 }
 
 /**
  * Turn a draft into field values that fit the scorer's limits:
  *  - mandatory items the JD doesn't support are dropped (only when the JD's text is
- *    available to check against); duplicates and extras beyond MANDATORY_ITEMS_MAX go;
+ *    available to check against), as are ones no résumé can show ("good projects");
+ *  - one the JD only prefers, or one past MANDATORY_ITEMS_MAX, moves to "Also wanted";
  *  - "What defines it" is cut at a sentence boundary so `name — details` ≤ BRIEF_MAX;
  *  - the mandatory list is cut item by item to ≤ MANDATORY_MAX.
  */
 export function finishDraft(
   draft: AutofillDraft,
   opts: { sourceText: string; domainName: string },
-): Pick<DomainAutofill, "domainName" | "definesIt" | "mandatory" | "mandatoryItems" | "goodToHave" | "notJudged" | "settingsHints" | "dropped" | "verified"> {
-  const verified = opts.sourceText.trim().length >= 40;
+): Pick<DomainAutofill, "domainName" | "definesIt" | "mandatory" | "mandatoryItems" | "goodToHave" | "notJudged" | "settingsHints" | "dropped" | "verified" | "roles"> {
+  const verified = opts.sourceText.trim().length >= CONTEXT_MIN;
+  const required = verified ? requiredPart(opts.sourceText) : "";
+  const moved: string[] = [];
   const dropped: string[] = [];
   const kept: MandatoryItem[] = [];
   const seen = new Set<string>();
@@ -199,6 +250,15 @@ export function finishDraft(
       dropped.push(`${m.item} — not stated as a requirement in the JD`);
       continue;
     }
+    if (!parseMandatory(m.item).length) {
+      dropped.push(`${m.item} — a resume can't be checked for it`);
+      continue;
+    }
+    if (verified && !supported({ item: m.item, quote: m.quote }, required)) {
+      moved.push(m.item);
+      dropped.push(`${m.item} — only preferred in the JD, so it is in "What defines it"`);
+      continue;
+    }
     kept.push(m);
   }
   const items: MandatoryItem[] = [];
@@ -207,7 +267,8 @@ export function finishDraft(
     // "; " between items: an item can itself be a comma list of alternatives ("Express.js, NestJS or Gin").
     const next = mandatory ? `${mandatory}; ${m.item}` : m.item;
     if (items.length >= MANDATORY_ITEMS_MAX || next.length > MANDATORY_MAX) {
-      dropped.push(`${m.item} — over the ${MANDATORY_ITEMS_MAX}-item / ${MANDATORY_MAX}-character limit`);
+      moved.push(m.item);
+      dropped.push(`${m.item} — past the ${MANDATORY_ITEMS_MAX}-item limit, so it is in "What defines it"`);
       continue;
     }
     items.push(m);
@@ -217,7 +278,7 @@ export function finishDraft(
   const room = BRIEF_MAX - (name ? name.length + 3 : 0);
   return {
     domainName: draft.domainName,
-    definesIt: cutAtBoundary(draft.definesIt, Math.max(200, room)),
+    definesIt: draft.definesIt ? alsoWanted(draft.definesIt, moved, Math.max(200, room)) : "",
     mandatory,
     mandatoryItems: items,
     goodToHave: draft.goodToHave,
@@ -225,7 +286,19 @@ export function finishDraft(
     settingsHints: draft.settingsHints,
     dropped,
     verified,
+    roles: distinctRoles(draft.roles),
   };
+}
+
+/** Role names that are really different ("AI Engineer" / "AI Engineer Intern" is one job at two levels). */
+export function distinctRoles(roles: string[]): string[] {
+  const level = /\b(?:intern(?:ship)?|trainee|junior|jr|senior|sr|lead|associate|fresher|graduate|entry level|i{1,3}|[1-3])\b/g;
+  const seen = new Map<string, string>();
+  for (const r of roles) {
+    const key = norm(r).replace(level, " ").replace(/\b(?:engineer|developer)\b/g, "engineer").replace(/\s+/g, " ").trim();
+    if (key && !seen.has(key)) seen.set(key, r);
+  }
+  return [...seen.values()];
 }
 
 /** The scorer's brief for a domain name and its details (as the screen builds it). */

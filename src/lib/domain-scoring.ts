@@ -1,5 +1,6 @@
 import { dsaBonus, dsaGateFailure, dsaGatesActive, type DsaGates } from "@/lib/dsa-scoring";
 import type { DsaSnapshot } from "@/lib/dsa-types";
+import { GOOD_FROM } from "@/lib/domain-compare";
 import { isAssessed } from "@/lib/pool/match";
 import type { InternalStanding } from "@/lib/pool/types";
 
@@ -34,6 +35,7 @@ export const ASSESSED_MIN_DOMAIN_SCORE = MIN_DOMAIN_SCORE;
 
 interface PriorityCandidate {
   domainScore: number;
+  compared?: { score: number };
   internal?: InternalStanding | null;
 }
 
@@ -51,6 +53,12 @@ export function shortlistBar(c: PriorityCandidate, internalFirst = true): number
   return internalFirst && isAssessed(c.internal) ? ASSESSED_MIN_DOMAIN_SCORE : MIN_DOMAIN_SCORE;
 }
 
+/** Compared with the pool below this, a person is not for this role. */
+export const NOT_FOR_ROLE = 45;
+
+/** Over the fit bar — or, once compared with the pool, anyone that reading didn't rule out. */
+const overBar = (c: PriorityCandidate): boolean => (c.compared ? c.compared.score >= NOT_FOR_ROLE : c.domainScore >= MIN_DOMAIN_SCORE);
+
 /**
  * Shortlisting priority of a candidate (before the run's gates):
  *  1 — internally assessed, good resume (domain fit 55+);
@@ -61,10 +69,10 @@ export function shortlistBar(c: PriorityCandidate, internalFirst = true): number
  */
 export function priorityGroup(c: PriorityCandidate, internalFirst = true): 1 | 2 | 3 | null {
   if (isAssessed(c.internal)) {
-    if (c.domainScore >= MIN_DOMAIN_SCORE) return 1;
-    return internalFirst && c.domainScore >= ASSESSED_MIN_DOMAIN_SCORE ? 2 : null;
+    if (overBar(c)) return 1;
+    return internalFirst && !c.compared && c.domainScore >= ASSESSED_MIN_DOMAIN_SCORE ? 2 : null;
   }
-  return c.domainScore >= MIN_DOMAIN_SCORE ? 3 : null;
+  return overBar(c) ? 3 : null;
 }
 
 /**
@@ -75,7 +83,7 @@ export function priorityGroup(c: PriorityCandidate, internalFirst = true): 1 | 2
 export function comparePriority<T extends PriorityCandidate>(a: T, b: T, score: (c: T) => number, internalFirst = true): number {
   const internalScore = (c: T) => (isAssessed(c.internal) ? c.internal.score : 0);
   if (!internalFirst) {
-    const over = (c: T) => (c.domainScore >= MIN_DOMAIN_SCORE ? 0 : 1);
+    const over = (c: T) => (overBar(c) ? 0 : 1);
     return over(a) - over(b) || score(b) - score(a) || internalScore(b) - internalScore(a);
   }
   const group = (c: T) => priorityGroup(c) ?? 4;
@@ -88,26 +96,16 @@ export function comparePriority<T extends PriorityCandidate>(a: T, b: T, score: 
   );
 }
 
-/**
- * Hard cap on how many shortlisted candidates get live GitHub inspection, to
- * protect the API budget. Real domain-match sets are far smaller than this, so
- * in practice every match is inspected; only a pathologically large match set is
- * capped (to the highest-scoring candidates, which more than covers any top-N).
- * Deep inspection costs ~20 REST calls a candidate, so 80 stays well inside the
- * 5,000/hour token budget.
- */
-export const GITHUB_INSPECT_CAP = 80;
-
 /** Candidates deep-inspected at once (each already reads 3 repos in parallel). */
 export const GITHUB_BATCH_SIZE = 3;
 
 // ── Which candidates' GitHub is deep-inspected ──────────────────────────────
 
 /**
- * "fit": only candidates who clear the domain-fit bar (best first, capped at
- * GITHUB_INSPECT_CAP) — the fast default. "all": every candidate with a GitHub
- * link, domain-fit ones first, no cap — slower, and it finds candidates whose code
- * proves the domain although their resume doesn't show it.
+ * "fit": everyone who could be shortlisted — the default. "all": every candidate with a GitHub
+ * link, domain-fit ones first — slower, and it finds candidates whose code proves the domain
+ * although their resume doesn't show it. Neither has a count limit (until 17 Dec 2026 "fit" stopped
+ * at 80 people, and since GitHub added up to 20 points, whoever was 81st could not reach the top).
  */
 export type GithubScope = "fit" | "all";
 
@@ -117,7 +115,11 @@ export const GITHUB_HOURLY_LIMIT = 5_000;
 /** Below this many calls left in the hour, inspection pauses until GitHub's reset instead of failing candidates. */
 export const GITHUB_BUDGET_FLOOR = 300;
 
+/** A compared score from which GitHub can still change whether the person is shortlisted. */
+export const INSPECT_FROM = GOOD_FROM - 8;
+
 interface InspectionCandidate {
+  compared?: { score: number };
   githubStatus: string;
   domainScore: number;
   githubProfile: string;
@@ -127,24 +129,23 @@ interface InspectionCandidate {
 
 /**
  * The inspection queue for a run: candidates with a GitHub link that haven't been
- * inspected, domain-fit first (highest fit first), then — only with scope "all" —
- * everyone else, highest fit first. With scope "fit" the queue is capped; the rest
- * come back as `overCap`, and the below-bar candidates as `belowBar` (left out).
+ * inspected, domain-fit first (best first), then — only with scope "all" — everyone else. With
+ * scope "fit", those who can't be shortlisted come back as `belowBar` (left out): after the
+ * comparison stage that is anyone compared below INSPECT_FROM, before it anyone under the fit bar.
  */
 export function planGithubInspection<T extends InspectionCandidate>(
   candidates: T[],
   scope: GithubScope,
-  alreadyInspected: number,
   internalFirst = true,
-): { pool: T[]; overCap: T[]; belowBar: T[] } {
+): { pool: T[]; belowBar: T[] } {
   const waiting = candidates.filter((c) => c.githubStatus === "not-inspected" && (c.githubProfile || c.githubRepos.length));
   // Shortlist order: assessed people first (by stage) when internal first, then by fit.
-  const byFit = (a: T, b: T) => comparePriority(a, b, (c) => c.domainScore, internalFirst);
-  const fit = waiting.filter((c) => c.domainScore >= shortlistBar(c, internalFirst)).sort(byFit);
-  const below = waiting.filter((c) => c.domainScore < shortlistBar(c, internalFirst)).sort(byFit);
-  if (scope === "all") return { pool: [...fit, ...below], overCap: [], belowBar: [] };
-  const room = Math.max(0, GITHUB_INSPECT_CAP - alreadyInspected);
-  return { pool: fit.slice(0, room), overCap: fit.slice(room), belowBar: below };
+  const byFit = (a: T, b: T) => comparePriority(a, b, (c) => c.compared?.score ?? c.domainScore, internalFirst);
+  const inReach = (c: T) => (c.compared ? c.compared.score >= INSPECT_FROM : c.domainScore >= shortlistBar(c, internalFirst));
+  const fit = waiting.filter(inReach).sort(byFit);
+  const below = waiting.filter((c) => !inReach(c)).sort(byFit);
+  if (scope === "all") return { pool: [...fit, ...below], belowBar: [] };
+  return { pool: fit, belowBar: below };
 }
 
 /** Rough hours of GitHub budget an "all candidates" run needs (cache hits cost nothing). */
@@ -191,8 +192,121 @@ export function githubStrengthNotOnResume(c: GithubSignalCandidate, internalFirs
 
 // ── The run's strict gates ──────────────────────────────────────────────────
 
+// ── Must-haves: recall first ────────────────────────────────────────────────
+
+/**
+ * "strict": the old rule — one missing must-have drops the candidate. "recall" (the default since 2026-12-15):
+ * a candidate who misses SOME must-haves is ranked with a penalty instead of dropped, and a strong profile is
+ * never dropped for must-haves alone. Why: a run of 14 Dec 2026 dropped 226 of 244 on a ten-item
+ * list, including all 21 of the strongest; the tool's key KPI is that no strong profile is ever left out.
+ */
+export type MandatoryPolicy = "recall" | "strict";
+
+/** From this domain fit (evidence-checked) a profile counts as strong: never dropped for must-haves alone. */
+export const STRONG_FIT = 75;
+/** Rank points taken off per missing must-have, and the most taken off in all. A "listed only" item costs half. */
+export const MANDATORY_MISS_POINTS = 4;
+export const MANDATORY_MAX_PENALTY = 12;
+
+interface MandatoryCandidate {
+  meetsMandatory: boolean;
+  domainScore: number;
+  compared?: { score: number };
+  mandatoryMissing?: string[];
+  mandatoryListed?: string[];
+  mandatoryTotal?: number;
+}
+
+/** How many must-have items may be missing before a candidate is dropped under "recall". */
+export function mandatoryAllowance(c: Pick<MandatoryCandidate, "domainScore" | "mandatoryTotal">): number {
+  const total = c.mandatoryTotal ?? 0;
+  if (total <= 0) return 0;
+  return c.domainScore >= STRONG_FIT ? Math.ceil(total / 2) : Math.floor(total / 3);
+}
+
+/** Rank points off for must-have gaps (0 when every item is shown, or for older runs without per-item data). */
+export function mandatoryPenalty(c: Pick<MandatoryCandidate, "mandatoryMissing" | "mandatoryListed">): number {
+  const missing = c.mandatoryMissing?.length ?? 0;
+  const listed = c.mandatoryListed?.length ?? 0;
+  return Math.min(MANDATORY_MAX_PENALTY, missing * MANDATORY_MISS_POINTS + listed * (MANDATORY_MISS_POINTS / 2));
+}
+
+/** Short words for the must-have gaps ("" = none). */
+export function mandatoryGapText(c: Pick<MandatoryCandidate, "mandatoryMissing" | "mandatoryListed"> & { mandatoryPoolWide?: string[] }): string {
+  const parts: string[] = [];
+  if (c.mandatoryMissing?.length) parts.push(`not shown: ${c.mandatoryMissing.join(", ")}`);
+  if (c.mandatoryListed?.length) parts.push(`only listed, not used in work: ${c.mandatoryListed.join(", ")}`);
+  if (c.mandatoryPoolWide?.length) parts.push(`not shown, like most of this pool (not penalised): ${c.mandatoryPoolWide.join(", ")}`);
+  return parts.join("; ");
+}
+
+/**
+ * A must-have that most of the pool lacks is a requirement problem, not a candidate problem: on a 14 Dec 2026 run
+ * "MLflow / Kubeflow / SageMaker" was missing for 235 of 244 résumés, so penalising it only re-shuffled the strong
+ * profiles at random. Among the candidates who clear the domain-fit bar (at least POOL_WIDE_MIN_PEOPLE of them), an item
+ * missing or only listed for POOL_WIDE_SHARE or more is "pool-wide": it costs no rank points, doesn't count against
+ * the allowance, and the CSV names it so the team can move it to good-to-have.
+ */
+export const POOL_WIDE_SHARE = 0.6;
+export const POOL_WIDE_MIN_PEOPLE = 8;
+
+type PoolCandidate = MandatoryCandidate & { mandatoryPoolWide?: string[] };
+
+/** The pool-wide must-have items of a pool (labels). */
+export function poolWideGaps(candidates: readonly PoolCandidate[]): string[] {
+  const over = candidates.filter((c) => (c.mandatoryTotal ?? 0) > 0 && Array.isArray(c.mandatoryMissing) && c.domainScore >= MIN_DOMAIN_SCORE);
+  if (over.length < POOL_WIDE_MIN_PEOPLE) return [];
+  const count = new Map<string, number>();
+  for (const c of over) {
+    for (const item of new Set([...(c.mandatoryMissing ?? []), ...(c.mandatoryListed ?? []), ...(c.mandatoryPoolWide ?? [])])) count.set(item, (count.get(item) ?? 0) + 1);
+  }
+  return [...count.entries()].filter(([, n]) => n / over.length >= POOL_WIDE_SHARE).map(([item]) => item).sort();
+}
+
+/** Copies of the candidates with the pool-wide items moved out of their gaps (idempotent; others returned as they are). */
+export function adjustForPool<T extends PoolCandidate>(candidates: readonly T[]): T[] {
+  const wide = new Set(poolWideGaps(candidates));
+  if (!wide.size) return [...candidates];
+  return candidates.map((c) => {
+    if (!Array.isArray(c.mandatoryMissing)) return c;
+    const moved = [...(c.mandatoryMissing ?? []), ...(c.mandatoryListed ?? [])].filter((i) => wide.has(i));
+    if (!moved.length) return c;
+    return {
+      ...c,
+      mandatoryMissing: c.mandatoryMissing.filter((i) => !wide.has(i)),
+      mandatoryListed: (c.mandatoryListed ?? []).filter((i) => !wide.has(i)),
+      mandatoryPoolWide: [...new Set([...(c.mandatoryPoolWide ?? []), ...moved])],
+    };
+  });
+}
+
+/** The mandatory gate under a policy: the reason it fails, or null. */
+function mandatoryFailure(c: MandatoryCandidate, policy: MandatoryPolicy): string | null {
+  const perItem = (c.mandatoryTotal ?? 0) > 0 && Array.isArray(c.mandatoryMissing);
+  if (policy === "strict") {
+    if (perItem ? (c.mandatoryMissing!.length > 0 || (c.mandatoryListed?.length ?? 0) > 0) : !c.meetsMandatory) {
+      const gap = mandatoryGapText(c);
+      return gap ? `Missing must-haves (${gap})` : "Missing a mandatory skill";
+    }
+    return null;
+  }
+  // Good or better next to the whole pool, by a reading that saw the must-haves: kept, with the gaps shown.
+  if (c.compared && c.compared.score >= GOOD_FROM) return null;
+  if (!perItem) {
+    // Older judgement with one yes/no: a strong profile is kept (ranked), anyone else is dropped as before.
+    return c.meetsMandatory || c.domainScore >= STRONG_FIT ? null : "Missing a mandatory skill";
+  }
+  // Listed-only items count as half a miss when deciding to drop.
+  const gaps = c.mandatoryMissing!.length + (c.mandatoryListed?.length ?? 0) / 2;
+  const allowed = mandatoryAllowance(c);
+  if (gaps <= allowed) return null;
+  return `Misses too many must-haves (${mandatoryGapText(c)}) — ${allowed} allowed at fit ${c.domainScore}`;
+}
+
 export interface ShortlistGates {
   mandatoryActive: boolean;
+  /** How the must-haves are applied (default "recall"). */
+  mandatoryPolicy?: MandatoryPolicy;
   requireExperience: boolean;
   /** @deprecated LeetCode-only gate of older clients (0 = off). */
   minLeetcode: number;
@@ -204,9 +318,13 @@ export interface ShortlistGates {
   minPresentation: number;
 }
 
-export type GateKey = "mandatory" | "experience" | "leetcode" | "dsa" | "commits" | "presentation";
+export type GateKey = "integrity" | "mandatory" | "experience" | "leetcode" | "dsa" | "commits" | "presentation";
 
-interface GateCandidate {
+interface GateCandidate extends Omit<MandatoryCandidate, "domainScore"> {
+  compared?: { score: number };
+  /** Needed by the "recall" policy (strong profiles); absent = 0. */
+  domainScore?: number;
+  injection?: boolean;
   meetsMandatory: boolean;
   hasDomainExperience: boolean;
   leetcodeSolved: number;
@@ -225,7 +343,12 @@ interface GateCandidate {
  * candidates who can still be shortlisted).
  */
 export function gateFailure(c: GateCandidate, g: ShortlistGates): { gate: GateKey; reason: string } | null {
-  if (g.mandatoryActive && !c.meetsMandatory) return { gate: "mandatory", reason: "Missing a mandatory skill" };
+  // Text aimed at AI screeners: a person decides, the model's reading can't be trusted.
+  if (c.injection) return { gate: "integrity", reason: "Résumé contains text aimed at AI screeners — review by hand" };
+  if (g.mandatoryActive) {
+    const why = mandatoryFailure({ ...c, domainScore: c.domainScore ?? 0 }, g.mandatoryPolicy ?? "recall");
+    if (why) return { gate: "mandatory", reason: why };
+  }
   if (g.requireExperience && !c.hasDomainExperience) return { gate: "experience", reason: "No domain internship / experience" };
   if (g.minLeetcode > 0 && c.leetcodeSolved < g.minLeetcode) {
     return { gate: "leetcode", reason: `${c.leetcodeSolved} LeetCode solved, below the ${g.minLeetcode} minimum` };
@@ -259,7 +382,7 @@ export function gateFailure(c: GateCandidate, g: ShortlistGates): { gate: GateKe
 // ── Deep project review ─────────────────────────────────────────────────────
 
 /** Candidates whose top repos get the deep (file-level) project review, at most — best first. */
-export const PROJECT_REVIEW_CAP = 40;
+export const PROJECT_REVIEW_CAP = 60;
 /** Project reviews running at once (each downloads up to two repos and makes a model call per repo). */
 export const PROJECT_REVIEW_PARALLEL = 3;
 
@@ -280,17 +403,25 @@ export function githubEvidenceScore(c: {
 }
 
 /** The deep GitHub score (0-100) is worth at most this many points on the 0-100 merit score. */
-const GH_MAX_BONUS = 20;
+export const GH_MAX_BONUS = 8;
+/** No GitHub to read (no link, a private account, a failed check): the middle — unknown is not the same as weak. */
+export const GH_UNKNOWN_BONUS = GH_MAX_BONUS / 2;
 
 /**
  * Points added for the deep GitHub score — how strongly the candidate's public repos
- * prove the domain in their actual code. Linear and capped so that live GitHub proof
- * meaningfully lifts a candidate WITHOUT letting it override the resume's own domain
- * evidence — the two aspects combine.
+ * prove the domain in their actual code. It confirms; it doesn't decide: it was worth 20 points until
+ * 17 Dec 2026, which put everyone whose GitHub had not been opened below everyone whose had.
  */
 export function githubBonus(githubScore: number, useGithub: boolean): number {
   if (!useGithub || !(githubScore > 0)) return 0;
   return Math.round((Math.min(githubScore, 100) / 100) * GH_MAX_BONUS);
+}
+
+/** GitHub's rank points for a candidate: the score when their code was read, the middle when there was nothing to read. */
+export function githubPoints(c: { githubStatus?: string; githubScore: number; projectReview?: { status: string; score: number } | null; githubIdentity?: "match" | "mismatch" | "unknown" }, useGithub: boolean): number {
+  if (!useGithub) return 0;
+  if (c.githubIdentity === "mismatch" || (c.githubStatus !== undefined && c.githubStatus !== "checked")) return GH_UNKNOWN_BONUS;
+  return githubBonus(githubEvidenceScore(c), true);
 }
 
 /**
@@ -326,11 +457,15 @@ export interface RankParts {
   github: number;
   dsa: number;
   presentation: number;
+  /** Points off for must-have gaps (0 or negative; recall policy — see mandatoryPenalty). */
+  mustHave: number;
   total: number;
 }
 
 type RankedCandidate = {
   domainScore: number;
+  compared?: { score: number };
+  githubStatus?: string;
   githubScore: number;
   presentationScore?: number;
   dsa?: { score: number };
@@ -338,6 +473,8 @@ type RankedCandidate = {
   githubIdentity?: "match" | "mismatch" | "unknown";
   hasDomainExperience?: boolean;
   domainProofs?: { source: string }[];
+  mandatoryMissing?: string[];
+  mandatoryListed?: string[];
 };
 
 /** Rank points for a domain internship / job the résumé quotes (evidence-checked). */
@@ -361,21 +498,24 @@ export function evidenceBonus(c: Pick<RankedCandidate, "hasDomainExperience" | "
 }
 
 export function rankParts(c: RankedCandidate, useGithub: boolean, checkPresentation = false, useDsa = false): RankParts {
+  const compared = c.compared !== undefined;
   const parts = {
-    fit: c.domainScore,
-    evidence: evidenceBonus(c),
-    github: githubBonus(githubEvidenceScore(c), useGithub),
+    // Read next to the rest of the pool: that score is the merit, and it already weighed the internship and the projects.
+    fit: compared ? Math.round(c.compared!.score) : c.domainScore,
+    evidence: compared ? 0 : evidenceBonus(c),
+    github: githubPoints(c, useGithub),
     dsa: dsaBonus(c.dsa?.score, useDsa),
     presentation: presentationBonus(c.presentationScore ?? 0, checkPresentation),
+    // The comparison saw the must-haves too, so the gaps count half here.
+    mustHave: -(compared ? Math.round(mandatoryPenalty(c) / 2) : mandatoryPenalty(c)),
   };
-  return { ...parts, total: parts.fit + parts.evidence + parts.github + parts.dsa + parts.presentation };
+  return { ...parts, total: parts.fit + parts.evidence + parts.github + parts.dsa + parts.presentation + parts.mustHave };
 }
 
 /**
- * Final rank score: resume domain fit + work evidence (up to +9) + the (optional) GitHub / DSA /
- * presentation bonuses. DSA (up to +15, dsa-scoring.ts) sits between GitHub (+20) and presentation
- * (+10): with the DSA toggle on, a strong Codeforces / CodeChef / LeetCode record lifts a candidate
- * among comparable domain fits.
+ * Final rank score: the score from the comparison with the pool (or, when a run has none, the resume's
+ * domain fit + work evidence up to +9) + the (optional) GitHub (+8), DSA (+15, dsa-scoring.ts) and
+ * presentation (+10) points, less the must-have gaps.
  */
 export function combinedScore(c: RankedCandidate, useGithub: boolean, checkPresentation = false, useDsa = false): number {
   return rankParts(c, useGithub, checkPresentation, useDsa).total;

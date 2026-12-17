@@ -9,9 +9,12 @@ import { isAssessed, standingFor } from "@/lib/pool/match";
 import { normalisePhone, normaliseUserId } from "@/lib/pool/parse";
 import { lookupStandings } from "@/lib/pool/queries";
 import { getSheets } from "@/lib/sheets";
+import { fillHiddenLinks } from "@/lib/sheet-links";
+import { NO_LINK, isPersonRow, linkInCell } from "@/lib/resume-link";
+import { foldSamePerson } from "@/lib/automation/same-person";
 import { withSheetsRetry } from "@/lib/automation/control-sheet";
 import { JobError } from "@/lib/automation/errors";
-import { candidateCount, insertCandidates, loadCandidates, logEvent, saveScreening, type CandidateCheckpoint } from "@/lib/automation/store";
+import { candidateCount, insertCandidates, loadCandidates, logEvent, markDuplicate, saveScreening, type CandidateCheckpoint } from "@/lib/automation/store";
 import { cpuGate, ioConcurrency } from "@/lib/automation/load";
 import { screeningWidth } from "@/lib/automation/engine";
 import { waveOf } from "@/lib/automation/ranking-bounds";
@@ -20,8 +23,9 @@ import type { CandidateStanding, InternalStanding } from "@/lib/pool/types";
 import type { DomainCandidateRow } from "@/lib/types";
 
 /**
- * Screening agent — reads the planned tabs once into checkpoints (resume link required;
- * the same person in two tabs is screened once), matches everyone to the eligible pool
+ * Screening agent — reads the planned tabs once into checkpoints (a person without a résumé link
+ * is kept and reported, never dropped silently; the same résumé in two rows is read once, a person's
+ * different résumés are all read and the best one counts), matches everyone to the eligible pool
  * (internal assessments come from there automatically), then screens each resume with
  * Domain shortlisting's own scorer. A passing failure (rate limit, network) is retried with
  * growing pauses; the job carries on with the others meanwhile. Finished candidates are
@@ -59,16 +63,19 @@ export async function readCandidates(ctx: RunContext): Promise<void> {
     const c = tab.columns;
     const idx = Object.fromEntries(Object.entries(c).map(([k, v]) => [k, col(v)])) as Record<keyof typeof c, number>;
     const get = (r: string[], i: number) => (i >= 0 ? (r[i] ?? "").trim() : "");
+    // "Resume" with the link behind it, or a file chip: the values above hold only the text.
+    await withSheetsRetry(() => fillHiddenLinks(sheets, ctx.plan.sourceSpreadsheetId, tab.name, all, idx.resumeColumn, tab.headerRow));
     all.slice(tab.headerRow).forEach((r, i) => {
       const sheetRow = tab.headerRow + 1 + i;
-      const resumeUrl = get(r, idx.resumeColumn).match(/https?:\/\/\S+/)?.[0] ?? "";
-      if (!resumeUrl) {
-        if (r.some((v) => v.trim())) noResume++;
-        return;
-      }
+      const resumeUrl = linkInCell(get(r, idx.resumeColumn));
       const key = `${tab.name}!${sheetRow}`;
       const userId = get(r, idx.idColumn);
       const phone = get(r, idx.phoneColumn);
+      if (!resumeUrl) {
+        // Kept: screening reports "No résumé link in the sheet" for them, so a person can act on it.
+        if (!isPersonRow({ name: get(r, idx.nameColumn), phone, userId })) return;
+        noResume++;
+      }
       rows.push({
         key,
         tab: tab.name,
@@ -93,28 +100,26 @@ export async function readCandidates(ctx: RunContext): Promise<void> {
       });
     });
   }
-  if (!rows.length) throw new JobError(`No rows with a resume link in ${ctx.plan.tabs.map((t) => `"${t.name}"`).join(", ")}.`, false);
+  if (!rows.some((r) => r.row.resumeUrl)) throw new JobError(`No rows with a resume link in ${ctx.plan.tabs.map((t) => `"${t.name}"`).join(", ")}.`, false);
 
   // Internal assessments: the eligible pool, by phone first, then user id.
   let standings: Record<string, CandidateStanding> = {};
   if (databaseConfigured()) standings = await lookupStandings(rows.map((r) => ({ phone: r.row.phone, userId: r.row.userId })));
   const internalOf = (r: DomainCandidateRow): InternalStanding | null => standingFor(standings, r.phone ?? "", r.userId ?? "");
 
-  // One person, one screening: the first row wins, later ones point to it.
+  // One person's résumé is read once; a different résumé of the same person is read too (keepBestResume picks later).
+  // A row without a link adds nothing when the person has one elsewhere.
   const firstByPerson = new Map<string, string>();
-  const identity = (r: DomainCandidateRow) => {
-    const p = normalisePhone(r.phone ?? "");
-    const u = normaliseUserId(r.userId ?? "");
-    return p ? `p:${p}` : u ? `u:${u}` : `r:${r.resumeUrl.toLowerCase()}`;
-  };
+  const linked = new Set(rows.filter((r) => r.row.resumeUrl).map((r) => personKey(r.row, r.key)));
   // Assessed people first (TR-2, TR-1, assessment), then the sheet's order — as the screen does.
   const tierOf = (s: InternalStanding | null) => (isAssessed(s) ? s.tier : 9);
   const withInternal = rows.map((r, i) => ({ ...r, i, internal: internalOf(r.row) }));
   withInternal.sort((a, b) => tierOf(a.internal) - tierOf(b.internal) || a.i - b.i);
   let duplicates = 0;
   const items = withInternal.map((r, ord) => {
-    const id = identity(r.row);
-    const first = firstByPerson.get(id) ?? null;
+    const person = personKey(r.row, r.key);
+    const id = `${person}|${r.row.resumeUrl}`;
+    const first = firstByPerson.get(id) ?? (!r.row.resumeUrl && linked.has(person) ? (withInternal.find((o) => o.row.resumeUrl && personKey(o.row, o.key) === person)?.key ?? null) : null);
     if (first) duplicates++;
     else firstByPerson.set(id, r.key);
     return { key: r.key, ord, sourceTab: r.tab, sourceRow: r.sheetRow, row: r.row, internal: r.internal, duplicateOf: first };
@@ -125,13 +130,28 @@ export async function readCandidates(ctx: RunContext): Promise<void> {
     ctx.job.id,
     "screening",
     "info",
-    `Read ${rows.length} rows with a resume link from ${ctx.plan.tabs.length} tab(s)${noResume ? `, ${noResume} without one` : ""}; ${duplicates} duplicates; ${assessed} internally assessed.`,
+    `Read ${rows.length - noResume} rows with a resume link from ${ctx.plan.tabs.length} tab(s)${noResume ? `, and ${noResume} people without one (listed, not screened)` : ""}; ${duplicates} duplicates; ${assessed} internally assessed.`,
   );
+}
+
+/** Who a row is: the mobile number, else the user id, else the résumé (or the row itself). */
+function personKey(r: DomainCandidateRow, key: string): string {
+  const p = normalisePhone(r.phone ?? "");
+  const u = normaliseUserId(r.userId ?? "");
+  return p ? `p:${p}` : u ? `u:${u}` : r.resumeUrl ? `r:${r.resumeUrl}` : `k:${key}`;
+}
+
+/** A person with several résumés keeps the best one (after the comparison, before GitHub). Safe to repeat. */
+export async function keepBestResume(ctx: RunContext): Promise<void> {
+  const folds = foldSamePerson(await loadCandidates(ctx.job.id), (c) => personKey(c.row, c.key));
+  for (const { drop, keep } of folds) await markDuplicate(ctx.job.id, drop.key, keep.key);
+  if (folds.length) await logEvent(ctx.job.id, "evaluating", "info", `${folds.length} more résumé(s) of people who are in the sheet twice were read too; each person keeps the best one.`);
 }
 
 type ScreenOut = DomainScreenResult;
 
 async function screenOne(cp: CandidateCheckpoint, ctx: RunContext): Promise<ScreenOut> {
+  if (!cp.row.resumeUrl) return { ok: false, kind: "error", error: NO_LINK, retryable: false };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<ScreenOut>((resolve) => {
     timer = setTimeout(() => resolve({ ok: false, kind: "error", error: `Timed out after ${CANDIDATE_MS / 1000}s`, retryable: true }), CANDIDATE_MS);
@@ -162,8 +182,7 @@ async function screenOne(cp: CandidateCheckpoint, ctx: RunContext): Promise<Scre
 /**
  * Screen every candidate still to do — TR-2 first, then TR-1, assessment, everyone else — in ONE
  * queue ordered by wave, so no slot sits idle at the end of a wave. When a wave (and every wave
- * before it) is finished, `afterWave` runs (the orchestrator delivers the shortlist as soon as it
- * is final) while screening carries on; its runs are serialised and an error in it stops the
+ * before it) is finished, `afterWave` runs (for callers that want a say between waves) while screening carries on; its runs are serialised and an error in it stops the
  * screening and is rethrown. Returns when none is left to try, or the retry deadline passed.
  */
 export async function screenCandidates(ctx: RunContext, afterWave: () => Promise<void> = async () => undefined): Promise<void> {

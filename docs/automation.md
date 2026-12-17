@@ -27,7 +27,7 @@ The coordination sheet is "Edge Team PC || PSM Task Coordination", tab **Profile
 
 The app also reads two columns that every row already has:
 - **Internal Sheets**: the link to the candidates' spreadsheet.
-- **No. of Profiles Required**: how many to shortlist.
+- **No. of Profiles Required**: noted in the log. It is not a limit: everyone strong or good for the role is shortlisted.
 
 No other column is read or changed.
 
@@ -52,7 +52,7 @@ DSA: yes
 | **Focus** | What a good candidate looks like for this company, in your own words. Write must-haves as "Must have: …" separated by `;`. Write alternatives with "or": "Node.js or Golang" is met by either. Leave out the company's product or industry (gaming, fintech …): candidates are judged on technology, not on their projects' subject. The model turns it into the domain brief and the must-have skills, keeping only must-haves that your text actually states. | Required |
 | **GitHub** | `(domain-fit candidates)` inspects only candidates whose resume fits. `(all candidates)` inspects everyone with a GitHub link. `no` skips GitHub. Add `no review` to skip the code review of the top projects. | Domain-fit candidates, with code review |
 | **DSA** | `yes`, `no`, or minimums such as `CF 1400 or CC 1600, 300 solved, 10 contests, DSA score 50` | Off |
-| **Top** | `Top: 10` | The row's No. of Profiles Required; if that is blank, everyone who clears every requirement |
+| **Top** | `Top: 10` | Not used since 17 Dec 2026. The line is still read, so it never becomes part of the focus |
 | **Sheet** | `Sheet: <link>`, to use another spreadsheet instead of the row's Internal Sheets | The row's Internal Sheets link |
 
 The one-line form also works:
@@ -75,12 +75,12 @@ Edge Applied, Academy Applied -> MERN developers with deployed full-stack apps -
 The result goes to the candidates' spreadsheet, in a tab named **`psm_final_shortlisted_<YYYY-MM-DD>`**. The date is the day the job started, in India time.
 
 **The complete screening, best first.** Every candidate the job read is in the tab, in this order:
-1. **The shortlist** (the top N): Status `Shortlisted`.
-2. Candidates who cleared every requirement but ranked below the top N. They have a rank, and the reason says where they ranked.
+1. **The shortlist**: Status `Shortlisted`. Everyone strong or good for the role, however many there are. The **Group** column says which.
+2. **Possible** candidates: they cleared every requirement but came out below "good" next to the rest. They have a rank and a reason.
 3. Candidates left out, with the reason, such as a missing must-have or a domain fit below the bar.
 4. Rows that couldn't be screened, such as a resume that isn't shared or a file that isn't a resume.
 
-**The shortlist arrives first.** Screening runs by internal stage: TR-2, then TR-1, then assessment, then external candidates. As soon as nobody left unscreened can enter the top N, the shortlist is checked (GitHub, code review), validated and written to the tab. The row's Details then says `Shortlist ready (10) → psm_final_shortlisted_…`. The remaining candidates are screened afterwards and written below it. When the internally assessed candidates fill the top N, the shortlist comes in minutes even for a long sheet.
+**One delivery, after the whole pool is compared.** Every resume is read, then everyone is compared side by side on one scale (`src/lib/domain-compare.ts`), then GitHub and code are checked for whoever can be shortlisted. There is no early shortlist: until the last resume is compared, a stronger person may still turn up.
 
 **Columns.**
 - Every row starts with these columns:
@@ -202,10 +202,10 @@ The self-tests are `scripts/automation-selftest.ts` (instructions, columns, flag
 
 | What | Effect |
 |---|---|
-| **Stage-first screening and an early shortlist** | The shortlist is delivered as soon as it can't change, before the rest of the sheet is screened |
-| **GitHub and code review only for contenders** | Only candidates who can still reach the top N are inspected. The test uses exact score bounds:<br>• domain fit, plus DSA, plus up to 20 points for GitHub;<br>• the code review can move the GitHub part only within known limits.<br>Anyone who would rank below the N-th candidate even at their best is skipped. A top-10 run inspects about 10–20 profiles instead of every domain fit, and the shortlist is identical to inspecting everyone.<br>With `GitHub: (all candidates)`, everyone else's GitHub is read after the shortlist is out. |
+| **GitHub and code review where they can change the result** | Everyone who is, or could still become, "good" is inspected, with no limit on the number. GitHub adds up to 8 points; a missing link gets the middle 4. With `GitHub: (all candidates)`, everyone else's GitHub is read too. |
+| **Comparison in groups** | Eight people per model call. Someone both first looks find far from the role is read once, everyone else two to four times. |
 | **Waiting and CPU work are limited separately** | Up to 6 resumes are in flight at once (`AUTOMATION_CONCURRENCY`): downloads and model calls mostly wait. Opening the files, the only CPU-heavy step, goes through a gate one file at a time (`AUTOMATION_CPU_PARALLEL`, default 1). So the model calls overlap the parsing instead of queueing behind it. Before 2026-11-08 the whole resume was throttled on event-loop delay, which left the free plan's 0.1 CPU screening one resume at a time (91 resumes took 37 minutes). The width drops only under memory pressure (halved above `AUTOMATION_MEMORY_SOFT_MB` 380, at most 2 above `AUTOMATION_MEMORY_HARD_MB` 450). GitHub (4) and code reviews (3) still also slow down while the event loop lags. |
-| **One queue for all stages** | TR-2, TR-1 and assessed candidates still go first, but the next stage starts in any free slot, so no slot sits idle at the end of a stage. The early shortlist runs as soon as its stages are done, while screening carries on. |
+| **One queue for all stages** | TR-2, TR-1 and assessed candidates still go first, but the next stage starts in any free slot, so no slot sits idle at the end of a stage. |
 | **Each PDF opened once** | The text for the model, the GitHub links and the coding-profile links come from one parse (before: three). pdf.js font warnings are switched off. |
 | **Nothing done twice** | Content caches in the database (migration 008):<br>• a resume file's text and links, by the SHA-256 of its bytes (`automation.resume_cache`), so the same file in a re-run or another company's job is never parsed again;<br>• a scan's transcription, likewise;<br>• a model judgement, keyed by everything it depends on (the exact text the model read, the brief, the must-haves, the prompt and schema, the models), so a re-run reuses it (`automation.judgement_cache`). Only Gemini and OpenAI judgements are stored.<br>Unused rows are deleted after 90 days. Inspections and reviews are cached for 24 h, and a restarted job skips finished candidates. |
 | **Scans fail over fast** | A scanned resume's transcription attempt is cut off after 35 s (before: 60 s), then the next vision model is tried. |
@@ -214,8 +214,10 @@ The self-tests are `scripts/automation-selftest.ts` (instructions, columns, flag
 
 | Safeguard | What it does |
 |---|---|
+| **Side-by-side comparison** | Everyone with a readable resume is compared with others in groups of 8, in at least two different groups unless both first looks find them far from the role. A third reading settles a disagreement, and the strongest go through a final round against their neighbours. A harsh or mild group is corrected. Nobody is dropped for one low reading. |
+| **Coverage line** | The log says whether everyone was read and compared, and names any strong person a rule held back. |
 | **Evidence grounding** | Core skills need a quote that really appears in the projects, experience or achievements; a high fit needs quoted evidence (capped at 35 / 50 / 79 without it); a "meets every must-have" claim is overruled when the evidence never names one (kept as `mandatoryOverruled`). |
-| **Second opinion near the cut-off** | Up to 15 candidates per job are judged again by an independent model (OpenAI, which reads the same file), grounded the same way: the ones whose must-have claim was overruled, the 3 places above and 4 below the top-N cut-off, and fits within 8 points of the bar. A disagreement on the must-haves, on which side of the bar, or by 15+ points becomes a **Review Flag**. On a shortlisted candidate it says "Second opinion disagrees"; on one not shortlisted whom the second model would shortlist, "Possible miss". It never changes a score or the ranking. Switch off with `AUTOMATION_SECOND_OPINION=off`. |
+| **Second opinion near the bar** | Only when the side-by-side comparison could not run. Up to 15 candidates per job are judged again by an independent model (OpenAI, which reads the same file), grounded the same way: the ones whose must-have claim was overruled, and fits within 8 points of the bar. A disagreement on the must-haves, on which side of the bar, or by 15+ points becomes a **Review Flag**. On a shortlisted candidate it says "Second opinion disagrees"; on one not shortlisted whom the second model would shortlist, "Possible miss". It never changes a score or the ranking. Switch off with `AUTOMATION_SECOND_OPINION=off`. |
 | **Mixed models flagged** | When Gemini's daily quota runs out mid-job and some candidates were judged by another model, those shortlisted are flagged "Judged by X (most of this job by Y)": different models grade on different scales. |
 | **Traceable runs** | Every job's plan carries an engine stamp (code version, models, widths, second-opinion chain), and the log ends screening with a timing line: wall time, median download / read / CPU wait / AI time, cache hits and which models judged. Per-candidate timings are in `job_candidates.metrics`. |
 
