@@ -46,7 +46,6 @@ export const LEGACY_DATETIME_COL = "Interview Date & Time";
 const roundCols = (r: string) => [
   DATE_COL,
   TIME_COL,
-  "Panel Email",
   CREATE_COL,
   "Meet Link",
   "Meeting Status",

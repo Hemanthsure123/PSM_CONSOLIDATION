@@ -103,6 +103,7 @@ async function copyForward(tabs: Map<string, Table>): Promise<number> {
   return n;
 }
 
+/** The candidate, plus anyone in a "Panel Email" column if the team adds one back. */
 function guestsOf(t: Table, r: number): Guest[] {
   const out: Guest[] = [{ email: emailKey(t, r), name: t.get(r, "Candidate Name") }];
   for (const e of t.get(r, "Panel Email").split(/[\s,;]+/).map((x) => x.trim().toLowerCase()).filter(isEmail)) if (!out.some((x) => x.email === e)) out.push({ email: e });

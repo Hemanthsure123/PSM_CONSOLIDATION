@@ -266,9 +266,9 @@ Server settings (Render → Environment):
 `INTERVIEW_ROUNDS_SHEET_ID` turns it on (the minute ticker, Render). In that sheet:
 
 - **Candidate Tracker New** → "Assessment Result" = Cleared copies the candidate to **Assessment Cleared**.
-- A row with name, email and "Interview Date & Time" gets a Calendar event on the team account (the candidate and
-  any "Panel Email" are guests; Google sends the invite) with a Meet open to anyone with the link and auto
-  recording + transcript on. A new time moves the same event.
+- A row with name, email and "Interview Time" (typed; "Interview Date" blank = today) gets, once "Create Meeting"
+  is ticked, a Calendar event on the team account (the candidate is the guest; Google sends the invite) with a
+  Meet open to anyone with the link and auto recording + transcript on. A new time moves the same event.
 - After the call, the transcript and recording links are written to the row, and the transcript becomes a
   scorecard PDF (the Interview RSA format: `src/lib/interview-rounds/scorecard`, a port of rsa.py) shared as
   anyone-with-the-link viewer, with the rating and verdict.
