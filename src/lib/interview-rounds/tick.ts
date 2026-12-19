@@ -7,6 +7,7 @@ import { evaluateTranscript, ModelsBusyError, transcriptWordCount } from "./scor
 import { render, reportTitle } from "./scorecard/render";
 import { SDE_MENTOR } from "./scorecard/tracks";
 import { transcriptOnly } from "./scorecard/transcript";
+import { sendRejections } from "./rejection";
 import { ensureSetup } from "./setup";
 import {
   COMPANY,
@@ -252,6 +253,13 @@ export async function interviewRoundsTick(now = new Date()): Promise<void> {
     if (!t) continue;
     const writes = [...(await roundTab(round, t, now)), ...(await lateRecordings(t, now))];
     await writeCells(writes);
+  }
+  // "Not cleared" in the assessment tracker: the approved rejection mail, once per candidate.
+  try {
+    const sent = await sendRejections(tabs.get(SOURCE.tab), now);
+    if (sent) console.log(`[interview-rounds] rejection mails sent: ${sent}`);
+  } catch (err) {
+    console.warn("[interview-rounds] rejection mails:", short(err));
   }
 }
 

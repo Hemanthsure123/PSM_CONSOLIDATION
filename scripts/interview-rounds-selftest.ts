@@ -12,6 +12,7 @@ import { check, type Evaluation } from "@/lib/interview-rounds/scorecard/check";
 import { cleanWords, repair } from "@/lib/interview-rounds/scorecard/evaluate";
 import { render } from "@/lib/interview-rounds/scorecard/render";
 import { SDE_MENTOR } from "@/lib/interview-rounds/scorecard/tracks";
+import { rejectionText, titleName } from "@/lib/interview-rounds/rejection";
 
 const now = new Date("2026-12-19T06:00:00Z"); // 11:30 IST
 const iso = (d: Date | null) => d?.toISOString() ?? null;
@@ -112,5 +113,15 @@ assert.equal(fixed.groups[0].items[0].rating, 8);
 assert.equal(fixed.concerns.length, 0);
 assert.equal(fixed.summary, "Asha was confident and Asha's answers were strong.");
 assert.equal(cleanWords("I asked her to explain.", "Asha"), "I asked Asha to explain.");
+
+// The rejection mail: names in normal capitals, the approved text.
+assert.equal(titleName("  ASHA   KIRAN "), "Asha Kiran");
+assert.equal(titleName("R.MEENA"), "R.Meena");
+assert.equal(titleName("p. ravi teja"), "P. Ravi Teja");
+const mail = rejectionText("ASHA KIRAN");
+assert.match(mail, /^Hi Asha Kiran,\n\nThank you for taking the NxtWave SDE Mentor assessment/);
+assert.match(mail, /unable to move you forward to the interview rounds this time\./);
+assert.match(mail, /Warm regards,\nNxtWave Hiring Team$/);
+assert.equal(rejectionText("").split("\n")[0], "Hi there,");
 
 console.log("interview-rounds selftest: ok");

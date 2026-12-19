@@ -269,6 +269,9 @@ Server settings (Render → Environment):
 - A row with name, email and "Interview Time" (typed, e.g. 3:30 PM; the interview is today) gets, once
   "Create Meeting" is ticked, a Calendar event on the team account (the candidate is the guest; Google sends the invite) with a
   Meet open to anyone with the link and auto recording + transcript on. A new time moves the same event.
+- "Not cleared" in the tracker's Assessment Result: the approved rejection mail goes out once from the team account
+  (`src/lib/interview-rounds/rejection.ts`); the "Rejection Mail" column added after the tracker's last column
+  records when. `INTERVIEW_REJECTION_MAIL=off` stops it.
 - As soon as Meet has the transcript (Meet is checked every 2 minutes, whatever the time), the transcript and
   recording links are written to the row; a transcript link pasted into the row works too. The transcript becomes a
   scorecard PDF (the Interview RSA format: `src/lib/interview-rounds/scorecard`, a port of rsa.py) shared as
