@@ -34,7 +34,7 @@ async function closeBrowserHard(browser: Browser): Promise<void> {
  * stays the same.
  */
 /** One launch → render → close attempt. Fresh browser each time. */
-async function renderOnce(html: string, singlePage: boolean): Promise<Buffer> {
+async function renderOnce(html: string, singlePage: boolean, cssPage = false): Promise<Buffer> {
   let browser: Browser | undefined;
   try {
     browser = await puppeteer.launch({
@@ -60,9 +60,9 @@ async function renderOnce(html: string, singlePage: boolean): Promise<Buffer> {
     await page.setContent(html, { waitUntil: "networkidle0", timeout: 60000 });
 
     const pdf = await page.pdf({
-      format: "A4",
       printBackground: true,
-      margin: { top: "0", bottom: "0", left: "0", right: "0" },
+      // The page's own @page rule (size, margins, footer boxes) when asked for, else A4 with no margins.
+      ...(cssPage ? { preferCSSPageSize: true } : { format: "A4" as const, margin: { top: "0", bottom: "0", left: "0", right: "0" } }),
       // Hard guarantee a single page — never spill to page 2 — unless the
       // caller is rendering a genuinely multi-page document.
       ...(singlePage ? { pageRanges: "1" } : {}),
@@ -94,14 +94,14 @@ export async function htmlToPdf(
    * page 1 so they can never spill. Multi-page documents (the projects
    * consolidation) must pass `false` or they would be silently truncated.
    */
-  options: { singlePage?: boolean } = {},
+  options: { singlePage?: boolean; cssPage?: boolean } = {},
 ): Promise<Buffer> {
-  const { singlePage = true } = options;
+  const { singlePage = true, cssPage = false } = options;
   const attempts = 3;
   let lastErr: unknown;
   for (let i = 1; i <= attempts; i++) {
     try {
-      return await renderOnce(html, singlePage);
+      return await renderOnce(html, singlePage, cssPage);
     } catch (err) {
       lastErr = err;
       console.warn(`[pdf] render attempt ${i}/${attempts} failed:`, err instanceof Error ? err.message : err);

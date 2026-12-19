@@ -1,0 +1,247 @@
+import "server-only";
+import type { sheets_v4 } from "googleapis";
+import { getSheetsWriter } from "@/lib/sheets";
+
+/**
+ * The interview-rounds sheet (INTERVIEW_ROUNDS_SHEET_ID): the assessment tracker the team already
+ * fills, and three tabs this feature owns —
+ *   "Assessment Cleared" → TR-1 interviews, "TR-1 Cleared" → TR-2 interviews, "TR-2 Cleared" → final list.
+ * Everything is read and written by header name (columns can be moved); the automation's own state
+ * lives in hidden columns at the end, so nothing needs a database.
+ */
+
+export const sheetId = () => process.env.INTERVIEW_ROUNDS_SHEET_ID?.trim() || "";
+export const COMPANY = "NxtWave";
+export const ROLE = "SDE Mentor";
+export const durationMin = () => Math.min(180, Math.max(15, Number(process.env.INTERVIEW_ROUNDS_DURATION_MIN) || 45));
+
+export const SOURCE = {
+  tab: process.env.INTERVIEW_ROUNDS_SOURCE_TAB?.trim() || "Candidate Tracker New",
+  name: "Candidate Name",
+  mobile: "Mobile Number",
+  email: "Email ID",
+  resume: "Resume Link",
+  result: "Assessment Result",
+};
+
+const START = ["Candidate Name", "Mobile Number", "Email ID", "Resume Link"];
+export const HIDDEN = ["Event ID", "Scheduled For", "Guests", "Attempts", "Next Try", "Note"];
+
+export interface RoundTab {
+  tab: string;
+  round: "TR-1" | "TR-2";
+  /** The tab a "Cleared" row is copied to. */
+  next: string;
+  headers: string[];
+  /** Extra columns copied to the next tab (besides the first four). */
+  carry: string[];
+}
+
+const roundCols = (r: string) => [
+  "Interview Date & Time",
+  "Panel Email",
+  "Meet Link",
+  "Meeting Status",
+  "Recording",
+  "Transcript",
+  `${r} Scorecard`,
+  `${r} Rating (/10)`,
+  `${r} Verdict`,
+  `${r} Result`,
+  "Remarks",
+];
+
+export const ROUNDS: RoundTab[] = [
+  { tab: "Assessment Cleared", round: "TR-1", next: "TR-1 Cleared", headers: [...START, ...roundCols("TR-1"), ...HIDDEN], carry: ["TR-1 Scorecard", "TR-1 Rating (/10)"] },
+  {
+    tab: "TR-1 Cleared",
+    round: "TR-2",
+    next: "TR-2 Cleared",
+    headers: [...START, "TR-1 Scorecard", "TR-1 Rating (/10)", ...roundCols("TR-2"), ...HIDDEN],
+    carry: ["TR-1 Scorecard", "TR-1 Rating (/10)", "TR-2 Scorecard", "TR-2 Rating (/10)"],
+  },
+];
+export const FINAL = { tab: "TR-2 Cleared", headers: [...START, "TR-1 Scorecard", "TR-1 Rating (/10)", "TR-2 Scorecard", "TR-2 Rating (/10)", "Remarks"] };
+
+export const RESULT_OPTIONS = ["Cleared", "Not cleared", "Hold"];
+export const ASSESSMENT_OPTIONS = ["Cleared", "Not cleared", "Absent"];
+/** "Cleared" as the team may type it. */
+export const isCleared = (v: string) => /^(cleared|clear|qualified|pass(ed)?|select(ed)?|yes)$/i.test(v.trim());
+
+export const ST = {
+  needTime: "Add the interview date & time",
+  badEmail: "Email ID missing or not valid",
+  badTime: "Date & time not understood (e.g. 19 Dec 2026 3:00 PM)",
+  past: "That time has passed: enter a new time",
+  scheduled: "Scheduled · recording + transcript on",
+  scheduledManual: "Scheduled · start recording + transcript in Meet",
+  live: "Interview in progress",
+  waiting: "Interview done · waiting for the transcript",
+  making: "Making the report",
+  queued: "Report queued · AI busy, retrying",
+  ready: "Report ready",
+  noShow: "No one joined the meeting",
+  short: "Transcript too short for a report",
+  noTranscript: "No transcript (transcription was off)",
+} as const;
+
+export class Table {
+  readonly cols: Map<string, number>;
+  constructor(
+    readonly tab: string,
+    readonly header: string[],
+    readonly rows: unknown[][],
+  ) {
+    this.cols = new Map(header.map((h, i) => [String(h ?? "").trim().toLowerCase(), i] as const).filter(([h]) => h));
+  }
+  col(name: string): number {
+    return this.cols.get(name.trim().toLowerCase()) ?? -1;
+  }
+  raw(r: number, name: string): unknown {
+    const c = this.col(name);
+    return c < 0 ? undefined : this.rows[r]?.[c];
+  }
+  get(r: number, name: string): string {
+    const v = this.raw(r, name);
+    return v === undefined || v === null ? "" : String(v).trim();
+  }
+  /** Sheet row number (1-based, header = 1) of data row r. */
+  rowNo(r: number): number {
+    return r + 2;
+  }
+}
+
+export function colLetter(i: number): string {
+  let s = "";
+  let n = i + 1;
+  while (n > 0) {
+    const m = (n - 1) % 26;
+    s = String.fromCharCode(65 + m) + s;
+    n = Math.floor((n - 1) / 26);
+  }
+  return s;
+}
+
+const q = (tab: string) => `'${tab.replace(/'/g, "''")}'`;
+const sheets = (): sheets_v4.Sheets => getSheetsWriter();
+
+/** The tabs, read in one call (unformatted values; dates as serial numbers). */
+export async function readTabs(tabs: string[]): Promise<Map<string, Table>> {
+  const res = await sheets().spreadsheets.values.batchGet({
+    spreadsheetId: sheetId(),
+    ranges: tabs.map((t) => `${q(t)}!A1:AZ`),
+    valueRenderOption: "UNFORMATTED_VALUE",
+    dateTimeRenderOption: "SERIAL_NUMBER",
+  });
+  const out = new Map<string, Table>();
+  (res.data.valueRanges ?? []).forEach((vr, i) => {
+    const values = (vr.values ?? []) as unknown[][];
+    out.set(tabs[i], new Table(tabs[i], (values[0] ?? []).map((h) => String(h ?? "")), values.slice(1)));
+  });
+  return out;
+}
+
+export interface CellWrite {
+  table: Table;
+  row: number;
+  header: string;
+  value: string | number;
+}
+
+/** Writes cells by header name (RAW: a typed "=" never becomes a formula). Unknown headers are skipped. */
+export async function writeCells(writes: CellWrite[]): Promise<void> {
+  const data = writes
+    .filter((w) => w.table.col(w.header) >= 0)
+    .map((w) => ({ range: `${q(w.table.tab)}!${colLetter(w.table.col(w.header))}${w.table.rowNo(w.row)}`, values: [[w.value]] }));
+  if (!data.length) return;
+  await sheets().spreadsheets.values.batchUpdate({ spreadsheetId: sheetId(), requestBody: { valueInputOption: "RAW", data } });
+}
+
+/** Appends rows given as {header: value}, in the tab's own column order. */
+export async function appendRows(table: Table, rows: Record<string, string | number>[]): Promise<void> {
+  if (!rows.length) return;
+  const width = table.header.length;
+  const values = rows.map((r) => {
+    const line: (string | number)[] = new Array(width).fill("");
+    for (const [h, v] of Object.entries(r)) {
+      const c = table.col(h);
+      if (c >= 0) line[c] = v;
+    }
+    return line;
+  });
+  await sheets().spreadsheets.values.append({
+    spreadsheetId: sheetId(),
+    range: `${q(table.tab)}!A1`,
+    valueInputOption: "RAW",
+    insertDataOption: "INSERT_ROWS",
+    requestBody: { values },
+  });
+}
+
+// ---------- dates ----------
+
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+const IST_MS = 330 * 60_000;
+
+/** Wall-clock IST parts → the instant. */
+export const istInstant = (y: number, m: number, d: number, hh: number, mm: number) => new Date(Date.UTC(y, m - 1, d, hh, mm) - IST_MS);
+
+/**
+ * "Interview Date & Time" as the team enters it: a date-time cell (serial number, IST), or text such
+ * as "19 Dec 2026 3:00 PM", "19/12/2026 15:00", "2026-12-19 15:00", "19 Dec 3pm" (this year).
+ */
+export function parseInterviewTime(v: unknown, now = new Date()): Date | null {
+  if (typeof v === "number" && Number.isFinite(v)) {
+    if (v < 40_000 || v > 80_000 || v === Math.floor(v)) return null; // a date with no time
+    const wall = Math.round((v - 25_569) * 86_400_000 / 60_000) * 60_000;
+    return new Date(wall - IST_MS);
+  }
+  const s = String(v ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+  if (!s) return null;
+  const t = s.match(/(\d{1,2})(?:[:.](\d{2}))\s*(am|pm)?|(\d{1,2})\s*(am|pm)/);
+  if (!t) return null;
+  let hh = Number(t[1] ?? t[4]);
+  const mm = Number(t[2] ?? 0);
+  const ap = t[3] ?? t[5];
+  if (ap === "pm" && hh < 12) hh += 12;
+  if (ap === "am" && hh === 12) hh = 0;
+  if (hh > 23 || mm > 59) return null;
+  const rest = (s.slice(0, t.index) + " " + s.slice((t.index ?? 0) + t[0].length)).replace(/[,@]|\bat\b/g, " ").trim();
+  const year = Number(new Date(now.getTime() + IST_MS).toISOString().slice(0, 4));
+  let y = year;
+  let m = 0;
+  let d = 0;
+  let mt: RegExpMatchArray | null;
+  if ((mt = rest.match(/(\d{4})-(\d{1,2})-(\d{1,2})/))) [y, m, d] = [Number(mt[1]), Number(mt[2]), Number(mt[3])];
+  else if ((mt = rest.match(/(\d{1,2})[/.-](\d{1,2})(?:[/.-](\d{2,4}))?/))) {
+    d = Number(mt[1]);
+    m = Number(mt[2]);
+    if (mt[3]) y = Number(mt[3].length === 2 ? `20${mt[3]}` : mt[3]);
+  } else if ((mt = rest.match(/(\d{1,2})(?:st|nd|rd|th)?[ -]?([a-z]{3})[a-z]*(?:[ -]?(\d{4}))?/))) {
+    d = Number(mt[1]);
+    m = MONTHS.indexOf(mt[2]) + 1;
+    if (mt[3]) y = Number(mt[3]);
+  } else if ((mt = rest.match(/([a-z]{3})[a-z]* (\d{1,2})(?:st|nd|rd|th)?(?: (\d{4}))?/))) {
+    m = MONTHS.indexOf(mt[1]) + 1;
+    d = Number(mt[2]);
+    if (mt[3]) y = Number(mt[3]);
+  } else if (/\btoday\b/.test(rest) || !rest) {
+    const today = new Date(now.getTime() + IST_MS);
+    [y, m, d] = [today.getUTCFullYear(), today.getUTCMonth() + 1, today.getUTCDate()];
+  } else if (/\btomorrow\b/.test(rest)) {
+    const tmr = new Date(now.getTime() + IST_MS + 86_400_000);
+    [y, m, d] = [tmr.getUTCFullYear(), tmr.getUTCMonth() + 1, tmr.getUTCDate()];
+  }
+  if (!(m >= 1 && m <= 12 && d >= 1 && d <= 31 && y >= 2020 && y <= 2100)) return null;
+  return istInstant(y, m, d, hh, mm);
+}
+
+/** "19 Dec 2026" in IST. */
+export function istDate(at: Date): string {
+  const t = new Date(at.getTime() + IST_MS);
+  return `${t.getUTCDate()} ${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][t.getUTCMonth()]} ${t.getUTCFullYear()}`;
+}
+
+export function sheetsClient(): sheets_v4.Sheets {
+  return sheets();
+}

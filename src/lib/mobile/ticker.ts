@@ -13,6 +13,7 @@ import { resumeRecordings } from "@/lib/team/recordings";
 import { syncRecordingRequests } from "@/lib/team/recording-requests";
 import { hubspotApplicationsTick } from "@/lib/hubspot/applications";
 import { suggestionsTick } from "@/lib/mobile/pool/suggestions";
+import { interviewReportsTick, interviewRoundsTick } from "@/lib/interview-rounds/tick";
 
 /**
  * Once a minute: new Mentor assignments, reminders, escalations and job news become pushes (1.11.0:
@@ -67,6 +68,11 @@ async function tickOnce(): Promise<TickResult> {
   beside("prep-work", prepWorkTick, "[mobile] prep documents, meetings and calls tick failed:");
   // Free plan: 01:00–06:30 IST, resumes read ahead into the cache while nothing else runs (never throws).
   beside("preread", () => prereadTick(), "[preread] tick failed:");
+  // Interview rounds (INTERVIEW_ROUNDS_SHEET_ID): meetings from the sheet, then scorecards from Meet transcripts.
+  if (process.env.INTERVIEW_ROUNDS_SHEET_ID) {
+    beside("interview-rounds", () => interviewRoundsTick(), "[interview-rounds] tick failed:");
+    beside("interview-reports", () => interviewReportsTick(), "[interview-reports] tick failed:");
+  }
   const [tasks, preps, pool, shares, academy] = await Promise.allSettled([
     syncAssignments(),
     syncPrepNotifications(),

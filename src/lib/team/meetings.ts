@@ -133,7 +133,7 @@ function emailText(r: MeetingRow): string {
   return body;
 }
 
-async function meetFetch<T>(auth: Auth.OAuth2Client, path: string, init: RequestInit = {}): Promise<T> {
+export async function meetFetch<T>(auth: Auth.OAuth2Client, path: string, init: RequestInit = {}): Promise<T> {
   const { token } = await auth.getAccessToken();
   const res = await fetch(`${MEET}/${path}`, {
     ...init,
@@ -144,8 +144,17 @@ async function meetFetch<T>(auth: Auth.OAuth2Client, path: string, init: Request
   return (await res.json()) as T;
 }
 
-/** Turns on Meet's own recording + transcript for the space (the organiser is the team account). */
-async function enableArtifacts(auth: Auth.OAuth2Client, meetCode: string, record: boolean): Promise<{ space: string | null; on: boolean; warning: string | null }> {
+/**
+ * Turns on Meet's own recording + transcript for the space (the organiser is the team account).
+ * `open`: anyone with the link joins without knocking (the interview rounds); if Meet refuses that,
+ * recording + transcript are still switched on.
+ */
+export async function enableArtifacts(
+  auth: Auth.OAuth2Client,
+  meetCode: string,
+  record: boolean,
+  opts: { open?: boolean } = {},
+): Promise<{ space: string | null; on: boolean; open?: boolean; warning: string | null }> {
   let space: string | null = null;
   try {
     space = (await meetFetch<{ name: string }>(auth, `spaces/${encodeURIComponent(meetCode)}`)).name ?? null;
@@ -157,18 +166,28 @@ async function enableArtifacts(auth: Auth.OAuth2Client, meetCode: string, record
       autoTranscribe && "config.artifactConfig.transcriptionConfig.autoTranscriptionGeneration",
     ].filter(Boolean);
     if (!mask.length) return { space, on: false, warning: null };
+    const artifactConfig = {
+      ...(autoRecord ? { recordingConfig: { autoRecordingGeneration: "ON" } } : {}),
+      ...(autoTranscribe ? { transcriptionConfig: { autoTranscriptionGeneration: "ON" } } : {}),
+    };
+    if (opts.open) {
+      const opened = await meetFetch(auth, `${space}?updateMask=${[...mask, "config.accessType"].join(",")}`, {
+        method: "PATCH",
+        body: JSON.stringify({ config: { accessType: "OPEN", artifactConfig } }),
+      }).then(
+        () => true,
+        (err) => {
+          console.warn("[meetings] open access not set:", err instanceof Error ? err.message.slice(0, 200) : err);
+          return false;
+        },
+      );
+      if (opened) return { space, on: true, open: true, warning: null };
+    }
     await meetFetch(auth, `${space}?updateMask=${mask.join(",")}`, {
       method: "PATCH",
-      body: JSON.stringify({
-        config: {
-          artifactConfig: {
-            ...(autoRecord ? { recordingConfig: { autoRecordingGeneration: "ON" } } : {}),
-            ...(autoTranscribe ? { transcriptionConfig: { autoTranscriptionGeneration: "ON" } } : {}),
-          },
-        },
-      }),
+      body: JSON.stringify({ config: { artifactConfig } }),
     });
-    return { space, on: true, warning: null };
+    return { space, on: true, open: false, warning: null };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.warn("[meetings] auto-record not set:", msg.slice(0, 240));

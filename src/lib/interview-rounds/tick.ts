@@ -1,0 +1,308 @@
+import "server-only";
+import { isEmail } from "@/lib/team/contacts";
+import { readGoogleDocText, shareViewOnly, subFolder, uploadFile } from "@/lib/team/drive";
+import { htmlToPdf } from "@/lib/pdf";
+import { createInterview, docUrl, fileUrl, type Guest, idFromUrl, meetCodeOf, meetState, moveInterview, setGuests } from "./meet";
+import { evaluateTranscript, ModelsBusyError, transcriptWordCount } from "./scorecard/evaluate";
+import { render, reportTitle } from "./scorecard/render";
+import { SDE_MENTOR } from "./scorecard/tracks";
+import { transcriptOnly } from "./scorecard/transcript";
+import { ensureSetup } from "./setup";
+import {
+  COMPANY,
+  type CellWrite,
+  durationMin,
+  FINAL,
+  isCleared,
+  istDate,
+  parseInterviewTime,
+  readTabs,
+  ROLE,
+  ROUNDS,
+  type RoundTab,
+  SOURCE,
+  ST,
+  sheetId,
+  type Table,
+  appendRows,
+  writeCells,
+} from "./sheet";
+
+/**
+ * The interview rounds, once a minute (mobile ticker, Render):
+ *  1. "Cleared" rows move forward: assessment tracker → Assessment Cleared → TR-1 Cleared → TR-2 Cleared;
+ *  2. a row with a name, an email and an interview time gets its Calendar event + open Meet (auto
+ *     recording + transcript); a changed time moves the event, changed emails update the guests;
+ *  3. after the call, Meet's transcript (and recording) links are written to the row;
+ * and, beside it, the reports: the transcript becomes a scorecard PDF (anyone with the link can view),
+ * written back to the row. Every failure is retried later; the row says what is happening.
+ */
+
+const g = globalThis as unknown as { __irSetupAt?: number; __irChecked?: Map<string, number> };
+const checked = (g.__irChecked ??= new Map());
+const short = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 180);
+const BACKOFF_MIN = [2, 5, 10, 30];
+const PRE = new Set<string>([ST.scheduled, ST.scheduledManual, ST.live, ST.waiting, ST.needTime, ST.past, ST.badTime, ""]);
+const REPORT_DUE = new Set<string>([ST.making, ST.queued]);
+
+const emailKey = (t: Table, r: number, h = "Email ID") => t.get(r, h).toLowerCase();
+const mobileKey = (t: Table, r: number, h = "Mobile Number") => t.get(r, h).replace(/\D/g, "").slice(-10);
+
+function hasCandidate(t: Table, email: string, mobile: string): boolean {
+  for (let r = 0; r < t.rows.length; r++) {
+    if (email && emailKey(t, r) === email) return true;
+    if (!email && mobile && mobileKey(t, r) === mobile) return true;
+  }
+  return false;
+}
+
+/** 1. Rows marked Cleared are copied to the next tab (once per candidate). */
+async function copyForward(tabs: Map<string, Table>): Promise<number> {
+  let n = 0;
+  const move = async (from: Table, result: string, to: Table, cols: Record<string, string>) => {
+    const rows: Record<string, string | number>[] = [];
+    for (let r = 0; r < from.rows.length; r++) {
+      if (!isCleared(from.get(r, result))) continue;
+      const name = from.get(r, cols["Candidate Name"]);
+      const email = from.get(r, cols["Email ID"]).toLowerCase();
+      const mobile = from.get(r, cols["Mobile Number"]).replace(/\D/g, "").slice(-10);
+      if (!name || (!email && !mobile)) continue;
+      if (hasCandidate(to, email, mobile) || rows.some((x) => (email && String(x["Email ID"]).toLowerCase() === email) || (!email && String(x["Mobile Number"]).replace(/\D/g, "").slice(-10) === mobile))) continue;
+      const line: Record<string, string | number> = {};
+      for (const [toH, fromH] of Object.entries(cols)) line[toH] = from.get(r, fromH);
+      rows.push(line);
+    }
+    if (rows.length) {
+      await appendRows(to, rows);
+      n += rows.length;
+    }
+  };
+  const src = tabs.get(SOURCE.tab);
+  const first = tabs.get(ROUNDS[0].tab);
+  if (src && first && src.col(SOURCE.result) >= 0) {
+    await move(src, SOURCE.result, first, {
+      "Candidate Name": SOURCE.name,
+      "Mobile Number": SOURCE.mobile,
+      "Email ID": SOURCE.email,
+      "Resume Link": SOURCE.resume,
+    });
+  }
+  for (const round of ROUNDS) {
+    const from = tabs.get(round.tab);
+    const to = tabs.get(round.next);
+    if (!from || !to) continue;
+    const cols: Record<string, string> = { "Candidate Name": "Candidate Name", "Mobile Number": "Mobile Number", "Email ID": "Email ID", "Resume Link": "Resume Link" };
+    for (const c of round.carry) cols[c] = c;
+    await move(from, `${round.round} Result`, to, cols);
+  }
+  return n;
+}
+
+function guestsOf(t: Table, r: number): Guest[] {
+  const out: Guest[] = [{ email: emailKey(t, r), name: t.get(r, "Candidate Name") }];
+  for (const e of t.get(r, "Panel Email").split(/[\s,;]+/).map((x) => x.trim().toLowerCase()).filter(isEmail)) if (!out.some((x) => x.email === e)) out.push({ email: e });
+  return out;
+}
+const guestKey = (gs: Guest[]) => gs.map((x) => x.email).sort().join(",");
+
+/** 2 + 3. One round tab: schedule, move, and pick up finished calls. */
+async function roundTab(round: RoundTab, t: Table, now: Date): Promise<CellWrite[]> {
+  const w: CellWrite[] = [];
+  const set = (r: number, header: string, value: string | number) => {
+    if (t.get(r, header) !== String(value)) w.push({ table: t, row: r, header, value });
+  };
+  for (let r = 0; r < t.rows.length; r++) {
+    const name = t.get(r, "Candidate Name");
+    if (!name) continue;
+    const status = t.get(r, "Meeting Status");
+    const eventId = t.get(r, "Event ID");
+    const email = emailKey(t, r);
+    const when = parseInterviewTime(t.raw(r, "Interview Date & Time"), now);
+    const rawTime = t.get(r, "Interview Date & Time");
+    try {
+      if (!eventId) {
+        if (!isEmail(email)) set(r, "Meeting Status", ST.badEmail);
+        else if (!rawTime) set(r, "Meeting Status", ST.needTime);
+        else if (!when) set(r, "Meeting Status", ST.badTime);
+        else if (when.getTime() < now.getTime() - 3 * 3600_000) set(r, "Meeting Status", ST.past);
+        else {
+          const guests = guestsOf(t, r);
+          const created = await createInterview({
+            seed: `${sheetId()}|${round.tab}|${email}`,
+            title: `${COMPANY} || ${ROLE} || ${round.round} || ${name}`,
+            description: `${COMPANY} · ${ROLE} · Technical Round ${round.round.slice(-1)}\nCandidate: ${name}\n\nPlease join from a laptop with your camera on. This interview is recorded and transcribed.`,
+            start: when,
+            end: new Date(when.getTime() + durationMin() * 60_000),
+            guests,
+          });
+          // Written at once: the event exists, so this row must never make a second one.
+          await writeCells([
+            { table: t, row: r, header: "Event ID", value: created.eventId },
+            { table: t, row: r, header: "Meet Link", value: created.meetUrl },
+            { table: t, row: r, header: "Meeting Status", value: created.recordingOn ? ST.scheduled : ST.scheduledManual },
+            { table: t, row: r, header: "Scheduled For", value: when.toISOString() },
+            { table: t, row: r, header: "Guests", value: guestKey(guests) },
+            { table: t, row: r, header: "Note", value: created.open ? "" : "Meet is not open to all: admit guests from the Meet window" },
+          ]);
+        }
+        continue;
+      }
+      if (!PRE.has(status)) continue; // the call is over: the report side owns the row now
+      const scheduledFor = new Date(t.get(r, "Scheduled For"));
+      // A new time before the call: move the event (same Meet link).
+      if (when && Number.isFinite(scheduledFor.getTime()) && Math.abs(when.getTime() - scheduledFor.getTime()) >= 60_000 && when.getTime() > now.getTime() - 3600_000 && status !== ST.live && status !== ST.waiting) {
+        await moveInterview(eventId, when, new Date(when.getTime() + durationMin() * 60_000));
+        set(r, "Scheduled For", when.toISOString());
+        set(r, "Meeting Status", ST.scheduled);
+        continue;
+      }
+      const guests = guestsOf(t, r);
+      if (isEmail(email) && guestKey(guests) !== t.get(r, "Guests")) {
+        await setGuests(eventId, guests);
+        set(r, "Guests", guestKey(guests));
+      }
+      // After the start: look at Meet every 3 minutes.
+      const start = Number.isFinite(scheduledFor.getTime()) ? scheduledFor : when;
+      if (!start || now.getTime() < start.getTime() + 5 * 60_000) continue;
+      const last = checked.get(eventId) ?? 0;
+      if (now.getTime() - last < 3 * 60_000) continue;
+      checked.set(eventId, now.getTime());
+      const code = meetCodeOf(t.get(r, "Meet Link"));
+      if (!code) continue;
+      const m = await meetState(code);
+      const end = start.getTime() + durationMin() * 60_000;
+      if (m.kind === "none") {
+        if (now.getTime() > end + 6 * 3600_000) set(r, "Meeting Status", ST.noShow);
+      } else if (m.kind === "live") set(r, "Meeting Status", ST.live);
+      else if (m.kind === "pending") set(r, "Meeting Status", ST.waiting);
+      else if (m.kind === "no_transcript") {
+        if (now.getTime() - m.endedAt.getTime() > 45 * 60_000) {
+          for (const f of m.recordingFiles) await shareViewOnly(f).catch(() => undefined);
+          if (m.recordingFiles.length) set(r, "Recording", m.recordingFiles.map(fileUrl).join("\n"));
+          set(r, "Meeting Status", ST.noTranscript);
+        } else set(r, "Meeting Status", ST.waiting);
+      } else {
+        // The transcript is ready: the report is made from it now (the recording link follows when Google finishes it).
+        for (const d of m.transcriptDocs) await shareViewOnly(d).catch(() => undefined);
+        for (const f of m.recordingFiles) await shareViewOnly(f).catch(() => undefined);
+        set(r, "Transcript", m.transcriptDocs.map(docUrl).join("\n"));
+        if (m.recordingFiles.length) set(r, "Recording", m.recordingFiles.map(fileUrl).join("\n"));
+        set(r, "Attempts", 0);
+        set(r, "Next Try", now.toISOString());
+        set(r, "Note", `Interview ${istDate(m.startedAt)}`);
+        set(r, "Meeting Status", ST.making);
+      }
+    } catch (err) {
+      console.warn(`[interview-rounds] ${round.tab} row ${t.rowNo(r)}:`, short(err));
+      set(r, "Note", `Will retry: ${short(err)}`);
+    }
+  }
+  return w;
+}
+
+/** Recording links that Google finished after the report started (rows already past the call). */
+async function lateRecordings(t: Table, now: Date): Promise<CellWrite[]> {
+  const w: CellWrite[] = [];
+  for (let r = 0; r < t.rows.length; r++) {
+    const status = t.get(r, "Meeting Status");
+    if (PRE.has(status) || t.get(r, "Recording") || !t.get(r, "Transcript")) continue;
+    const eventId = t.get(r, "Event ID");
+    const code = meetCodeOf(t.get(r, "Meet Link"));
+    if (!eventId || !code) continue;
+    const last = checked.get(`rec:${eventId}`) ?? 0;
+    if (now.getTime() - last < 5 * 60_000) continue;
+    checked.set(`rec:${eventId}`, now.getTime());
+    const m = await meetState(code).catch(() => null);
+    const files = m && (m.kind === "ready" || m.kind === "no_transcript") ? m.recordingFiles : [];
+    if (!files.length) continue;
+    for (const f of files) await shareViewOnly(f).catch(() => undefined);
+    w.push({ table: t, row: r, header: "Recording", value: files.map(fileUrl).join("\n") });
+  }
+  return w;
+}
+
+export async function interviewRoundsTick(now = new Date()): Promise<void> {
+  if (!sheetId()) return;
+  if (!g.__irSetupAt || now.getTime() - g.__irSetupAt > 6 * 3600_000) {
+    await ensureSetup();
+    g.__irSetupAt = now.getTime();
+  }
+  let tabs = await readTabs([SOURCE.tab, ...ROUNDS.map((r) => r.tab), FINAL.tab]);
+  if (await copyForward(tabs)) tabs = await readTabs([SOURCE.tab, ...ROUNDS.map((r) => r.tab), FINAL.tab]);
+  for (const round of ROUNDS) {
+    const t = tabs.get(round.tab);
+    if (!t) continue;
+    const writes = [...(await roundTab(round, t, now)), ...(await lateRecordings(t, now))];
+    await writeCells(writes);
+  }
+}
+
+/** The report for one row: transcript → scorecard → PDF on Drive (anyone with the link can view). */
+async function makeReport(round: RoundTab, t: Table, r: number): Promise<CellWrite[]> {
+  const set = (header: string, value: string | number): CellWrite => ({ table: t, row: r, header, value });
+  const docs = t.get(r, "Transcript").split(/\s+/).map(idFromUrl).filter((x): x is string => Boolean(x));
+  let text = "";
+  for (const d of docs) text += `${await readGoogleDocText(d)}\n`;
+  const transcript = transcriptOnly(text) ?? text;
+  if (transcriptWordCount(transcript) < 150) return [set("Meeting Status", ST.short)];
+  const name = t.get(r, "Candidate Name");
+  const date = t.get(r, "Note").match(/^Interview (.+)$/)?.[1] ?? istDate(new Date(t.get(r, "Scheduled For") || Date.now()));
+  const recording = t.get(r, "Recording").split(/\s+/)[0] ?? "";
+  const res = await evaluateTranscript({
+    transcript,
+    candidate: name,
+    round: round.round,
+    date,
+    track: SDE_MENTOR,
+    links: { transcript: docs[0] ? docUrl(docs[0]) : "", recording },
+  });
+  const { html } = render(res.ev);
+  const pdf = await htmlToPdf(html, { singlePage: false, cssPage: true });
+  const folder = await subFolder(process.env.INTERVIEW_ROUNDS_DRIVE_FOLDER?.trim() || "Interview Round Scorecards");
+  const file = await uploadFile(`${reportTitle(res.ev)}.pdf`, "application/pdf", pdf, folder);
+  await shareViewOnly(file.id);
+  console.log(`[interview-reports] ${round.round} ${name}: ${res.ev.final} ${res.ev.verdict} (${res.model}${res.problems.length ? `, ${res.problems.length} checker notes` : ""})`);
+  return [
+    set(`${round.round} Scorecard`, `https://drive.google.com/file/d/${file.id}/view`),
+    set(`${round.round} Rating (/10)`, res.ev.final ?? 0),
+    set(`${round.round} Verdict`, res.ev.verdict ?? ""),
+    set("Meeting Status", ST.ready),
+    set("Note", `Interview ${date} · ${res.model}`.slice(0, 300)),
+  ];
+}
+
+/** Reports that are due, one at a time, for up to ~12 minutes per run. */
+export async function interviewReportsTick(now = new Date()): Promise<void> {
+  if (!sheetId()) return;
+  const started = Date.now();
+  for (const round of ROUNDS) {
+    const t = (await readTabs([round.tab])).get(round.tab);
+    if (!t) continue;
+    for (let r = 0; r < t.rows.length; r++) {
+      if (Date.now() - started > 12 * 60_000) return;
+      if (!REPORT_DUE.has(t.get(r, "Meeting Status")) || t.get(r, `${round.round} Scorecard`)) continue;
+      const nextTry = Date.parse(t.get(r, "Next Try"));
+      if (Number.isFinite(nextTry) && nextTry > now.getTime()) continue;
+      const eventId = t.get(r, "Event ID");
+      let writes: CellWrite[];
+      try {
+        writes = await makeReport(round, t, r);
+      } catch (err) {
+        const attempts = Number(t.get(r, "Attempts")) + 1 || 1;
+        const wait = BACKOFF_MIN[Math.min(attempts - 1, BACKOFF_MIN.length - 1)];
+        console.warn(`[interview-reports] ${round.round} row ${t.rowNo(r)} attempt ${attempts}:`, short(err));
+        writes = [
+          { table: t, row: r, header: "Attempts", value: attempts },
+          { table: t, row: r, header: "Next Try", value: new Date(Date.now() + wait * 60_000).toISOString() },
+          { table: t, row: r, header: "Meeting Status", value: ST.queued },
+          { table: t, row: r, header: "Note", value: `${err instanceof ModelsBusyError ? "AI busy" : "Will retry"}: ${short(err)}`.slice(0, 300) },
+        ];
+      }
+      // The row may have moved while the report was made: write to wherever its Event ID is now.
+      const fresh = (await readTabs([round.tab])).get(round.tab)!;
+      const at = eventId ? fresh.rows.findIndex((_, i) => fresh.get(i, "Event ID") === eventId) : r;
+      if (at < 0) continue;
+      await writeCells(writes.map((x) => ({ ...x, table: fresh, row: at })));
+    }
+  }
+}
