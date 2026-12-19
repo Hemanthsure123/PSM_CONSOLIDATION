@@ -272,6 +272,8 @@ Server settings (Render → Environment):
 - "Not cleared" in the tracker's Assessment Result: the approved rejection mail goes out once from the team account
   (`src/lib/interview-rounds/rejection.ts`); the "Rejection Mail" column added after the tracker's last column
   records when. `INTERVIEW_REJECTION_MAIL=off` stops it.
+- Assessment Cleared: the approved "cleared, TR-1 next" mail goes out once per candidate (not once TR-1 has
+  started or has a result); the "Cleared Mail" column records when (`cleared-mail.ts`, `INTERVIEW_CLEARED_MAIL=off` stops it).
 - As soon as Meet has the transcript (Meet is checked every 2 minutes, whatever the time), the transcript and
   recording links are written to the row; a transcript link pasted into the row works too. The transcript becomes a
   scorecard PDF (the Interview RSA format: `src/lib/interview-rounds/scorecard`, a port of rsa.py) shared as

@@ -7,6 +7,7 @@ import { evaluateTranscript, ModelsBusyError, transcriptWordCount } from "./scor
 import { render, reportTitle } from "./scorecard/render";
 import { SDE_MENTOR } from "./scorecard/tracks";
 import { transcriptOnly } from "./scorecard/transcript";
+import { sendClearedMails } from "./cleared-mail";
 import { sendRejections } from "./rejection";
 import { ensureSetup } from "./setup";
 import {
@@ -260,6 +261,13 @@ export async function interviewRoundsTick(now = new Date()): Promise<void> {
     if (sent) console.log(`[interview-rounds] rejection mails sent: ${sent}`);
   } catch (err) {
     console.warn("[interview-rounds] rejection mails:", short(err));
+  }
+  // Assessment Cleared: the approved "TR-1 is next" mail, once per candidate.
+  try {
+    const sent = await sendClearedMails(tabs.get(ROUNDS[0].tab), ROUNDS[0].round, now);
+    if (sent) console.log(`[interview-rounds] cleared mails sent: ${sent}`);
+  } catch (err) {
+    console.warn("[interview-rounds] cleared mails:", short(err));
   }
 }
 

@@ -51,7 +51,7 @@ export const PANEL_OPTIONS = ["Strong Hire", "Medium Hire", "Low Hire"];
 /** Who takes the interview (typed, for tracking only: not invited). */
 export const PANEL_NAME_COL = "Panel Name";
 
-const roundCols = (r: string, panel: string[] = [], named = false) => [
+const roundCols = (r: string, panel: string[] = [], named = false, after: string[] = []) => [
   TIME_COL,
   ...(named ? [PANEL_NAME_COL] : []),
   CREATE_COL,
@@ -65,10 +65,11 @@ const roundCols = (r: string, panel: string[] = [], named = false) => [
   ...panel,
   `${r} Result`,
   "Remarks",
+  ...after,
 ];
 
 export const ROUNDS: RoundTab[] = [
-  { tab: "Assessment Cleared", round: "TR-1", next: "TR-1 Cleared", headers: [...START, ...roundCols("TR-1", PANEL_COLS, true), ...HIDDEN], carry: ["TR-1 Scorecard", "TR-1 Rating (/10)"] },
+  { tab: "Assessment Cleared", round: "TR-1", next: "TR-1 Cleared", headers: [...START, ...roundCols("TR-1", PANEL_COLS, true, ["Cleared Mail"]), ...HIDDEN], carry: ["TR-1 Scorecard", "TR-1 Rating (/10)"] },
   {
     tab: "TR-1 Cleared",
     round: "TR-2",

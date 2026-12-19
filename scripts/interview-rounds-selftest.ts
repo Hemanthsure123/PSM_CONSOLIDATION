@@ -13,6 +13,7 @@ import { cleanWords, repair } from "@/lib/interview-rounds/scorecard/evaluate";
 import { render } from "@/lib/interview-rounds/scorecard/render";
 import { SDE_MENTOR } from "@/lib/interview-rounds/scorecard/tracks";
 import { rejectionText, titleName } from "@/lib/interview-rounds/rejection";
+import { clearedText } from "@/lib/interview-rounds/cleared-mail";
 
 const now = new Date("2026-12-19T06:00:00Z"); // 11:30 IST
 const iso = (d: Date | null) => d?.toISOString() ?? null;
@@ -123,5 +124,10 @@ assert.match(mail, /^Hi Asha Kiran,\n\nThank you for taking the NxtWave SDE Ment
 assert.match(mail, /unable to move you forward to the interview rounds this time\./);
 assert.match(mail, /Warm regards,\nNxtWave Hiring Team$/);
 assert.equal(rejectionText("").split("\n")[0], "Hi there,");
+
+const cleared = clearedText("RAVI teja");
+assert.match(cleared, /^Hi Ravi Teja,\n\nCongratulations! You have cleared the NxtWave SDE Mentor assessment\./);
+assert.match(cleared, /Technical Round 1 \(TR-1\)/);
+assert.match(cleared, /All the best!\n\nWarm regards,\nNxtWave Hiring Team$/);
 
 console.log("interview-rounds selftest: ok");
