@@ -322,7 +322,7 @@ async function makeReport(round: RoundTab, t: Table, r: number): Promise<CellWri
   const panel = t.get(r, PANEL_NAME_COL);
   if (panel) res.ev.interviewer = titleName(panel);
   const { html } = render(res.ev);
-  const pdf = await htmlToPdf(html, { singlePage: false, cssPage: true });
+  const pdf = await printPdf(html);
   const folder = await subFolder(process.env.INTERVIEW_ROUNDS_DRIVE_FOLDER?.trim() || "Interview Round Scorecards");
   const file = await uploadFile(`${reportTitle(res.ev)}.pdf`, "application/pdf", pdf, folder);
   await shareViewOnly(file.id);
@@ -343,31 +343,53 @@ export async function interviewReportsTick(now = new Date()): Promise<void> {
   for (const round of ROUNDS) {
     const t = (await readTabs([round.tab])).get(round.tab);
     if (!t) continue;
+    const due: number[] = [];
     for (let r = 0; r < t.rows.length; r++) {
-      if (Date.now() - started > 12 * 60_000) return;
       if (!REPORT_DUE.has(t.get(r, "Meeting Status")) || t.get(r, `${round.round} Scorecard`)) continue;
       const nextTry = Date.parse(t.get(r, "Next Try"));
       if (Number.isFinite(nextTry) && nextTry > now.getTime()) continue;
-      const eventId = t.get(r, "Event ID");
-      let writes: CellWrite[];
-      try {
-        writes = await makeReport(round, t, r);
-      } catch (err) {
-        const attempts = Number(t.get(r, "Attempts")) + 1 || 1;
-        const wait = BACKOFF_MIN[Math.min(attempts - 1, BACKOFF_MIN.length - 1)];
-        console.warn(`[interview-reports] ${round.round} row ${t.rowNo(r)} attempt ${attempts}:`, short(err));
-        writes = [
-          { table: t, row: r, header: "Attempts", value: attempts },
-          { table: t, row: r, header: "Next Try", value: new Date(Date.now() + wait * 60_000).toISOString() },
-          { table: t, row: r, header: "Meeting Status", value: ST.queued },
-          { table: t, row: r, header: "Note", value: `${err instanceof ModelsBusyError ? "AI busy" : "Will retry"}: ${short(err)}`.slice(0, 300) },
-        ];
-      }
-      // The row may have moved while the report was made: write to wherever its Event ID is now.
-      const fresh = (await readTabs([round.tab])).get(round.tab)!;
-      const at = eventId ? fresh.rows.findIndex((_, i) => fresh.get(i, "Event ID") === eventId) : r;
-      if (at < 0) continue;
-      await writeCells(writes.map((x) => ({ ...x, table: fresh, row: at })));
+      due.push(r);
     }
+    // Three reports at a time (the model calls wait on the network; the PDFs are printed one by one).
+    let next = 0;
+    const worker = async () => {
+      while (next < due.length && Date.now() - started < 12 * 60_000) {
+        const r = due[next++];
+        await reportRow(round, t, r);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(REPORTS_AT_ONCE, due.length) }, worker));
   }
+}
+
+const REPORTS_AT_ONCE = 3;
+let pdfQueue: Promise<unknown> = Promise.resolve();
+/** One Chromium print at a time (the free instance has little memory). */
+function printPdf(html: string): Promise<Buffer> {
+  const run = pdfQueue.then(() => htmlToPdf(html, { singlePage: false, cssPage: true }));
+  pdfQueue = run.catch(() => undefined);
+  return run;
+}
+
+async function reportRow(round: RoundTab, t: Table, r: number): Promise<void> {
+  const eventId = t.get(r, "Event ID");
+  let writes: CellWrite[];
+  try {
+    writes = await makeReport(round, t, r);
+  } catch (err) {
+    const attempts = Number(t.get(r, "Attempts")) + 1 || 1;
+    const wait = BACKOFF_MIN[Math.min(attempts - 1, BACKOFF_MIN.length - 1)];
+    console.warn(`[interview-reports] ${round.round} row ${t.rowNo(r)} attempt ${attempts}:`, short(err));
+    writes = [
+      { table: t, row: r, header: "Attempts", value: attempts },
+      { table: t, row: r, header: "Next Try", value: new Date(Date.now() + wait * 60_000).toISOString() },
+      { table: t, row: r, header: "Meeting Status", value: ST.queued },
+      { table: t, row: r, header: "Note", value: `${err instanceof ModelsBusyError ? "AI busy" : "Will retry"}: ${short(err)}`.slice(0, 300) },
+    ];
+  }
+  // The row may have moved while the report was made: write to wherever its Event ID is now.
+  const fresh = (await readTabs([round.tab])).get(round.tab)!;
+  const at = eventId ? fresh.rows.findIndex((_, i) => fresh.get(i, "Event ID") === eventId) : r;
+  if (at < 0) return;
+  await writeCells(writes.map((x) => ({ ...x, table: fresh, row: at })));
 }
