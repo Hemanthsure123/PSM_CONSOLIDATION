@@ -8,9 +8,10 @@ import { render, reportTitle } from "./scorecard/render";
 import { SDE_MENTOR } from "./scorecard/tracks";
 import { transcriptOnly } from "./scorecard/transcript";
 import { sendClearedMails } from "./cleared-mail";
-import { sendRejections } from "./rejection";
+import { sendRejections, titleName } from "./rejection";
 import { ensureSetup } from "./setup";
 import {
+  PANEL_NAME_COL,
   COMPANY,
   type CellWrite,
   durationMin,
@@ -317,6 +318,9 @@ async function makeReport(round: RoundTab, t: Table, r: number): Promise<CellWri
     track: SDE_MENTOR,
     links: { transcript: docs[0] ? docUrl(docs[0]) : "", recording },
   });
+  // The panel typed in the row names the interviewer (the transcript only knows the team account's label).
+  const panel = t.get(r, PANEL_NAME_COL);
+  if (panel) res.ev.interviewer = titleName(panel);
   const { html } = render(res.ev);
   const pdf = await htmlToPdf(html, { singlePage: false, cssPage: true });
   const folder = await subFolder(process.env.INTERVIEW_ROUNDS_DRIVE_FOLDER?.trim() || "Interview Round Scorecards");
