@@ -280,6 +280,6 @@ Server settings (Render → Environment):
   spaces made by Calendar); a transcript link pasted into the row works too. The transcript becomes a
   scorecard PDF (the Interview RSA format: `src/lib/interview-rounds/scorecard`, a port of rsa.py) shared as
   anyone-with-the-link viewer, with the rating and verdict.
-- "TR-1 Result" = Cleared copies the row to **TR-1 Cleared** (MR, the final round, same flow; its scorecard uses the
-  HOD Round headings); "MR Result" = Cleared to **MR Cleared**. Both round tabs have a Panel Name column (tracking only). "Meeting Status" says what is happening; the hidden columns hold the automation's state.
+- "TR-1 Result" = Cleared copies the row to **TR-1 Cleared** (MR, the final round, same flow and the same
+  scorecard sections); "MR Result" = Cleared to **MR Cleared**. Both round tabs have a Panel Name column (tracking only). "Meeting Status" says what is happening; the hidden columns hold the automation's state.
 - Models: Gemini → OpenAI → Mistral with key rotation; a busy row retries after 2, 5, 10, then every 30 minutes.

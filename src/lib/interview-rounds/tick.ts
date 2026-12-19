@@ -5,7 +5,7 @@ import { htmlToPdf } from "@/lib/pdf";
 import { createInterview, docUrl, eventArtifacts, fileUrl, type Guest, idFromUrl, meetCodeOf, meetState, moveInterview, setGuests } from "./meet";
 import { evaluateTranscript, ModelsBusyError, transcriptWordCount } from "./scorecard/evaluate";
 import { render, reportTitle } from "./scorecard/render";
-import { SDE_MENTOR, SDE_MENTOR_MR } from "./scorecard/tracks";
+import { SDE_MENTOR } from "./scorecard/tracks";
 import { transcriptOnly } from "./scorecard/transcript";
 import { sendClearedMails } from "./cleared-mail";
 import { sendRejections, titleName } from "./rejection";
@@ -315,7 +315,7 @@ async function makeReport(round: RoundTab, t: Table, r: number): Promise<CellWri
     candidate: name,
     round: round.round,
     date,
-    track: round.round === "MR" ? SDE_MENTOR_MR : SDE_MENTOR,
+    track: SDE_MENTOR,
     links: { transcript: docs[0] ? docUrl(docs[0]) : "", recording },
   });
   // The panel typed in the row names the interviewer (the transcript only knows the team account's label).

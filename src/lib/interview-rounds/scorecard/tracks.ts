@@ -12,8 +12,6 @@ export interface TrackSection {
 
 export interface Track {
   key: string;
-  /** What kind of interview the scorecard is for (default: a technical interview). */
-  kind?: string;
   company: string;
   role: string;
   sections: TrackSection[];
@@ -54,39 +52,7 @@ export const SDE_MENTOR: Track = {
   ],
 };
 
-/** The SDE Mentor final round (MR): built from the panel's own HOD Round sheet headings. */
-export const SDE_MENTOR_MR: Track = {
-  key: "nxtwave-sde-mentor-mr",
-  kind: "final-round (MR) interview",
-  company: "NxtWave",
-  role: "SDE Mentor",
-  sections: [
-    {
-      name: "Communication",
-      weight: 25,
-      about: "How clearly and simply the candidate speaks and explains; listening to the question and answering it. Usually judged across the whole call.",
-    },
-    {
-      name: "Alignment with the Role",
-      weight: 25,
-      about:
-        "Understanding of the SDE Mentor role (guiding students until they land development jobs, plus some internal development and automation work) and fit with its terms: work timings, working days, location, relocation, joining.",
-    },
-    {
-      name: "Intent",
-      weight: 20,
-      about: "Why the candidate wants this role, career goals, commitment to staying and growing in it.",
-    },
-    {
-      name: "Approach in Helping Students",
-      weight: 30,
-      about:
-        "How the candidate would teach, guide and support students: explaining a concept to a beginner, handling doubts or a struggling student, patience, keeping students on track to placement.",
-    },
-  ],
-};
-
-export const TRACKS: Record<string, Track> = { [SDE_MENTOR.key]: SDE_MENTOR, [SDE_MENTOR_MR.key]: SDE_MENTOR_MR };
+export const TRACKS: Record<string, Track> = { [SDE_MENTOR.key]: SDE_MENTOR };
 
 export function trackOf(key: string | undefined): Track {
   return (key && TRACKS[key]) || SDE_MENTOR;
