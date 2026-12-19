@@ -261,7 +261,7 @@ Server settings (Render → Environment):
 | Stays `PENDING` "Waiting for the app to wake up" | The app is starting or down. The 5-minute check retries. If it never moves, open `/api/health`, then check Render. |
 | `PROCESSING` "retrying after an error" | A passing problem, such as a rate limit or a Google hiccup. It continues on its own. |
 
-## Interview rounds (TR-1 / TR-2)
+## Interview rounds (TR-1 / MR)
 
 `INTERVIEW_ROUNDS_SHEET_ID` turns it on (the minute ticker, Render). In that sheet:
 
@@ -280,6 +280,6 @@ Server settings (Render → Environment):
   spaces made by Calendar); a transcript link pasted into the row works too. The transcript becomes a
   scorecard PDF (the Interview RSA format: `src/lib/interview-rounds/scorecard`, a port of rsa.py) shared as
   anyone-with-the-link viewer, with the rating and verdict.
-- "TR-1 Result" = Cleared copies the row to **TR-1 Cleared** (TR-2, same flow); "TR-2 Result" = Cleared to
-  **TR-2 Cleared**. "Meeting Status" says what is happening; the hidden columns hold the automation's state.
+- "TR-1 Result" = Cleared copies the row to **TR-1 Cleared** (MR, the final round, same flow; its scorecard uses the
+  HOD Round headings); "MR Result" = Cleared to **MR Cleared**. Both round tabs have a Panel Name column (tracking only). "Meeting Status" says what is happening; the hidden columns hold the automation's state.
 - Models: Gemini → OpenAI → Mistral with key rotation; a busy row retries after 2, 5, 10, then every 30 minutes.

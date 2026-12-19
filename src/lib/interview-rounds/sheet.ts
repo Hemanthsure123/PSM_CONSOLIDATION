@@ -5,7 +5,7 @@ import { getSheetsWriter } from "@/lib/sheets";
 /**
  * The interview-rounds sheet (INTERVIEW_ROUNDS_SHEET_ID): the assessment tracker the team already
  * fills, and three tabs this feature owns —
- *   "Assessment Cleared" → TR-1 interviews, "TR-1 Cleared" → TR-2 interviews, "TR-2 Cleared" → final list.
+ *   "Assessment Cleared" → TR-1 interviews, "TR-1 Cleared" → MR (final round) interviews, "MR Cleared" → final list.
  * Everything is read and written by header name (columns can be moved); the automation's own state
  * lives in hidden columns at the end, so nothing needs a database.
  */
@@ -29,7 +29,9 @@ export const HIDDEN = ["Event ID", "Scheduled For", "Guests", "Attempts", "Next 
 
 export interface RoundTab {
   tab: string;
-  round: "TR-1" | "TR-2";
+  round: "TR-1" | "MR";
+  /** How the calendar invite names the round. */
+  label: string;
   /** The tab a "Cleared" row is copied to. */
   next: string;
   headers: string[];
@@ -69,16 +71,25 @@ const roundCols = (r: string, panel: string[] = [], named = false, after: string
 ];
 
 export const ROUNDS: RoundTab[] = [
-  { tab: "Assessment Cleared", round: "TR-1", next: "TR-1 Cleared", headers: [...START, ...roundCols("TR-1", PANEL_COLS, true, ["Cleared Mail"]), ...HIDDEN], carry: ["TR-1 Scorecard", "TR-1 Rating (/10)"] },
+  { tab: "Assessment Cleared", round: "TR-1", label: "Technical Round 1", next: "TR-1 Cleared", headers: [...START, ...roundCols("TR-1", PANEL_COLS, true, ["Cleared Mail"]), ...HIDDEN], carry: ["TR-1 Scorecard", "TR-1 Rating (/10)"] },
   {
     tab: "TR-1 Cleared",
-    round: "TR-2",
-    next: "TR-2 Cleared",
-    headers: [...START, "TR-1 Scorecard", "TR-1 Rating (/10)", ...roundCols("TR-2"), ...HIDDEN],
-    carry: ["TR-1 Scorecard", "TR-1 Rating (/10)", "TR-2 Scorecard", "TR-2 Rating (/10)"],
+    round: "MR",
+    label: "Final Round (MR)",
+    next: "MR Cleared",
+    headers: [...START, "TR-1 Scorecard", "TR-1 Rating (/10)", ...roundCols("MR", [], true), ...HIDDEN],
+    carry: ["TR-1 Scorecard", "TR-1 Rating (/10)", "MR Scorecard", "MR Rating (/10)"],
   },
 ];
-export const FINAL = { tab: "TR-2 Cleared", headers: [...START, "TR-1 Scorecard", "TR-1 Rating (/10)", "TR-2 Scorecard", "TR-2 Rating (/10)", "Remarks"] };
+export const FINAL = { tab: "MR Cleared", headers: [...START, "TR-1 Scorecard", "TR-1 Rating (/10)", "MR Scorecard", "MR Rating (/10)", "Remarks"] };
+/** The second round was first called TR-2: setup renames the old tab and headers in place (data kept). */
+export const RENAMED_TABS: Record<string, string> = { "TR-2 Cleared": "MR Cleared" };
+export const RENAMED_HEADERS: Record<string, string> = {
+  "TR-2 Scorecard": "MR Scorecard",
+  "TR-2 Rating (/10)": "MR Rating (/10)",
+  "TR-2 Verdict": "MR Verdict",
+  "TR-2 Result": "MR Result",
+};
 
 export const RESULT_OPTIONS = ["Cleared", "Not cleared", "Hold"];
 /** The Interview Time dropdown: 8:00 AM to 9:00 PM, every 15 minutes. */

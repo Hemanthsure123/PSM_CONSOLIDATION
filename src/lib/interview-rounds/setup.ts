@@ -9,6 +9,8 @@ import {
   PANEL_COLS,
   PANEL_NAME_COL,
   PANEL_OPTIONS,
+  RENAMED_HEADERS,
+  RENAMED_TABS,
   RESULT_OPTIONS,
   ROUNDS,
   SOURCE,
@@ -117,6 +119,20 @@ export async function ensureSetup(): Promise<SetupResult> {
   const out: SetupResult = { created: [], addedHeaders: [], assessmentDropdown: false };
   const defs = [...ROUNDS.map((r) => ({ tab: r.tab, headers: r.headers, round: r.round as string | null })), { tab: FINAL.tab, headers: FINAL.headers, round: null }];
 
+  // 0. Renamed tabs keep their rows: the old tab takes the new name.
+  const retitle = Object.entries(RENAMED_TABS).filter(([from, to]) => byTitle.has(from) && !byTitle.has(to));
+  if (retitle.length) {
+    await api.spreadsheets.batchUpdate({
+      spreadsheetId: id,
+      requestBody: { requests: retitle.map(([from, to]) => ({ updateSheetProperties: { properties: { sheetId: byTitle.get(from)!.sheetId!, title: to }, fields: "title" } })) },
+    });
+    for (const [from, to] of retitle) {
+      byTitle.set(to, { ...byTitle.get(from)!, title: to });
+      byTitle.delete(from);
+      out.addedHeaders.push(`tab ${from} → ${to}`);
+    }
+  }
+
   // 1. Missing tabs.
   const add = defs.filter((d) => !byTitle.has(d.tab));
   if (add.length) {
@@ -146,6 +162,14 @@ export async function ensureSetup(): Promise<SetupResult> {
       rules.push({ updateDimensionProperties: { range: { sheetId: sid, dimension: "COLUMNS", startIndex: 0, endIndex: have.length }, properties: { pixelSize: 150 }, fields: "pixelSize" } });
     } else {
       const lower = (s: string) => s.toLowerCase();
+      // Renamed headers: the old column takes the new name.
+      for (const [from, to] of Object.entries(RENAMED_HEADERS)) {
+        const c = have.findIndex((x) => lower(x) === lower(from));
+        if (c < 0 || have.some((x) => lower(x) === lower(to))) continue;
+        await api.spreadsheets.values.update({ spreadsheetId: id, range: `'${d.tab}'!${colLetter(c)}1`, valueInputOption: "RAW", requestBody: { values: [[to]] } });
+        have[c] = to;
+        out.addedHeaders.push(`${d.tab}: ${from} → ${to}`);
+      }
       for (const [k, h] of d.headers.entries()) {
         if (have.some((x) => lower(x) === lower(h))) continue;
         // After the nearest earlier header that exists (or at the end).

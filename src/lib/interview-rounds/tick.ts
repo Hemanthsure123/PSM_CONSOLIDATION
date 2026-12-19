@@ -5,7 +5,7 @@ import { htmlToPdf } from "@/lib/pdf";
 import { createInterview, docUrl, eventArtifacts, fileUrl, type Guest, idFromUrl, meetCodeOf, meetState, moveInterview, setGuests } from "./meet";
 import { evaluateTranscript, ModelsBusyError, transcriptWordCount } from "./scorecard/evaluate";
 import { render, reportTitle } from "./scorecard/render";
-import { SDE_MENTOR } from "./scorecard/tracks";
+import { SDE_MENTOR, SDE_MENTOR_MR } from "./scorecard/tracks";
 import { transcriptOnly } from "./scorecard/transcript";
 import { sendClearedMails } from "./cleared-mail";
 import { sendRejections, titleName } from "./rejection";
@@ -38,7 +38,7 @@ import {
 
 /**
  * The interview rounds, once a minute (mobile ticker, Render):
- *  1. "Cleared" rows move forward: assessment tracker → Assessment Cleared → TR-1 Cleared → TR-2 Cleared;
+ *  1. "Cleared" rows move forward: assessment tracker → Assessment Cleared → TR-1 Cleared → MR Cleared;
  *  2. a row with a name, an email and an interview time gets its Calendar event + open Meet (auto
  *     recording + transcript); a changed time moves the event, changed emails update the guests;
  *  3. as soon as Meet has the transcript (whatever the time), its links are written to the row; a
@@ -151,7 +151,7 @@ async function roundTab(round: RoundTab, t: Table, now: Date): Promise<CellWrite
           const created = await createInterview({
             seed: `${sheetId()}|${round.tab}|${email}`,
             title: `${COMPANY} || ${ROLE} || ${round.round} || ${name}`,
-            description: `${COMPANY} · ${ROLE} · Technical Round ${round.round.slice(-1)}\nCandidate: ${name}\n\nPlease join from a laptop with your camera on. This interview is recorded and transcribed.`,
+            description: `${COMPANY} · ${ROLE} · ${round.label}\nCandidate: ${name}\n\nPlease join from a laptop with your camera on. This interview is recorded and transcribed.`,
             start: when,
             end: new Date(when.getTime() + durationMin() * 60_000),
             guests,
@@ -315,7 +315,7 @@ async function makeReport(round: RoundTab, t: Table, r: number): Promise<CellWri
     candidate: name,
     round: round.round,
     date,
-    track: SDE_MENTOR,
+    track: round.round === "MR" ? SDE_MENTOR_MR : SDE_MENTOR,
     links: { transcript: docs[0] ? docUrl(docs[0]) : "", recording },
   });
   // The panel typed in the row names the interviewer (the transcript only knows the team account's label).

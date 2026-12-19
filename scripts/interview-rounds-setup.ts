@@ -1,7 +1,7 @@
 /**
  * One-time (and safe to re-run) setup of the interview-rounds sheet:
  *   INTERVIEW_ROUNDS_SHEET_ID=<id> npx tsx scripts/interview-rounds-setup.ts
- * Creates the "Assessment Cleared", "TR-1 Cleared" and "TR-2 Cleared" tabs when missing, adds any
+ * Creates the "Assessment Cleared", "TR-1 Cleared" and "MR Cleared" tabs when missing, adds any
  * missing header, and puts a dropdown on the tracker's empty "Assessment Result" column. The server
  * runs the same setup on its first tick, so this is only to see the tabs before a deploy.
  */

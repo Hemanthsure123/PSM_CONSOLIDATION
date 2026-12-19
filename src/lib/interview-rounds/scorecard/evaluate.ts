@@ -83,7 +83,7 @@ const READER_SCHEMA = obj({ ...EVAL_PROPS, changes: arr(S("One change made, in a
 
 function rules(track: Track): string {
   const sections = track.sections.map((s, i) => `${i + 1}. "${s.name}" (${s.weight}%): ${s.about}`).join("\n");
-  return `You write the evaluation behind a technical interview scorecard ("Weighted Rejection and Selection Analysis") for ${track.company}, role ${track.role}, from a Google Meet transcript. Return only JSON in the given shape.
+  return `You write the evaluation behind a ${track.kind ?? "technical interview"} scorecard ("Weighted Rejection and Selection Analysis") for ${track.company}, role ${track.role}, from a Google Meet transcript. Return only JSON in the given shape.
 
 SECTIONS (fixed for every candidate; use these names exactly, in this order, one group each):
 ${sections}
