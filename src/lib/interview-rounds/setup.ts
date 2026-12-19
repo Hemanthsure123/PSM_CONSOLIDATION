@@ -6,6 +6,8 @@ import {
   DATE_COL,
   FINAL,
   HIDDEN,
+  PANEL_COLS,
+  PANEL_OPTIONS,
   RESULT_OPTIONS,
   ROUNDS,
   SOURCE,
@@ -84,6 +86,10 @@ function columnRules(sheet: number, headers: string[], round: string): Req[] {
   }
   const result = headers.indexOf(`${round} Result`);
   if (result >= 0) out.push(dropdown(sheet, result, RESULT_OPTIONS));
+  for (const h of PANEL_COLS) {
+    const c = headers.indexOf(h);
+    if (c >= 0) out.push(dropdown(sheet, c, PANEL_OPTIONS));
+  }
   for (const h of HIDDEN) {
     const c = headers.indexOf(h);
     if (c >= 0)

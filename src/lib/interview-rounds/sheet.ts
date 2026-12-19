@@ -44,7 +44,11 @@ export const CREATE_COL = "Create Meeting";
 /** The column this sheet used before the date and the time were split (read as a fallback only). */
 export const LEGACY_DATETIME_COL = "Interview Date & Time";
 
-const roundCols = (r: string) => [
+/** The panel's own TR-1 ratings (dropdown), filled by hand next to the AI scorecard. */
+export const PANEL_COLS = ["Coding Explanation", "Communication", "Project Explanation", "Tech Stack Based Questions", "AI Knowledge"];
+export const PANEL_OPTIONS = ["Strong Hire", "Medium Hire", "Low Hire"];
+
+const roundCols = (r: string, panel: string[] = []) => [
   TIME_COL,
   CREATE_COL,
   "Meet Link",
@@ -54,12 +58,13 @@ const roundCols = (r: string) => [
   `${r} Scorecard`,
   `${r} Rating (/10)`,
   `${r} Verdict`,
+  ...panel,
   `${r} Result`,
   "Remarks",
 ];
 
 export const ROUNDS: RoundTab[] = [
-  { tab: "Assessment Cleared", round: "TR-1", next: "TR-1 Cleared", headers: [...START, ...roundCols("TR-1"), ...HIDDEN], carry: ["TR-1 Scorecard", "TR-1 Rating (/10)"] },
+  { tab: "Assessment Cleared", round: "TR-1", next: "TR-1 Cleared", headers: [...START, ...roundCols("TR-1", PANEL_COLS), ...HIDDEN], carry: ["TR-1 Scorecard", "TR-1 Rating (/10)"] },
   {
     tab: "TR-1 Cleared",
     round: "TR-2",
