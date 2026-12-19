@@ -37,14 +37,14 @@ export interface RoundTab {
   carry: string[];
 }
 
+/** Not in the layout (interviews are today). Read only if the team adds it back, for another day. */
 export const DATE_COL = "Interview Date";
 export const TIME_COL = "Interview Time";
 export const CREATE_COL = "Create Meeting";
-/** The column this sheet used before the date and the time were split (read as a fallback, renamed by setup). */
+/** The column this sheet used before the date and the time were split (read as a fallback only). */
 export const LEGACY_DATETIME_COL = "Interview Date & Time";
 
 const roundCols = (r: string) => [
-  DATE_COL,
   TIME_COL,
   CREATE_COL,
   "Meet Link",
@@ -84,7 +84,7 @@ export const ASSESSMENT_OPTIONS = ["Cleared", "Not cleared", "Absent"];
 export const isCleared = (v: string) => /^(cleared|clear|qualified|pass(ed)?|select(ed)?|yes)$/i.test(v.trim());
 
 export const ST = {
-  needTime: "Type the Interview Time (e.g. 3:30 PM); blank date = today",
+  needTime: "Type the Interview Time (e.g. 3:30 PM)",
   needTick: "Tick Create Meeting to send the invite",
   badEmail: "Email ID missing or not valid",
   badTime: "Time not understood: type it like 3:30 PM or 15:30",
@@ -296,8 +296,9 @@ function minutesOf(v: unknown): number | null {
 }
 
 /**
- * The interview's start from the row: "Interview Date" (date picker) + "Interview Time" (dropdown).
- * Also reads a date cell that holds a time, and the older single "Interview Date & Time" column.
+ * The interview's start from the row: the typed "Interview Time" on today's date (IST). Also reads a
+ * full date-time typed in the time cell, an "Interview Date" column if one is added back, and the
+ * older single "Interview Date & Time" column.
  * `missing`: nothing entered yet; `bad`: something entered that can't be read.
  */
 export function interviewStart(dateCell: unknown, timeCell: unknown, legacyCell: unknown, now = new Date()): Date | "missing" | "bad" {

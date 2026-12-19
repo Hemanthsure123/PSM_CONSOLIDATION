@@ -6,7 +6,6 @@ import {
   DATE_COL,
   FINAL,
   HIDDEN,
-  LEGACY_DATETIME_COL,
   RESULT_OPTIONS,
   ROUNDS,
   SOURCE,
@@ -18,10 +17,10 @@ import {
 
 /**
  * Creates the three round tabs when they are missing and keeps their columns in shape: a missing
- * column is inserted where it belongs (existing data moves with it), the older single "Interview
- * Date & Time" column becomes "Interview Date", and on every run the pickers are (re)applied —
- * a date picker on Interview Date, a 15-minute time dropdown on Interview Time, a Create Meeting
- * checkbox, the Result dropdown — with the automation's own columns hidden. The assessment tracker's
+ * column is inserted where it belongs (existing data moves with it), and on every run the column
+ * rules are (re)applied — Interview Time typed (no dropdown), a Create Meeting checkbox, the Result
+ * dropdown, a date picker only if an "Interview Date" column was added back — with the automation's
+ * own columns hidden. The assessment tracker's
  * "Assessment Result" column gets a Cleared / Not cleared / Absent dropdown if it has none.
  * Idempotent: nothing is ever deleted or reordered.
  */
@@ -136,13 +135,6 @@ export async function ensureSetup(): Promise<SetupResult> {
       rules.push({ updateDimensionProperties: { range: { sheetId: sid, dimension: "COLUMNS", startIndex: 0, endIndex: have.length }, properties: { pixelSize: 150 }, fields: "pixelSize" } });
     } else {
       const lower = (s: string) => s.toLowerCase();
-      // The older single date-and-time column becomes the date column (its values keep their time).
-      const legacy = have.findIndex((h) => lower(h) === lower(LEGACY_DATETIME_COL));
-      if (legacy >= 0 && !have.some((h) => lower(h) === lower(DATE_COL))) {
-        await api.spreadsheets.values.update({ spreadsheetId: id, range: `'${d.tab}'!${colLetter(legacy)}1`, valueInputOption: "RAW", requestBody: { values: [[DATE_COL]] } });
-        have[legacy] = DATE_COL;
-        out.addedHeaders.push(`${d.tab}: ${LEGACY_DATETIME_COL} → ${DATE_COL}`);
-      }
       for (const [k, h] of d.headers.entries()) {
         if (have.some((x) => lower(x) === lower(h))) continue;
         // After the nearest earlier header that exists (or at the end).
