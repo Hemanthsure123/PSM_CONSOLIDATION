@@ -13,9 +13,14 @@ import {
   type CellWrite,
   durationMin,
   FINAL,
+  CREATE_COL,
+  DATE_COL,
+  interviewStart,
   isCleared,
+  isTicked,
   istDate,
-  parseInterviewTime,
+  LEGACY_DATETIME_COL,
+  TIME_COL,
   readTabs,
   ROLE,
   ROUNDS,
@@ -42,7 +47,7 @@ const g = globalThis as unknown as { __irSetupAt?: number; __irChecked?: Map<str
 const checked = (g.__irChecked ??= new Map());
 const short = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 180);
 const BACKOFF_MIN = [2, 5, 10, 30];
-const PRE = new Set<string>([ST.scheduled, ST.scheduledManual, ST.live, ST.waiting, ST.needTime, ST.past, ST.badTime, ""]);
+const PRE = new Set<string>([ST.scheduled, ST.scheduledManual, ST.live, ST.waiting, ST.needTime, ST.needTick, ST.past, ST.badTime, ST.badEmail, ""]);
 const REPORT_DUE = new Set<string>([ST.making, ST.queued]);
 
 const emailKey = (t: Table, r: number, h = "Email ID") => t.get(r, h).toLowerCase();
@@ -117,14 +122,16 @@ async function roundTab(round: RoundTab, t: Table, now: Date): Promise<CellWrite
     const status = t.get(r, "Meeting Status");
     const eventId = t.get(r, "Event ID");
     const email = emailKey(t, r);
-    const when = parseInterviewTime(t.raw(r, "Interview Date & Time"), now);
-    const rawTime = t.get(r, "Interview Date & Time");
+    const start0 = interviewStart(t.raw(r, DATE_COL), t.raw(r, TIME_COL), t.raw(r, LEGACY_DATETIME_COL), now);
+    const when = start0 instanceof Date ? start0 : null;
     try {
       if (!eventId) {
         if (!isEmail(email)) set(r, "Meeting Status", ST.badEmail);
-        else if (!rawTime) set(r, "Meeting Status", ST.needTime);
-        else if (!when) set(r, "Meeting Status", ST.badTime);
+        else if (start0 === "missing") set(r, "Meeting Status", ST.needTime);
+        else if (start0 === "bad" || !when) set(r, "Meeting Status", ST.badTime);
         else if (when.getTime() < now.getTime() - 3 * 3600_000) set(r, "Meeting Status", ST.past);
+        // The sheet has the Create Meeting checkbox: the invite goes out only once it's ticked.
+        else if (t.col(CREATE_COL) >= 0 && !isTicked(t.raw(r, CREATE_COL))) set(r, "Meeting Status", ST.needTick);
         else {
           const guests = guestsOf(t, r);
           const created = await createInterview({

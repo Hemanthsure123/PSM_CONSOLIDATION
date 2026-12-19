@@ -6,7 +6,7 @@
  */
 import "./server-only-shim";
 import assert from "node:assert/strict";
-import { parseInterviewTime } from "@/lib/interview-rounds/sheet";
+import { interviewStart, isTicked, parseInterviewTime, TIME_OPTIONS } from "@/lib/interview-rounds/sheet";
 import { indexTranscript, locate, snapQuote, guessCandidateSpeaker, transcriptOnly } from "@/lib/interview-rounds/scorecard/transcript";
 import { check, type Evaluation } from "@/lib/interview-rounds/scorecard/check";
 import { cleanWords, repair } from "@/lib/interview-rounds/scorecard/evaluate";
@@ -24,6 +24,19 @@ assert.equal(iso(parseInterviewTime("today 4 pm", now)), "2026-12-19T10:30:00.00
 assert.equal(iso(parseInterviewTime(46375 + 15 / 24, now)), "2026-12-19T09:30:00.000Z");
 assert.equal(parseInterviewTime(46375, now), null, "a date with no time");
 assert.equal(parseInterviewTime("next week", now), null);
+// The date picker + the time dropdown (and the older single column).
+assert.equal(TIME_OPTIONS[0], "8:00 AM");
+assert.equal(TIME_OPTIONS.at(-1), "9:00 PM");
+assert.ok(TIME_OPTIONS.includes("12:15 PM") && TIME_OPTIONS.includes("3:45 PM"));
+assert.equal(iso(interviewStart(46375, "3:30 PM", "", now) as Date), "2026-12-19T10:00:00.000Z");
+assert.equal(iso(interviewStart(46375, 15.5 / 24, "", now) as Date), "2026-12-19T10:00:00.000Z", "a time cell");
+assert.equal(iso(interviewStart(46375 + 12.75 / 24, "", "", now) as Date), "2026-12-19T07:15:00.000Z", "a date cell that holds a time");
+assert.equal(iso(interviewStart("20 Dec 2026", "10:00 AM", "", now) as Date), "2026-12-20T04:30:00.000Z");
+assert.equal(iso(interviewStart("", "", "19 Dec 2026 3:00 PM", now) as Date), "2026-12-19T09:30:00.000Z");
+assert.equal(interviewStart("", "", "", now), "missing");
+assert.equal(interviewStart(46375, "", "", now), "missing");
+assert.equal(interviewStart(46375, "soon", "", now), "bad");
+assert.ok(isTicked(true) && isTicked("TRUE") && !isTicked(false) && !isTicked(""));
 
 const raw = `Notes
 Quick notes

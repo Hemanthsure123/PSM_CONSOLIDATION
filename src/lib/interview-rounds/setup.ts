@@ -1,13 +1,30 @@
 import "server-only";
 import type { sheets_v4 } from "googleapis";
-import { ASSESSMENT_OPTIONS, FINAL, HIDDEN, RESULT_OPTIONS, ROUNDS, SOURCE, colLetter, sheetId, sheetsClient } from "./sheet";
+import {
+  ASSESSMENT_OPTIONS,
+  CREATE_COL,
+  DATE_COL,
+  FINAL,
+  HIDDEN,
+  LEGACY_DATETIME_COL,
+  RESULT_OPTIONS,
+  ROUNDS,
+  SOURCE,
+  TIME_COL,
+  TIME_OPTIONS,
+  colLetter,
+  sheetId,
+  sheetsClient,
+} from "./sheet";
 
 /**
- * Creates the three round tabs when they are missing (headers, frozen header row, a date picker on
- * "Interview Date & Time", the Result dropdown, the automation columns hidden), adds any missing
- * header at the end of an existing tab, and puts a Cleared / Not cleared / Absent dropdown on the
- * assessment tracker's empty "Assessment Result" column. Idempotent: an existing tab is never
- * reordered or cleared, and a column that already has a dropdown keeps it.
+ * Creates the three round tabs when they are missing and keeps their columns in shape: a missing
+ * column is inserted where it belongs (existing data moves with it), the older single "Interview
+ * Date & Time" column becomes "Interview Date", and on every run the pickers are (re)applied —
+ * a date picker on Interview Date, a 15-minute time dropdown on Interview Time, a Create Meeting
+ * checkbox, the Result dropdown — with the automation's own columns hidden. The assessment tracker's
+ * "Assessment Result" column gets a Cleared / Not cleared / Absent dropdown if it has none.
+ * Idempotent: nothing is ever deleted or reordered.
  */
 
 const NAVY = { red: 0.078, green: 0.192, blue: 0.361 };
@@ -16,40 +33,64 @@ const ROWS = 1000;
 
 type Req = sheets_v4.Schema$Request;
 
-function headerFormat(sheet: number, width: number): Req[] {
-  return [
+const colRange = (sheet: number, col: number) => ({ sheetId: sheet, startRowIndex: 1, endRowIndex: ROWS, startColumnIndex: col, endColumnIndex: col + 1 });
+
+function dropdown(sheet: number, col: number, options: string[], help?: string): Req {
+  return {
+    setDataValidation: {
+      range: colRange(sheet, col),
+      rule: { condition: { type: "ONE_OF_LIST", values: options.map((v) => ({ userEnteredValue: v })) }, strict: false, showCustomUi: true, ...(help ? { inputMessage: help } : {}) },
+    },
+  };
+}
+
+function columnRules(sheet: number, headers: string[], round: string): Req[] {
+  const out: Req[] = [
     {
       repeatCell: {
-        range: { sheetId: sheet, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: width },
+        range: { sheetId: sheet, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: headers.length },
         cell: { userEnteredFormat: { backgroundColor: NAVY, textFormat: { bold: true, foregroundColor: WHITE }, wrapStrategy: "WRAP", verticalAlignment: "MIDDLE" } },
         fields: "userEnteredFormat(backgroundColor,textFormat,wrapStrategy,verticalAlignment)",
       },
     },
     { updateSheetProperties: { properties: { sheetId: sheet, gridProperties: { frozenRowCount: 1 } }, fields: "gridProperties.frozenRowCount" } },
-    { updateDimensionProperties: { range: { sheetId: sheet, dimension: "COLUMNS", startIndex: 0, endIndex: width }, properties: { pixelSize: 150 }, fields: "pixelSize" } },
   ];
-}
-
-function dropdown(sheet: number, col: number, options: string[]): Req {
-  return {
-    setDataValidation: {
-      range: { sheetId: sheet, startRowIndex: 1, endRowIndex: ROWS, startColumnIndex: col, endColumnIndex: col + 1 },
-      rule: { condition: { type: "ONE_OF_LIST", values: options.map((v) => ({ userEnteredValue: v })) }, strict: false, showCustomUi: true },
-    },
-  };
-}
-
-function dateTimeColumn(sheet: number, col: number): Req[] {
-  const range = { sheetId: sheet, startRowIndex: 1, endRowIndex: ROWS, startColumnIndex: col, endColumnIndex: col + 1 };
-  return [
-    { repeatCell: { range, cell: { userEnteredFormat: { numberFormat: { type: "DATE_TIME", pattern: "dd mmm yyyy h:mm am/pm" } } }, fields: "userEnteredFormat.numberFormat" } },
-    {
-      setDataValidation: {
-        range,
-        rule: { condition: { type: "DATE_IS_VALID" }, strict: false, inputMessage: "Double-click for the date picker, then add the time, e.g. 19 Dec 2026 3:00 PM", showCustomUi: true },
+  const date = headers.indexOf(DATE_COL);
+  if (date >= 0) {
+    out.push(
+      { repeatCell: { range: colRange(sheet, date), cell: { userEnteredFormat: { numberFormat: { type: "DATE", pattern: "dd mmm yyyy" } } }, fields: "userEnteredFormat.numberFormat" } },
+      {
+        setDataValidation: {
+          range: colRange(sheet, date),
+          rule: { condition: { type: "DATE_IS_VALID" }, strict: false, showCustomUi: true, inputMessage: "Double-click to pick the date" },
+        },
       },
-    },
-  ];
+    );
+  }
+  const time = headers.indexOf(TIME_COL);
+  if (time >= 0) {
+    out.push(
+      { repeatCell: { range: colRange(sheet, time), cell: { userEnteredFormat: { numberFormat: { type: "TIME", pattern: "h:mm am/pm" } } }, fields: "userEnteredFormat.numberFormat" } },
+      dropdown(sheet, time, TIME_OPTIONS, "Pick the start time (IST)"),
+    );
+  }
+  const create = headers.indexOf(CREATE_COL);
+  if (create >= 0) {
+    out.push({
+      setDataValidation: {
+        range: colRange(sheet, create),
+        rule: { condition: { type: "BOOLEAN" }, strict: true, inputMessage: "Tick to create the Calendar invite and the Meet link" },
+      },
+    });
+  }
+  const result = headers.indexOf(`${round} Result`);
+  if (result >= 0) out.push(dropdown(sheet, result, RESULT_OPTIONS));
+  for (const h of HIDDEN) {
+    const c = headers.indexOf(h);
+    if (c >= 0)
+      out.push({ updateDimensionProperties: { range: { sheetId: sheet, dimension: "COLUMNS", startIndex: c, endIndex: c + 1 }, properties: { hiddenByUser: true }, fields: "hiddenByUser" } });
+  }
+  return out;
 }
 
 export interface SetupResult {
@@ -82,46 +123,58 @@ export async function ensureSetup(): Promise<SetupResult> {
     });
   }
 
-  // 2. Headers (new tabs: all; existing tabs: the missing ones at the end).
+  // 2. Columns: new tabs get every header; existing tabs get each missing one inserted where it belongs.
   const values = await api.spreadsheets.values.batchGet({ spreadsheetId: id, ranges: defs.map((d) => `'${d.tab}'!1:1`) });
-  const requests: Req[] = [];
-  const headerWrites: sheets_v4.Schema$ValueRange[] = [];
-  defs.forEach((d, i) => {
-    const props = byTitle.get(d.tab)!;
-    const have = ((values.data.valueRanges?.[i]?.values?.[0] ?? []) as unknown[]).map((h) => String(h ?? "").trim());
+  const rules: Req[] = [];
+  for (const [i, d] of defs.entries()) {
+    const sid = byTitle.get(d.tab)!.sheetId!;
     const fresh = out.created.includes(d.tab);
-    const missing = d.headers.filter((h) => !have.some((x) => x.toLowerCase() === h.toLowerCase()));
-    if (!missing.length && !fresh) return;
-    const start = fresh ? 0 : have.length;
-    const list = fresh ? d.headers : missing;
-    const need = start + list.length;
-    if ((props.gridProperties?.columnCount ?? 0) < need) {
-      requests.push({ appendDimension: { sheetId: props.sheetId!, dimension: "COLUMNS", length: need - (props.gridProperties?.columnCount ?? 0) } });
-    }
-    headerWrites.push({ range: `'${d.tab}'!${colLetter(start)}1`, values: [list] });
-    if (!fresh) out.addedHeaders.push(...missing.map((h) => `${d.tab}: ${h}`));
-    const final = fresh ? d.headers : [...have, ...missing];
-    const sid = props.sheetId!;
-    if (fresh) requests.push(...headerFormat(sid, final.length));
-    else requests.push(...headerFormat(sid, final.length).slice(0, 1));
-    if (d.round) {
-      const time = final.indexOf("Interview Date & Time");
-      const result = final.indexOf(`${d.round} Result`);
-      if (fresh || missing.includes("Interview Date & Time")) requests.push(...dateTimeColumn(sid, time));
-      if (fresh || missing.includes(`${d.round} Result`)) requests.push(dropdown(sid, result, RESULT_OPTIONS));
-      for (const h of HIDDEN) {
-        const c = final.indexOf(h);
-        if (c >= 0 && (fresh || missing.includes(h))) {
-          requests.push({ updateDimensionProperties: { range: { sheetId: sid, dimension: "COLUMNS", startIndex: c, endIndex: c + 1 }, properties: { hiddenByUser: true }, fields: "hiddenByUser" } });
-        }
+    let have = ((values.data.valueRanges?.[i]?.values?.[0] ?? []) as unknown[]).map((h) => String(h ?? "").trim());
+    if (fresh) {
+      await api.spreadsheets.values.update({ spreadsheetId: id, range: `'${d.tab}'!A1`, valueInputOption: "RAW", requestBody: { values: [d.headers] } });
+      have = [...d.headers];
+      rules.push({ updateDimensionProperties: { range: { sheetId: sid, dimension: "COLUMNS", startIndex: 0, endIndex: have.length }, properties: { pixelSize: 150 }, fields: "pixelSize" } });
+    } else {
+      const lower = (s: string) => s.toLowerCase();
+      // The older single date-and-time column becomes the date column (its values keep their time).
+      const legacy = have.findIndex((h) => lower(h) === lower(LEGACY_DATETIME_COL));
+      if (legacy >= 0 && !have.some((h) => lower(h) === lower(DATE_COL))) {
+        await api.spreadsheets.values.update({ spreadsheetId: id, range: `'${d.tab}'!${colLetter(legacy)}1`, valueInputOption: "RAW", requestBody: { values: [[DATE_COL]] } });
+        have[legacy] = DATE_COL;
+        out.addedHeaders.push(`${d.tab}: ${LEGACY_DATETIME_COL} → ${DATE_COL}`);
       }
-      const status = final.indexOf("Meeting Status");
-      if (fresh && status >= 0)
-        requests.push({ updateDimensionProperties: { range: { sheetId: sid, dimension: "COLUMNS", startIndex: status, endIndex: status + 1 }, properties: { pixelSize: 260 }, fields: "pixelSize" } });
+      for (const [k, h] of d.headers.entries()) {
+        if (have.some((x) => lower(x) === lower(h))) continue;
+        // After the nearest earlier header that exists (or at the end).
+        let at = have.length;
+        for (let j = k - 1; j >= 0; j--) {
+          const p = have.findIndex((x) => lower(x) === lower(d.headers[j]));
+          if (p >= 0) {
+            at = p + 1;
+            break;
+          }
+        }
+        await api.spreadsheets.batchUpdate({
+          spreadsheetId: id,
+          requestBody: { requests: [{ insertDimension: { range: { sheetId: sid, dimension: "COLUMNS", startIndex: at, endIndex: at + 1 }, inheritFromBefore: at > 0 } }] },
+        });
+        await api.spreadsheets.values.update({ spreadsheetId: id, range: `'${d.tab}'!${colLetter(at)}1`, valueInputOption: "RAW", requestBody: { values: [[h]] } });
+        // A new column inherits its left neighbour's rules: clear them before the column's own are set.
+        rules.push({ setDataValidation: { range: colRange(sid, at) } });
+        have.splice(at, 0, h);
+        out.addedHeaders.push(`${d.tab}: ${h}`);
+      }
     }
-  });
-  if (requests.length) await api.spreadsheets.batchUpdate({ spreadsheetId: id, requestBody: { requests } });
-  if (headerWrites.length) await api.spreadsheets.values.batchUpdate({ spreadsheetId: id, requestBody: { valueInputOption: "RAW", data: headerWrites } });
+    if (d.round) {
+      rules.push(...columnRules(sid, have, d.round));
+      const status = have.indexOf("Meeting Status");
+      if (fresh && status >= 0)
+        rules.push({ updateDimensionProperties: { range: { sheetId: sid, dimension: "COLUMNS", startIndex: status, endIndex: status + 1 }, properties: { pixelSize: 260 }, fields: "pixelSize" } });
+    } else if (fresh) {
+      rules.push(...columnRules(sid, have, "").slice(0, 2));
+    }
+  }
+  if (rules.length) await api.spreadsheets.batchUpdate({ spreadsheetId: id, requestBody: { requests: rules } });
 
   // 3. The assessment tracker's "Assessment Result" dropdown (only when that column has none yet).
   const src = byTitle.get(SOURCE.tab);

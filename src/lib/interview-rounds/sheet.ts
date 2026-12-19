@@ -37,9 +37,17 @@ export interface RoundTab {
   carry: string[];
 }
 
+export const DATE_COL = "Interview Date";
+export const TIME_COL = "Interview Time";
+export const CREATE_COL = "Create Meeting";
+/** The column this sheet used before the date and the time were split (read as a fallback, renamed by setup). */
+export const LEGACY_DATETIME_COL = "Interview Date & Time";
+
 const roundCols = (r: string) => [
-  "Interview Date & Time",
+  DATE_COL,
+  TIME_COL,
   "Panel Email",
+  CREATE_COL,
   "Meet Link",
   "Meeting Status",
   "Recording",
@@ -64,15 +72,24 @@ export const ROUNDS: RoundTab[] = [
 export const FINAL = { tab: "TR-2 Cleared", headers: [...START, "TR-1 Scorecard", "TR-1 Rating (/10)", "TR-2 Scorecard", "TR-2 Rating (/10)", "Remarks"] };
 
 export const RESULT_OPTIONS = ["Cleared", "Not cleared", "Hold"];
+/** The Interview Time dropdown: 8:00 AM to 9:00 PM, every 15 minutes. */
+export const TIME_OPTIONS = Array.from({ length: 53 }, (_, i) => {
+  const m = 8 * 60 + i * 15;
+  const h = Math.floor(m / 60);
+  return `${((h + 11) % 12) + 1}:${String(m % 60).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`;
+});
+/** A ticked checkbox (TRUE), or "Yes" typed by hand. */
+export const isTicked = (v: unknown) => v === true || /^(true|yes|y|✓|✔)$/i.test(String(v ?? "").trim());
 export const ASSESSMENT_OPTIONS = ["Cleared", "Not cleared", "Absent"];
 /** "Cleared" as the team may type it. */
 export const isCleared = (v: string) => /^(cleared|clear|qualified|pass(ed)?|select(ed)?|yes)$/i.test(v.trim());
 
 export const ST = {
-  needTime: "Add the interview date & time",
+  needTime: "Pick the Interview Date and Interview Time",
+  needTick: "Tick Create Meeting to send the invite",
   badEmail: "Email ID missing or not valid",
-  badTime: "Date & time not understood (e.g. 19 Dec 2026 3:00 PM)",
-  past: "That time has passed: enter a new time",
+  badTime: "Date or time not understood: use the date picker and the time dropdown",
+  past: "That time has passed: pick a new date or time",
   scheduled: "Scheduled · recording + transcript on",
   scheduledManual: "Scheduled · start recording + transcript in Meet",
   live: "Interview in progress",
@@ -157,23 +174,28 @@ export async function writeCells(writes: CellWrite[]): Promise<void> {
   await sheets().spreadsheets.values.batchUpdate({ spreadsheetId: sheetId(), requestBody: { valueInputOption: "RAW", data } });
 }
 
-/** Appends rows given as {header: value}, in the tab's own column order. */
+/**
+ * Adds rows given as {header: value} under the last candidate (by name, email or mobile), in the
+ * tab's own column order. Not values.append: the Create Meeting checkboxes fill every row with
+ * FALSE, so Google would put new rows after row 1000. Columns not given are left as they are.
+ */
 export async function appendRows(table: Table, rows: Record<string, string | number>[]): Promise<void> {
   if (!rows.length) return;
   const width = table.header.length;
+  let last = -1;
+  for (let r = 0; r < table.rows.length; r++) if (["Candidate Name", "Email ID", "Mobile Number"].some((h) => table.get(r, h))) last = r;
   const values = rows.map((r) => {
-    const line: (string | number)[] = new Array(width).fill("");
+    const line: (string | number | null)[] = new Array(width).fill(null);
     for (const [h, v] of Object.entries(r)) {
       const c = table.col(h);
       if (c >= 0) line[c] = v;
     }
     return line;
   });
-  await sheets().spreadsheets.values.append({
+  await sheets().spreadsheets.values.update({
     spreadsheetId: sheetId(),
-    range: `${q(table.tab)}!A1`,
+    range: `${q(table.tab)}!A${table.rowNo(last + 1)}`,
     valueInputOption: "RAW",
-    insertDataOption: "INSERT_ROWS",
     requestBody: { values },
   });
 }
@@ -240,6 +262,58 @@ export function parseInterviewTime(v: unknown, now = new Date()): Date | null {
 export function istDate(at: Date): string {
   const t = new Date(at.getTime() + IST_MS);
   return `${t.getUTCDate()} ${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][t.getUTCMonth()]} ${t.getUTCFullYear()}`;
+}
+
+/** A date cell (serial number or text) → its IST calendar day; a serial's fraction is kept as the time. */
+function dayOf(v: unknown, now: Date): { y: number; m: number; d: number; frac: number | null } | null {
+  if (typeof v === "number" && Number.isFinite(v)) {
+    if (v < 40_000 || v > 80_000) return null;
+    const day = new Date(Math.floor(v) * 86_400_000 - 25_569 * 86_400_000);
+    const frac = v - Math.floor(v);
+    return { y: day.getUTCFullYear(), m: day.getUTCMonth() + 1, d: day.getUTCDate(), frac: frac > 1e-6 ? frac : null };
+  }
+  const s = String(v ?? "").trim();
+  if (!s) return null;
+  const t = parseInterviewTime(`${s} 12:00`, now);
+  if (!t) return null;
+  const ist = new Date(t.getTime() + IST_MS);
+  return { y: ist.getUTCFullYear(), m: ist.getUTCMonth() + 1, d: ist.getUTCDate(), frac: null };
+}
+
+/** A time cell: a dropdown value ("3:30 PM"), a time serial (0.6458…), or text ("15:30", "3pm"). */
+function minutesOf(v: unknown): number | null {
+  if (typeof v === "number" && Number.isFinite(v)) {
+    const frac = v - Math.floor(v);
+    return Math.round(frac * 1440) % 1440;
+  }
+  const s = String(v ?? "").trim().toLowerCase();
+  const t = s.match(/^(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)?$/);
+  if (!t || (!t[2] && !t[3])) return null;
+  let hh = Number(t[1]);
+  const mm = Number(t[2] ?? 0);
+  if (t[3] === "pm" && hh < 12) hh += 12;
+  if (t[3] === "am" && hh === 12) hh = 0;
+  return hh <= 23 && mm <= 59 ? hh * 60 + mm : null;
+}
+
+/**
+ * The interview's start from the row: "Interview Date" (date picker) + "Interview Time" (dropdown).
+ * Also reads a date cell that holds a time, and the older single "Interview Date & Time" column.
+ * `missing`: nothing entered yet; `bad`: something entered that can't be read.
+ */
+export function interviewStart(dateCell: unknown, timeCell: unknown, legacyCell: unknown, now = new Date()): Date | "missing" | "bad" {
+  const hasDate = String(dateCell ?? "").trim() !== "";
+  const hasTime = String(timeCell ?? "").trim() !== "";
+  if (!hasDate && !hasTime) {
+    if (String(legacyCell ?? "").trim() === "") return "missing";
+    return parseInterviewTime(legacyCell, now) ?? "bad";
+  }
+  if (!hasDate) return "missing";
+  const day = dayOf(dateCell, now);
+  if (!day) return parseInterviewTime(dateCell, now) ?? "bad";
+  const minutes = hasTime ? minutesOf(timeCell) : day.frac !== null ? Math.round(day.frac * 1440) : null;
+  if (minutes === null) return hasTime ? "bad" : "missing";
+  return istInstant(day.y, day.m, day.d, Math.floor(minutes / 60), minutes % 60);
 }
 
 export function sheetsClient(): sheets_v4.Sheets {
