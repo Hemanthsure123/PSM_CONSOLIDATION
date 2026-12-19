@@ -38,7 +38,8 @@ import {
  *  1. "Cleared" rows move forward: assessment tracker → Assessment Cleared → TR-1 Cleared → TR-2 Cleared;
  *  2. a row with a name, an email and an interview time gets its Calendar event + open Meet (auto
  *     recording + transcript); a changed time moves the event, changed emails update the guests;
- *  3. after the call, Meet's transcript (and recording) links are written to the row;
+ *  3. as soon as Meet has the transcript (whatever the time), its links are written to the row; a
+ *     transcript link pasted into the row by the team is used the same way;
  * and, beside it, the reports: the transcript becomes a scorecard PDF (anyone with the link can view),
  * written back to the row. Every failure is retried later; the row says what is happening.
  */
@@ -49,6 +50,8 @@ const short = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice
 const BACKOFF_MIN = [2, 5, 10, 30];
 const PRE = new Set<string>([ST.scheduled, ST.scheduledManual, ST.live, ST.waiting, ST.needTime, ST.needTick, ST.past, ST.badTime, ST.badEmail, ""]);
 const REPORT_DUE = new Set<string>([ST.making, ST.queued]);
+/** Rows whose Meet is still looked at: before/during the call, and after a "no one joined" / "no transcript" (the call may have happened later). */
+const WATCH = new Set<string>([...PRE, ST.noShow, ST.noTranscript]);
 
 const emailKey = (t: Table, r: number, h = "Email ID") => t.get(r, h).toLowerCase();
 const mobileKey = (t: Table, r: number, h = "Mobile Number") => t.get(r, h).replace(/\D/g, "").slice(-10);
@@ -126,6 +129,13 @@ async function roundTab(round: RoundTab, t: Table, now: Date): Promise<CellWrite
     const start0 = interviewStart(t.raw(r, DATE_COL), t.raw(r, TIME_COL), t.raw(r, LEGACY_DATETIME_COL), now);
     const when = start0 instanceof Date ? start0 : null;
     try {
+      // A transcript link in the row (pasted by the team, or Meet's): the report is made from it, whatever the time.
+      if (WATCH.has(status) && !t.get(r, `${round.round} Scorecard`) && t.get(r, "Transcript").split(/\s+/).some((x) => idFromUrl(x))) {
+        set(r, "Attempts", 0);
+        set(r, "Next Try", now.toISOString());
+        set(r, "Meeting Status", ST.making);
+        continue;
+      }
       if (!eventId) {
         if (!isEmail(email)) set(r, "Meeting Status", ST.badEmail);
         else if (start0 === "missing") set(r, "Meeting Status", ST.needTime);
@@ -155,30 +165,30 @@ async function roundTab(round: RoundTab, t: Table, now: Date): Promise<CellWrite
         }
         continue;
       }
-      if (!PRE.has(status)) continue; // the call is over: the report side owns the row now
+      if (!WATCH.has(status)) continue; // the report side owns the row now
       const scheduledFor = new Date(t.get(r, "Scheduled For"));
       // A new time before the call: move the event (same Meet link).
-      if (when && Number.isFinite(scheduledFor.getTime()) && Math.abs(when.getTime() - scheduledFor.getTime()) >= 60_000 && when.getTime() > now.getTime() - 3600_000 && status !== ST.live && status !== ST.waiting) {
+      if (PRE.has(status) && when && Number.isFinite(scheduledFor.getTime()) && Math.abs(when.getTime() - scheduledFor.getTime()) >= 60_000 && when.getTime() > now.getTime() - 3600_000 && status !== ST.live && status !== ST.waiting) {
         await moveInterview(eventId, when, new Date(when.getTime() + durationMin() * 60_000));
         set(r, "Scheduled For", when.toISOString());
         set(r, "Meeting Status", ST.scheduled);
         continue;
       }
       const guests = guestsOf(t, r);
-      if (isEmail(email) && guestKey(guests) !== t.get(r, "Guests")) {
+      if (PRE.has(status) && isEmail(email) && guestKey(guests) !== t.get(r, "Guests")) {
         await setGuests(eventId, guests);
         set(r, "Guests", guestKey(guests));
       }
-      // After the start: look at Meet every 3 minutes.
+      // Meet is looked at whatever the time (a call may start early or late): every 2 minutes, and
+      // every 10 after a "no one joined" / "no transcript".
       const start = Number.isFinite(scheduledFor.getTime()) ? scheduledFor : when;
-      if (!start || now.getTime() < start.getTime() + 5 * 60_000) continue;
       const last = checked.get(eventId) ?? 0;
-      if (now.getTime() - last < 3 * 60_000) continue;
+      if (now.getTime() - last < (PRE.has(status) ? 2 : 10) * 60_000) continue;
       checked.set(eventId, now.getTime());
       const code = meetCodeOf(t.get(r, "Meet Link"));
       if (!code) continue;
       const m = await meetState(code);
-      const end = start.getTime() + durationMin() * 60_000;
+      const end = start ? start.getTime() + durationMin() * 60_000 : Infinity;
       if (m.kind === "none") {
         if (now.getTime() > end + 6 * 3600_000) set(r, "Meeting Status", ST.noShow);
       } else if (m.kind === "live") set(r, "Meeting Status", ST.live);
