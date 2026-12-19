@@ -35,6 +35,11 @@ assert.equal(iso(interviewStart("20 Dec 2026", "10:00 AM", "", now) as Date), "2
 assert.equal(iso(interviewStart("", "", "19 Dec 2026 3:00 PM", now) as Date), "2026-12-19T09:30:00.000Z");
 assert.equal(interviewStart("", "", "", now), "missing");
 assert.equal(interviewStart(46375, "", "", now), "missing");
+assert.equal(iso(interviewStart("", "3:30 PM", "", now) as Date), "2026-12-19T10:00:00.000Z", "blank date = today");
+assert.equal(iso(interviewStart("", "15:30", "", now) as Date), "2026-12-19T10:00:00.000Z");
+assert.equal(iso(interviewStart("", "4pm", "", now) as Date), "2026-12-19T10:30:00.000Z");
+assert.equal(iso(interviewStart("", "4 p.m.", "", now) as Date), "2026-12-19T10:30:00.000Z");
+assert.equal(iso(interviewStart("", 0.6875, "", now) as Date), "2026-12-19T11:00:00.000Z", "a typed time Sheets turned into a time value");
 assert.equal(interviewStart(46375, "soon", "", now), "bad");
 assert.ok(isTicked(true) && isTicked("TRUE") && !isTicked(false) && !isTicked(""));
 

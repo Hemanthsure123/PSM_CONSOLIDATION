@@ -85,11 +85,11 @@ export const ASSESSMENT_OPTIONS = ["Cleared", "Not cleared", "Absent"];
 export const isCleared = (v: string) => /^(cleared|clear|qualified|pass(ed)?|select(ed)?|yes)$/i.test(v.trim());
 
 export const ST = {
-  needTime: "Pick the Interview Date and Interview Time",
+  needTime: "Type the Interview Time (e.g. 3:30 PM); blank date = today",
   needTick: "Tick Create Meeting to send the invite",
   badEmail: "Email ID missing or not valid",
-  badTime: "Date or time not understood: use the date picker and the time dropdown",
-  past: "That time has passed: pick a new date or time",
+  badTime: "Time not understood: type it like 3:30 PM or 15:30",
+  past: "That time has passed: type a new time",
   scheduled: "Scheduled · recording + transcript on",
   scheduledManual: "Scheduled · start recording + transcript in Meet",
   live: "Interview in progress",
@@ -286,7 +286,7 @@ function minutesOf(v: unknown): number | null {
     const frac = v - Math.floor(v);
     return Math.round(frac * 1440) % 1440;
   }
-  const s = String(v ?? "").trim().toLowerCase();
+  const s = String(v ?? "").trim().toLowerCase().replace(/\s*([ap])\.?\s*m\.?$/, " $1m");
   const t = s.match(/^(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)?$/);
   if (!t || (!t[2] && !t[3])) return null;
   let hh = Number(t[1]);
@@ -308,7 +308,13 @@ export function interviewStart(dateCell: unknown, timeCell: unknown, legacyCell:
     if (String(legacyCell ?? "").trim() === "") return "missing";
     return parseInterviewTime(legacyCell, now) ?? "bad";
   }
-  if (!hasDate) return "missing";
+  if (!hasDate) {
+    // No date: today (IST). A full date and time typed into the time cell is read as such.
+    const minutes = minutesOf(timeCell);
+    if (minutes === null) return parseInterviewTime(timeCell, now) ?? "bad";
+    const today = new Date(now.getTime() + IST_MS);
+    return istInstant(today.getUTCFullYear(), today.getUTCMonth() + 1, today.getUTCDate(), Math.floor(minutes / 60), minutes % 60);
+  }
   const day = dayOf(dateCell, now);
   if (!day) return parseInterviewTime(dateCell, now) ?? "bad";
   const minutes = hasTime ? minutesOf(timeCell) : day.frac !== null ? Math.round(day.frac * 1440) : null;

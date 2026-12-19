@@ -11,7 +11,6 @@ import {
   ROUNDS,
   SOURCE,
   TIME_COL,
-  TIME_OPTIONS,
   colLetter,
   sheetId,
   sheetsClient,
@@ -71,7 +70,8 @@ function columnRules(sheet: number, headers: string[], round: string): Req[] {
   if (time >= 0) {
     out.push(
       { repeatCell: { range: colRange(sheet, time), cell: { userEnteredFormat: { numberFormat: { type: "TIME", pattern: "h:mm am/pm" } } }, fields: "userEnteredFormat.numberFormat" } },
-      dropdown(sheet, time, TIME_OPTIONS, "Pick the start time (IST)"),
+      // Typed by hand ("3:30 PM", "15:30"): no dropdown, and any earlier one is removed.
+      { setDataValidation: { range: colRange(sheet, time) } },
     );
   }
   const create = headers.indexOf(CREATE_COL);
