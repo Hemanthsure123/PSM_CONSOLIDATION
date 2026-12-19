@@ -7,6 +7,7 @@ import {
   FINAL,
   HIDDEN,
   PANEL_COLS,
+  PANEL_NAME_COL,
   PANEL_OPTIONS,
   RESULT_OPTIONS,
   ROUNDS,
@@ -86,6 +87,10 @@ function columnRules(sheet: number, headers: string[], round: string): Req[] {
   }
   const result = headers.indexOf(`${round} Result`);
   if (result >= 0) out.push(dropdown(sheet, result, RESULT_OPTIONS));
+  const panelName = headers.indexOf(PANEL_NAME_COL);
+  // Plain text (a column inserted beside Interview Time would otherwise inherit its time format).
+  if (panelName >= 0)
+    out.push({ repeatCell: { range: colRange(sheet, panelName), cell: { userEnteredFormat: { numberFormat: { type: "TEXT" } } }, fields: "userEnteredFormat.numberFormat" } });
   for (const h of PANEL_COLS) {
     const c = headers.indexOf(h);
     if (c >= 0) out.push(dropdown(sheet, c, PANEL_OPTIONS));

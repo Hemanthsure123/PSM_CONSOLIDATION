@@ -48,8 +48,12 @@ export const LEGACY_DATETIME_COL = "Interview Date & Time";
 export const PANEL_COLS = ["Coding Explanation", "Communication", "Project Explanation", "Tech Stack Based Questions", "AI Knowledge"];
 export const PANEL_OPTIONS = ["Strong Hire", "Medium Hire", "Low Hire"];
 
-const roundCols = (r: string, panel: string[] = []) => [
+/** Who takes the interview (typed, for tracking only: not invited). */
+export const PANEL_NAME_COL = "Panel Name";
+
+const roundCols = (r: string, panel: string[] = [], named = false) => [
   TIME_COL,
+  ...(named ? [PANEL_NAME_COL] : []),
   CREATE_COL,
   "Meet Link",
   "Meeting Status",
@@ -64,7 +68,7 @@ const roundCols = (r: string, panel: string[] = []) => [
 ];
 
 export const ROUNDS: RoundTab[] = [
-  { tab: "Assessment Cleared", round: "TR-1", next: "TR-1 Cleared", headers: [...START, ...roundCols("TR-1", PANEL_COLS), ...HIDDEN], carry: ["TR-1 Scorecard", "TR-1 Rating (/10)"] },
+  { tab: "Assessment Cleared", round: "TR-1", next: "TR-1 Cleared", headers: [...START, ...roundCols("TR-1", PANEL_COLS, true), ...HIDDEN], carry: ["TR-1 Scorecard", "TR-1 Rating (/10)"] },
   {
     tab: "TR-1 Cleared",
     round: "TR-2",
