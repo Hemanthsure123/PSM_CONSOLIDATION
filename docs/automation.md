@@ -274,8 +274,10 @@ Server settings (Render → Environment):
   records when. `INTERVIEW_REJECTION_MAIL=off` stops it.
 - Assessment Cleared: the approved "cleared, TR-1 next" mail goes out once per candidate (not once TR-1 has
   started or has a result); the "Cleared Mail" column records when (`cleared-mail.ts`, `INTERVIEW_CLEARED_MAIL=off` stops it).
-- As soon as Meet has the transcript (Meet is checked every 2 minutes, whatever the time), the transcript and
-  recording links are written to the row; a transcript link pasted into the row works too. The transcript becomes a
+- As soon as Meet attaches the call's files to the calendar event ("Notes by Gemini" with its Transcript tab,
+  recordings; checked every 2 minutes, whatever the time), the transcript and recording links are written to the
+  row (Meet's conference records are not used: the team token's meetings.space.created scope does not see
+  spaces made by Calendar); a transcript link pasted into the row works too. The transcript becomes a
   scorecard PDF (the Interview RSA format: `src/lib/interview-rounds/scorecard`, a port of rsa.py) shared as
   anyone-with-the-link viewer, with the rating and verdict.
 - "TR-1 Result" = Cleared copies the row to **TR-1 Cleared** (TR-2, same flow); "TR-2 Result" = Cleared to

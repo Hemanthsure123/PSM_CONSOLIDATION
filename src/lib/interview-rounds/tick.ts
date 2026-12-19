@@ -2,7 +2,7 @@ import "server-only";
 import { isEmail } from "@/lib/team/contacts";
 import { readGoogleDocText, shareViewOnly, subFolder, uploadFile } from "@/lib/team/drive";
 import { htmlToPdf } from "@/lib/pdf";
-import { createInterview, docUrl, fileUrl, type Guest, idFromUrl, meetCodeOf, meetState, moveInterview, setGuests } from "./meet";
+import { createInterview, docUrl, eventArtifacts, fileUrl, type Guest, idFromUrl, meetCodeOf, meetState, moveInterview, setGuests } from "./meet";
 import { evaluateTranscript, ModelsBusyError, transcriptWordCount } from "./scorecard/evaluate";
 import { render, reportTitle } from "./scorecard/render";
 import { SDE_MENTOR } from "./scorecard/tracks";
@@ -132,7 +132,7 @@ async function roundTab(round: RoundTab, t: Table, now: Date): Promise<CellWrite
     const when = start0 instanceof Date ? start0 : null;
     try {
       // A transcript link in the row (pasted by the team, or Meet's): the report is made from it, whatever the time.
-      if (WATCH.has(status) && !t.get(r, `${round.round} Scorecard`) && t.get(r, "Transcript").split(/\s+/).some((x) => idFromUrl(x))) {
+      if (WATCH.has(status) && status !== ST.noTranscript && !t.get(r, `${round.round} Scorecard`) && t.get(r, "Transcript").split(/\s+/).some((x) => idFromUrl(x))) {
         set(r, "Attempts", 0);
         set(r, "Next Try", now.toISOString());
         set(r, "Meeting Status", ST.making);
@@ -187,9 +187,24 @@ async function roundTab(round: RoundTab, t: Table, now: Date): Promise<CellWrite
       const last = checked.get(eventId) ?? 0;
       if (now.getTime() - last < (PRE.has(status) ? 2 : 10) * 60_000) continue;
       checked.set(eventId, now.getTime());
+      // The call's files, as Meet attaches them to the calendar event: the notes / transcript doc
+      // (the report is made from it now) and the recording (it may follow later).
+      const art = await eventArtifacts(eventId);
+      const docsValue = art.docs.map(docUrl).join("\n");
+      if (art.docs.length && !(status === ST.noTranscript && docsValue === t.get(r, "Transcript"))) {
+        for (const d of art.docs) await shareViewOnly(d).catch(() => undefined);
+        for (const f of art.recordings) await shareViewOnly(f).catch(() => undefined);
+        set(r, "Transcript", docsValue);
+        if (art.recordings.length) set(r, "Recording", art.recordings.map(fileUrl).join("\n"));
+        set(r, "Attempts", 0);
+        set(r, "Next Try", now.toISOString());
+        set(r, "Note", `Interview ${istDate(start ?? now)}`);
+        set(r, "Meeting Status", ST.making);
+        continue;
+      }
       const code = meetCodeOf(t.get(r, "Meet Link"));
       if (!code) continue;
-      const m = await meetState(code);
+      const m = await meetState(code).catch(() => ({ kind: "none" }) as const);
       const end = start ? start.getTime() + durationMin() * 60_000 : Infinity;
       if (m.kind === "none") {
         if (now.getTime() > end + 6 * 3600_000) set(r, "Meeting Status", ST.noShow);
@@ -232,8 +247,11 @@ async function lateRecordings(t: Table, now: Date): Promise<CellWrite[]> {
     const last = checked.get(`rec:${eventId}`) ?? 0;
     if (now.getTime() - last < 5 * 60_000) continue;
     checked.set(`rec:${eventId}`, now.getTime());
-    const m = await meetState(code).catch(() => null);
-    const files = m && (m.kind === "ready" || m.kind === "no_transcript") ? m.recordingFiles : [];
+    let files = (await eventArtifacts(eventId).catch(() => null))?.recordings ?? [];
+    if (!files.length) {
+      const m = await meetState(code).catch(() => null);
+      files = m && (m.kind === "ready" || m.kind === "no_transcript") ? m.recordingFiles : [];
+    }
     if (!files.length) continue;
     for (const f of files) await shareViewOnly(f).catch(() => undefined);
     w.push({ table: t, row: r, header: "Recording", value: files.map(fileUrl).join("\n") });
@@ -277,10 +295,19 @@ async function makeReport(round: RoundTab, t: Table, r: number): Promise<CellWri
   const docs = t.get(r, "Transcript").split(/\s+/).map(idFromUrl).filter((x): x is string => Boolean(x));
   let text = "";
   for (const d of docs) text += `${await readGoogleDocText(d)}\n`;
-  const transcript = transcriptOnly(text) ?? text;
+  const transcript = transcriptOnly(text);
+  // The notes doc is attached when note-taking starts and filled in after the call: within 4 hours of
+  // the slot, an empty or transcript-less doc is looked at again in 4 minutes.
+  const slot = Date.parse(t.get(r, "Scheduled For"));
+  const fresh = Number.isFinite(slot) && Date.now() - slot < 4 * 3600_000;
+  if ((transcript === null || transcriptWordCount(transcript) < 150) && fresh)
+    return [set("Next Try", new Date(Date.now() + 4 * 60_000).toISOString()), set("Note", "Waiting for Meet to finish the transcript")];
+  // Notes by Gemini without the transcript tab: there is nothing to score from.
+  if (transcript === null) return [set("Meeting Status", ST.noTranscript)];
   if (transcriptWordCount(transcript) < 150) return [set("Meeting Status", ST.short)];
   const name = t.get(r, "Candidate Name");
   const date = t.get(r, "Note").match(/^Interview (.+)$/)?.[1] ?? istDate(new Date(t.get(r, "Scheduled For") || Date.now()));
+  // (the Note may say "Waiting for Meet…": the date then comes from the slot)
   const recording = t.get(r, "Recording").split(/\s+/)[0] ?? "";
   const res = await evaluateTranscript({
     transcript,

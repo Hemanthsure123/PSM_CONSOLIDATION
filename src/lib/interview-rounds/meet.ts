@@ -153,6 +153,31 @@ export async function meetState(meetCode: string): Promise<MeetState> {
   });
 }
 
+/**
+ * The files Meet attaches to the calendar event once a call is over: "Notes by Gemini" / transcript
+ * docs (the transcript is a tab of the notes doc) and recordings. Read through Calendar, because the
+ * Meet API's conference records are only visible for spaces the app made itself (meetings.space.created),
+ * and these spaces are made by Calendar.
+ */
+export async function eventArtifacts(eventId: string): Promise<{ docs: string[]; recordings: string[] }> {
+  return withTeam(async (auth) => {
+    const ev = (await cal(auth).events.get({ calendarId: "primary", eventId, fields: "attachments" })).data;
+    const docs: string[] = [];
+    const recordings: string[] = [];
+    for (const a of ev.attachments ?? []) {
+      const id = a.fileId || idFromUrl(a.fileUrl ?? "");
+      if (!id) continue;
+      const title = a.title ?? "";
+      if (a.mimeType === "application/vnd.google-apps.document" || /Notes by Gemini|- Transcript/i.test(title)) {
+        if (!docs.includes(id)) docs.push(id);
+      } else if ((a.mimeType ?? "").startsWith("video/") || /- Recording( \d+)?$/i.test(title)) {
+        if (!recordings.includes(id)) recordings.push(id);
+      }
+    }
+    return { docs, recordings };
+  });
+}
+
 export const docUrl = (id: string) => `https://docs.google.com/document/d/${id}/edit`;
 export const fileUrl = (id: string) => `https://drive.google.com/file/d/${id}/view`;
 export const idFromUrl = (url: string) => url.match(/\/d\/([\w-]{20,})/)?.[1] ?? null;
