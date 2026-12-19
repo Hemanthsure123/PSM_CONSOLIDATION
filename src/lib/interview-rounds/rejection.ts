@@ -5,7 +5,7 @@ import { SOURCE, colLetter, sheetId, sheetsClient, type Table } from "./sheet";
 /**
  * The assessment rejection mail (text approved by the drive team on 2026-12-19). Every row in the
  * assessment tracker marked "Not cleared" gets it once, from the team account; the "Rejection Mail"
- * column (added after the tracker's last column) records when, so nobody gets it twice.
+ * column (added after the tracker's last used column) records when, so nobody gets it twice.
  * INTERVIEW_REJECTION_MAIL=off stops the sending.
  */
 
@@ -55,10 +55,10 @@ export async function sendRejections(t: Table | undefined, now = new Date()): Pr
   if (!due.length) return 0;
   const api = sheetsClient();
   const tab = `'${t.tab.replace(/'/g, "''")}'`;
-  // The log column: added once, right after the tracker's last header.
+  // The log column: added once, after the tracker's last used column (a header-less formula column counts).
   let col = t.col(REJECTION_COL);
   if (col < 0) {
-    col = t.header.length;
+    col = Math.max(t.header.length, ...t.rows.map((row) => row.length));
     await api.spreadsheets.values.update({ spreadsheetId: sheetId(), range: `${tab}!${colLetter(col)}1`, valueInputOption: "RAW", requestBody: { values: [[REJECTION_COL]] } });
   }
   let sent = 0;
