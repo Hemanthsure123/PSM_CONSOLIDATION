@@ -49,6 +49,13 @@ export const LEGACY_DATETIME_COL = "Interview Date & Time";
 /** The panel's own TR-1 ratings (dropdown), filled by hand next to the AI scorecard. */
 export const PANEL_COLS = ["Coding Explanation", "Communication", "Project Explanation", "Tech Stack Based Questions", "AI Knowledge"];
 export const PANEL_OPTIONS = ["Strong Hire", "Medium Hire", "Low Hire"];
+/** The panel's own MR (final round) notes, each a dropdown that still takes typed text. */
+export const MR_PANEL_COLS: Record<string, string[]> = {
+  "Panel Verdict": PANEL_OPTIONS,
+  "Technical Depth": ["High", "Medium", "Low"],
+  Intent: ["High", "Medium", "Low"],
+  "Can Be Suitable for SDEM": ["Yes", "No", "Maybe"],
+};
 
 /** Who takes the interview (typed, for tracking only: not invited). */
 export const PANEL_NAME_COL = "Panel Name";
@@ -77,7 +84,7 @@ export const ROUNDS: RoundTab[] = [
     round: "MR",
     label: "Final Round (MR)",
     next: "MR Cleared",
-    headers: [...START, "TR-1 Scorecard", "TR-1 Rating (/10)", ...roundCols("MR", [], true), ...HIDDEN],
+    headers: [...START, "TR-1 Scorecard", "TR-1 Rating (/10)", ...roundCols("MR", Object.keys(MR_PANEL_COLS), true), ...HIDDEN],
     carry: ["TR-1 Scorecard", "TR-1 Rating (/10)", "MR Scorecard", "MR Rating (/10)"],
   },
 ];
