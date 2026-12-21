@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { CHECK, jobLabel, LOOP, pickLabel, tabTitle, VERIFIED, WHERE } from "@/lib/resume-loop/config";
 import { type Application, detect, type DetectInput, isScreeningRejection, type Share } from "@/lib/resume-loop/detect";
 import { type CandidateRow, emptyState, improvementWritten, kpis, loopStatus, PLACEHOLDER, rejectionRows } from "@/lib/resume-loop/model";
-import { overviewBlocks, resumeFindings, tabBlocks, writeRequests } from "@/lib/resume-loop/content";
+import { lookedFor, overviewBlocks, resumeFindings, tabBlocks, writeRequests } from "@/lib/resume-loop/content";
 
 const H = 3600_000;
 const now = Date.parse("2026-12-21T10:00:00Z");
@@ -122,6 +122,7 @@ assert.equal(k.overdue, 1, "the pending one is 50 h old");
 assert.equal(k.atsYes, 1);
 
 // ── The document ──
+assert.deepEqual(lookedFor("MERN Full Stack - HTML, CSS, React").slice(0, 3), ["MERN Full Stack", "HTML", "CSS"]);
 const blocks = tabBlocks({ company: "Acme", role: "Backend Intern", ctc: "10-12", date: "16 Dec 2026", techStack: "Node.js, SQL", review: null });
 const text = blocks.map((x) => x.text).join("\n");
 assert.ok(text.includes("Your profile was not shortlisted for this job."));

@@ -51,7 +51,9 @@ const li = (text: string): Block => ({ text, style: "NORMAL_TEXT", bullet: true 
 const gap = (): Block => p("");
 
 export function lookedFor(techStack: string): string[] {
-  return [...new Set(jobSkills(techStack).map((s) => s.label))].slice(0, 10);
+  // "MERN Full Stack - HTML, CSS": the heading before a dash is its own item.
+  const labels = jobSkills(techStack).flatMap((s) => s.label.split(/\s+[-–]\s+/));
+  return [...new Set(labels.map((l) => l.trim()).filter(Boolean))].slice(0, 10);
 }
 
 export function resumeFindings(r: TabReview | null): string[] {
