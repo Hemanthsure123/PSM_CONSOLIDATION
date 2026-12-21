@@ -111,8 +111,23 @@ const TERMS: Array<[RegExp, string]> = [
   [/^internal score$/, "The internal score is our own Academy score of a person, from 0 to 100, based on our assessments. It is ours, not a company's."],
   [/^(the )?(academy )?(assessed )?pool$/, "The pool is the Academy assessed pool: the people in the \"Academy > 8 LPA Assessed Pool\" sheet, all of whom have taken our assessments."],
   [/^job matches?$/, "Job matches are possible fits our matching tool found between a person's resume and an open role they haven't been sent for yet. They are suggestions for a person to check, not applications."],
+  [/^no[- ]?shows?$|^did not attend$/, "A no-show means the person did not turn up for a company interview or test that was set up for them. It counts against them with the company, so we confirm attendance before each round."],
   [/^(in process|awaiting|on hold|closed|shared)( status)?$/, "These are where a profile stands with a company: shared = we sent it and the company hasn't started rounds; in process = in the company's rounds; awaiting = a round is done and we're waiting for the result; on hold = the company paused the role; closed = the company closed the role before a result."],
 ];
+
+/**
+ * The known terms a longer question asks about ("what is TR1 and how many people cleared it" → TR1's definition). For
+ * answers written by code, which can't explain a word on their own. Pure.
+ */
+export function definitionsAsked(question: string): string[] {
+  const out: string[] = [];
+  const re = /\b(?:what(?:'s| is| are| does| do)|meaning of|define|explain(?: the term)?)\s+(?:an?\s+|the\s+)?["'“]?([a-z0-9 +/.-]{2,40}?)["'”]?\s*(?:mean|means|stand for|stands for)?\s*(?=\band\b|[?,.;]|$)/gi;
+  for (const m of question.matchAll(re)) {
+    const hit = TERMS.find(([t]) => t.test(m[1].toLowerCase().trim()));
+    if (hit && !out.includes(hit[1])) out.push(hit[1]);
+  }
+  return out;
+}
 
 /** "What does TR1 mean?", "define CTC": a plain definition, answered without the data. */
 export function termPlan(question: string): Plan | null {

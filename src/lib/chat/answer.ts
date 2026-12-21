@@ -1,6 +1,6 @@
 import "server-only";
 import { geminiStreamText, type GeminiStreamEvent } from "@/lib/gemini-keys";
-import { askBackupWriter, backupReady, geminiOff } from "./fallback";
+import { askBackupWriter, backupReady, geminiChoice, geminiOff } from "./fallback";
 import { amongNamed, searchPeople, periodCounts, hasBoth, shortRoleList, type KeyFact } from "./key-facts";
 import { evidenceForPrompt, overviewOf, type EvidenceBlock } from "./evidence";
 import { asksWhyRejected } from "./gate";
@@ -137,6 +137,8 @@ export interface AnswerInput {
   contextCompanies?: string[];
   /** A rewrite: the previous draft and what the verifier found wrong in it. */
   correction?: { draft: string; problems: string[] };
+  /** V1: more instructions worked out by code (how to show the splits of a total). */
+  notes?: string[];
 }
 
 /** A complete list of at most 30 people that IS the answer: every one is named, and the number in the first sentence is theirs. */
@@ -184,6 +186,7 @@ export function answerPrompt(input: AnswerInput): string {
     late ? `${count} more ${count === 1 ? "interview has" : "interviews have"} a result but no date in our schedule [${late.id}], so some may also belong to this period. Say this once, in one plain sentence right after the number of interviews, with the number ${count}. It is not part of the count.` : "",
     ours ? `[${ours.id}] is why WE did not send some profiles, not why a company rejected anyone: introduce it as "our own reviews".` : "",
     list ? `The list in [${list.id}] has ${list.people} people, and all of them fit the question. Start with that number and name every one.` : "",
+    ...(input.notes ?? []),
   ].filter(Boolean);
   const note = notes.length ? `\n\nREMEMBER: ${notes.join(" ")}` : "";
   return `${hist}TODAY (IST): ${input.todayIst}\nQUESTION: ${input.question}\n\nEVIDENCE\n${evidenceForPrompt(input.blocks)}${note}${fix}`;
@@ -215,7 +218,7 @@ export async function* streamAnswer(input: AnswerInput, preferKeys: ChatKeys, si
 function geminiAnswer(input: AnswerInput, deep: boolean, preferKeys: ChatKeys, signal?: AbortSignal) {
   return geminiStreamText(answerPrompt(input), {
     systemInstruction: ANSWER_SYSTEM,
-    models: preferKeys === "paid" ? (deep ? DEEP_ANSWER_MODELS : ANSWER_MODELS) : deep ? FREE_DEEP_MODELS : FREE_ANSWER_MODELS,
+    models: geminiChoice() ?? (preferKeys === "paid" ? (deep ? DEEP_ANSWER_MODELS : ANSWER_MODELS) : deep ? FREE_DEEP_MODELS : FREE_ANSWER_MODELS),
     temperature: 0.1,
     seed: 11,
     thinking: "minimal",

@@ -17,8 +17,19 @@ const GROQ_MODEL = process.env.CHAT_GROQ_MODEL || "openai/gpt-oss-120b";
 /** About 4 characters a token, and the answer needs room too: a longer prompt is refused by Groq's per-minute limit. */
 const GROQ_MAX_CHARS = 26_000;
 
+/**
+ * CHAT_MODEL=provider:model — one chosen model plans and writes every answer (V1: the system must hold up whatever model
+ * is plugged in, e.g. CHAT_MODEL=mistral:ministral-8b-latest or CHAT_MODEL=gemini:gemini-2.5-flash). Unset: the usual
+ * chain of free models. The checks against the data, the splits and the code-made facts are the same for every model.
+ */
+export function chosenModel(): { provider: "gemini" | "mistral"; model: string } | null {
+  const m = /^(gemini|mistral):\s*(\S+)$/i.exec((process.env.CHAT_MODEL ?? "").trim());
+  return m ? { provider: m[1].toLowerCase() as "gemini" | "mistral", model: m[2] } : null;
+}
+/** The Gemini models to use instead of the usual list, when CHAT_MODEL chose one. */
+export const geminiChoice = (): string[] | null => (chosenModel()?.provider === "gemini" ? [chosenModel()!.model] : null);
 /** Skip Gemini for the plan. */
-export const mistralOnly = () => process.env.CHAT_MISTRAL === "only";
+export const mistralOnly = () => process.env.CHAT_MISTRAL === "only" || chosenModel()?.provider === "mistral";
 /** Skip Gemini for the answer. */
 export const geminiOff = () => mistralOnly() || process.env.CHAT_GROQ === "only";
 export const mistralReady = () => process.env.CHAT_MISTRAL !== "off" && hasProviderKeys("mistral");
@@ -37,9 +48,11 @@ interface Ask {
 /** The first Mistral model that answers. Throws when none does. */
 export async function askMistral(req: Ask): Promise<{ text: string; model: string }> {
   const errors: string[] = [];
-  for (const model of MODELS) {
+  const chosen = chosenModel();
+  for (const model of chosen?.provider === "mistral" ? [chosen.model] : MODELS) {
     try {
-      const { text } = await pooledChatJson("mistral", model, { system: req.system, user: req.user, temperature: req.temperature, plainText: !req.json, timeoutMs: 25_000, singleRound: true, feature: "chat" });
+      // the only model in use (CHAT_MISTRAL=only, or CHAT_MODEL=mistral:…) waits for a free key instead of failing: nowhere else to go
+      const { text } = await pooledChatJson("mistral", model, { system: req.system, user: req.user, temperature: req.temperature, plainText: !req.json, timeoutMs: 25_000, singleRound: !mistralOnly(), maxWaitMs: mistralOnly() ? 40_000 : undefined, feature: "chat" });
       return { text, model };
     } catch (err) {
       errors.push(err instanceof Error ? err.message.slice(0, 160) : String(err));

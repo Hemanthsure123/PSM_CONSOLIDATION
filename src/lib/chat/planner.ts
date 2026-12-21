@@ -1,7 +1,7 @@
 import "server-only";
 import { geminiGenerateJson } from "@/lib/gemini-keys";
 import { ENTITIES, GLOSSARY } from "./semantic-model";
-import { askMistral, mistralOnly, mistralReady } from "./fallback";
+import { askMistral, geminiChoice, mistralOnly, mistralReady } from "./fallback";
 import { MEASURE_FNS, type QuerySpec } from "./dsl";
 import { keyOrder, type ChatKeys } from "./stats";
 import type { DataContext } from "./context";
@@ -393,7 +393,7 @@ async function planWithMistral(ctx: Pick<DataContext, "enums" | "counts">, input
 async function planOnce(ctx: Pick<DataContext, "enums" | "counts">, input: PlanInput, preferKeys: ChatKeys): Promise<{ plan: Plan; raw: string }> {
   const raw = await geminiGenerateJson(plannerUser(input), {
     systemInstruction: plannerSystem(ctx),
-    models: preferKeys === "paid" ? PLANNER_MODELS : FREE_PLANNER_MODELS,
+    models: geminiChoice() ?? (preferKeys === "paid" ? PLANNER_MODELS : FREE_PLANNER_MODELS),
     quick: true,
     onError: process.env.CHAT_DEBUG ? (e) => console.warn(`[chat] plan: ${e.model} ${e.key}: ${e.message.replace(/\s+/g, " ").slice(0, 260)}`) : undefined,
     temperature: 0,

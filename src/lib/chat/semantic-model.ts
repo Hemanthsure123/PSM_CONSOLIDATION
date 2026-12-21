@@ -202,7 +202,7 @@ export const ENTITIES: Entity[] = [
         coalesce(nullif(s.track, ''), nullif(p.sheet_track, '')) as track,
         nullif(p.mentor_name, '') as mentor,
         s.priority, coalesce(s.tags, '{}') as tags,
-        a.eligible as job_eligible, a.job_eligibility, a.pool_standing,
+        coalesce(a.eligible, false) as job_eligible, a.job_eligibility, a.pool_standing,
         r.internal_score, r.stage_label as academy_stage, r.tier as academy_tier, r.dsa_offline_cleared,
         (p.first_seen_at at time zone 'Asia/Kolkata')::date as added_on
       from app.pool_candidates p
@@ -224,8 +224,8 @@ export const ENTITIES: Entity[] = [
       { name: "mentor", type: "text", desc: "mentor's first name", enumerate: true },
       { name: "priority", type: "text", desc: "mentor-set priority p0..p3", enumerate: true },
       { name: "tags", type: "text[]", desc: "mentor-set tech tags" },
-      { name: "job_eligible", type: "bool", desc: "true when the internal Job Eligibility tag is Eligible" },
-      { name: "job_eligibility", type: "text", desc: "Job Eligibility tag text", enumerate: true },
+      { name: "job_eligible", type: "bool", desc: "true when the internal Job Eligibility tag is Eligible; false otherwise (no tag counts as not eligible)" },
+      { name: "job_eligibility", type: "text", desc: "Job Eligibility tag text as typed (blank for some people). To count eligible or NOT eligible people use job_eligible, never this", enumerate: true },
       { name: "pool_standing", type: "text", desc: "internal standing label", enumerate: true },
       { name: "internal_score", type: "number", desc: "internal Academy score (0-100)" },
       { name: "academy_stage", type: "text", desc: "Academy stage label", enumerate: true },

@@ -24,6 +24,11 @@ import { isWeakBackup } from "./fallback";
 import { verifyAnswer, type Verification } from "./verify";
 import { cacheGet, cacheKey, cachePut, chatKeyPreference, planGet, planPut, recordTrace, type Trace } from "./stats";
 import { ENTITY_BY_NAME, type EntityName } from "./semantic-model";
+import { analyzeAsks, perEntity, type AskPart } from "./split";
+import { DIM_PREFIX, dimensionFacts, dimensionNote, withDimensions } from "./dimensions";
+import { composeAnswer } from "./compose";
+import { Explainer, plainCodes, withoutRepeats } from "./plain";
+import { mistralOnly } from "./fallback";
 
 /**
  * "Ask the pool" — the engine. Transport-agnostic: ask() yields ChatEvents that the CLI prints and
@@ -55,6 +60,8 @@ export interface ChatInput {
   noCache?: boolean;
   /** Skip only the answer cache (measures a repeat question after a data refresh: plan cache on). */
   noAnswerCache?: boolean;
+  /** V1: answer this as asked, without splitting it into its asks (each part of a split question). */
+  whole?: boolean;
 }
 
 export interface PlanSummary {
@@ -63,6 +70,8 @@ export interface PlanSummary {
   standalone?: string;
   calls: Array<{ id: string; tool: string; title: string; describe: string }>;
   warnings: string[];
+  /** V1: the asks a question with several of them was split into, in the order they are answered. */
+  parts?: string[];
 }
 
 export type ChatEvent =
@@ -449,11 +458,100 @@ function compilePlan(p: Plan, ctx: DataContext, opts: { question?: string; compa
     addTool("company", companyQueries(about[0], wantsWhy ? "why" : "funnel"));
     out.companyTool.push(about[0]);
   }
+  // V1: a split of a total is extra (left out when empty); charts for the first two splits only
+  out.items.filter((it) => it.title.startsWith(DIM_PREFIX)).forEach((it, i) => {
+    it.optional = true;
+    if (i >= 2) it.noChart = true;
+  });
   return out;
+}
+
+/** V1 is on unless CHAT_V1=off (the switch back to V0's behaviour). */
+const v1On = () => process.env.CHAT_V1 !== "off";
+/** CHAT_WRITER=code: no model writes the answer; code puts it together from the rows. */
+const codeWriter = () => process.env.CHAT_WRITER === "code";
+
+/**
+ * Many people at once (V1). At most CHAT_MAX_ACTIVE questions are worked on together (default 8: the free keys are shared);
+ * the rest wait their turn in order and are told so. The same question asked by two people at the same moment is worked
+ * out once and both get the answer.
+ */
+const MAX_ACTIVE = Math.max(1, Number(process.env.CHAT_MAX_ACTIVE) || 8);
+const shared = globalThis as unknown as { __chatSlots?: { active: number; waiting: Array<() => void> }; __chatInflight?: Map<string, Promise<ChatEvent[]>> };
+const slots: { active: number; waiting: Array<() => void> } = (shared.__chatSlots ??= { active: 0, waiting: [] });
+const inflight: Map<string, Promise<ChatEvent[]>> = (shared.__chatInflight ??= new Map());
+
+/** A turn to work on a question: at once, or after the ones before it. False when the person stopped while waiting. */
+function takeSlot(signal?: AbortSignal): true | Promise<boolean> {
+  if (slots.active < MAX_ACTIVE) {
+    slots.active++;
+    return true;
+  }
+  return new Promise<boolean>((done) => {
+    const go = () => {
+      signal?.removeEventListener("abort", stop);
+      done(true);
+    };
+    const stop = () => {
+      const i = slots.waiting.indexOf(go);
+      if (i >= 0) slots.waiting.splice(i, 1);
+      done(false);
+    };
+    slots.waiting.push(go);
+    signal?.addEventListener("abort", stop, { once: true });
+  });
+}
+
+/** The turn goes to the next one waiting (the count stays), else it is given back. */
+function releaseSlot(): void {
+  const next = slots.waiting.shift();
+  if (next) next();
+  else slots.active = Math.max(0, slots.active - 1);
+}
+
+/** Today's busy-ness, for the load test and the health check. */
+export function chatLoad(): { active: number; waiting: number; inflight: number; max: number } {
+  return { active: slots.active, waiting: slots.waiting.length, inflight: inflight.size, max: MAX_ACTIVE };
 }
 
 /** One question → a stream of events. Never throws; failures arrive as an "error" event. */
 export async function* ask(input: ChatInput): AsyncGenerator<ChatEvent> {
+  // the same question at the same moment (same chat so far): worked out once
+  const key = !input.noCache && !input.noAnswerCache && v1On() ? cacheKey(["inflight", normalize(String(input.question ?? "")), (input.history ?? []).slice(-2), input.state ?? null]) : "";
+  const same = key ? inflight.get(key) : undefined;
+  if (same) {
+    yield { type: "status", text: "Someone asked this a moment ago. Sharing that answer…" };
+    const events = await same;
+    if (events.some((e) => e.type === "done")) {
+      for (const e of events) yield e.type === "done" ? { ...e, id: randomUUID(), cached: true } : e;
+      return;
+    }
+  }
+  let share: (events: ChatEvent[]) => void = () => {};
+  if (key && !same) inflight.set(key, new Promise<ChatEvent[]>((r) => (share = r)));
+  const seen: ChatEvent[] = [];
+  try {
+    for await (const e of answerOne(input)) {
+      if (key) seen.push(e);
+      yield e;
+    }
+  } finally {
+    if (key && !same) {
+      inflight.delete(key);
+      share(seen);
+    }
+  }
+}
+
+/** V1: the asks of a question. Several different asks are answered one by one; "tell me about A and B" once per name. */
+async function asksOf(question: string): Promise<AskPart[] | null> {
+  const plan = analyzeAsks(question);
+  if (plan.mode === "split") return plan.parts;
+  const ctx = await getDataContext();
+  return perEntity(question, resolve(ctx.index, question).companies);
+}
+
+async function* answerOne(input: ChatInput): AsyncGenerator<ChatEvent> {
   const queue: ChatEvent[] = [];
   let wake: (() => void) | null = null;
   let finished = false;
@@ -462,7 +560,21 @@ export async function* ask(input: ChatInput): AsyncGenerator<ChatEvent> {
     wake?.();
   };
   const tally = emptyTally();
-  const run = withLlmContext({ feature: "chat", automation: false, collector: tally }, () => pipeline(input, push, tally))
+  const work = async () => {
+    const turn = takeSlot(input.signal);
+    if (turn !== true) {
+      push({ type: "status", text: "A few people are asking at once. Yours is next…" });
+      if (!(await turn)) return;
+    }
+    try {
+      const parts = v1On() && !input.whole ? await asksOf(String(input.question ?? "")) : null;
+      if (parts && parts.length > 1) await multiPipeline(input, parts, push, tally);
+      else await pipeline(input, push, tally);
+    } finally {
+      releaseSlot();
+    }
+  };
+  const run = withLlmContext({ feature: "chat", automation: false, collector: tally }, work)
     .catch((err) => push({ type: "error", message: friendly(err) }))
     .finally(() => {
       finished = true;
@@ -478,6 +590,170 @@ export async function* ask(input: ChatInput): AsyncGenerator<ChatEvent> {
     wake = null;
   }
   await run;
+}
+
+/** A part's evidence ids moved past the parts before it ("[E1]" → "[E4]"), so the parts of one answer never share one. */
+export function shiftIds(text: string, by: number): string {
+  if (!by) return text;
+  return text.replace(/\[([^\]\n]{1,80})\]/g, (m, inner: string) => (/^\s*E\d+(?:\s*[,;]\s*E\d+)*\s*$/.test(inner) ? `[${inner.replace(/E(\d+)/g, (_x, d: string) => `E${Number(d) + by}`)}]` : m));
+}
+const shiftId = (id: string, by: number) => id.replace(/^E(\d+)$/, (_x, d: string) => `E${Number(d) + by}`);
+const NEXT_RE = /\s*(?:\*\*)?you could ask next[\s\S]*$/i;
+/** Text held back at the end of a part until it is complete, so its "You could ask next" never flashes on screen. */
+const HOLD = 48;
+
+/** A part as its heading: "how many are in the pool" → "How many are in the pool?" */
+export function headline(text: string): string {
+  const t = text.replace(/\s+/g, " ").trim().replace(/^./, (c) => c.toUpperCase());
+  const cut = t.length > 140 ? `${t.slice(0, 137).replace(/\s+\S*$/, "")}…` : t;
+  if (!/^(how|what|which|who|whom|whose|why|when|where|is|are|was|were|do|does|did|can|could|should|will|has|have|any)\b/i.test(cut)) return cut.replace(/\?$/, "");
+  return /[?.!…]$/.test(cut) ? cut : `${cut}?`;
+}
+
+/**
+ * V1: a question with several different asks ("how many are in rounds, why do people get rejected, and what is TR1?").
+ * Each ask runs the whole pipeline on its own (its own plan, data and checked answer) and all of them start together;
+ * the answers are shown in order, each under its own heading, as one message with one set of tables.
+ */
+async function multiPipeline(input: ChatInput, parts: AskPart[], push: (e: ChatEvent) => void, tally: UsageTally): Promise<void> {
+  const t0 = Date.now();
+  const last = parts.length - 1;
+  const runs = parts.map(() => ({ events: [] as ChatEvent[], done: false }));
+  let wake: (() => void) | null = null;
+  const poke = () => {
+    const w = wake;
+    wake = null;
+    w?.();
+  };
+  const all = parts.map((part, i) =>
+    pipeline({ ...input, question: part.text, whole: true }, (e) => {
+      runs[i].events.push(e);
+      poke();
+    }, tally)
+      .catch((err) => void runs[i].events.push({ type: "error", message: friendly(err) }))
+      .finally(() => {
+        runs[i].done = true;
+        poke();
+      }),
+  );
+
+  let offset = 0;
+  const evidence: PublicEvidence[] = [];
+  const calls: PlanSummary["calls"] = [];
+  const warnings: string[] = [];
+  let intent: Intent | undefined;
+  let fast = true;
+  const verifs: Verification[] = [];
+  const state: ChatState = { people: [], companies: [] };
+  const listed = new Map<string, PersonRef>();
+  const listedCompanies = new Set<string>();
+  const sources = new Map<string, SourceAge>();
+  let model: string | undefined;
+  let dataVersion = "";
+  let blocksTotal = 0;
+  let rows = 0;
+  const ms: Record<string, number> = {};
+  let shown = "";
+  const say = (t: string) => {
+    if (!t) return;
+    shown += t;
+    push({ type: "token", text: t });
+  };
+
+  for (let i = 0; i <= last; i++) {
+    say(`${i ? "\n\n" : ""}**${i + 1}. ${headline(parts[i].text)}**\n\n`);
+    const start = shown;
+    let partText = "";
+    let sentText = ""; // what of this part is on the screen
+    let mine: PublicEvidence[] = [];
+    let options: string[] = [];
+    const visible = (final: boolean) => {
+      const own = withoutRepeats(partText, start);
+      const v = i === last ? own : own.replace(NEXT_RE, "").trimEnd();
+      return final || i === last ? v : v.slice(0, Math.max(sentText.length, v.length - HOLD));
+    };
+    const flush = (final: boolean) => {
+      const v = visible(final);
+      if (v === sentText) return;
+      if (v.startsWith(sentText)) {
+        if (!ms.firstToken) ms.firstToken = Date.now() - t0;
+        say(v.slice(sentText.length));
+      } else {
+        shown = start + v;
+        push({ type: "replace", text: shown });
+      }
+      sentText = v;
+    };
+    let k = 0;
+    for (;;) {
+      const r = runs[i];
+      while (k < r.events.length) {
+        const e = r.events[k++];
+        if (e.type === "status") {
+          if (!r.done) push(e); // an old step of a part that is already finished would only flash by
+        }
+        else if (e.type === "plan") {
+          // the intent of the first part that looked at data (a definition first is not what the message is about)
+          if (!intent || (!calls.length && e.plan.calls.length)) intent = e.plan.intent;
+          fast &&= e.plan.fastPath;
+          calls.push(...e.plan.calls.map((c) => ({ ...c, id: shiftId(c.id, offset) })));
+          warnings.push(...e.plan.warnings);
+        } else if (e.type === "evidence") {
+          mine = e.blocks.map((b) => ({ ...b, id: shiftId(b.id, offset) }));
+          push({ type: "evidence", blocks: [...evidence, ...mine] });
+          if (!ms.firstContent) ms.firstContent = Date.now() - t0;
+        } else if (e.type === "clarify") options = e.options;
+        else if (e.type === "token") {
+          partText += shiftIds(e.text, offset);
+          flush(false);
+        } else if (e.type === "replace") {
+          partText = shiftIds(e.text, offset);
+          flush(false);
+        } else if (e.type === "verification") {
+          verifs.push({ ...e.verification, citations: e.verification.citations.map((c) => shiftId(c, offset)), badCitations: e.verification.badCitations.map((c) => shiftId(c, offset)) });
+        } else if (e.type === "done") {
+          dataVersion = e.dataVersion;
+          model ??= e.trace.model;
+          rows += e.trace.rows;
+          for (const p of e.state.people) if (!state.people.some((x) => x.uid === p.uid)) state.people.push(p);
+          for (const c of e.state.companies) if (!state.companies.includes(c)) state.companies.push(c);
+          for (const p of e.state.listed ?? []) if (listed.size < 30) listed.set(p.uid, p);
+          for (const c of e.state.listedCompanies ?? []) if (listedCompanies.size < 30) listedCompanies.add(c);
+          for (const x of e.sources ?? []) sources.set(x.source, x);
+        } else if (e.type === "error") {
+          partText += `${partText ? "\n\n" : ""}I couldn't answer this part: ${e.message}`;
+          flush(false);
+        }
+      }
+      if (r.done) break;
+      await new Promise<void>((res) => (wake = res));
+    }
+    if (options.length) partText += `\n\nFor example: ${options.map((o) => `"${o}"`).join(", ")}.`;
+    flush(true);
+    evidence.push(...mine);
+    offset += mine.length;
+    blocksTotal += mine.length;
+  }
+  await Promise.all(all);
+  push({ type: "plan", plan: { intent: intent ?? "aggregate", fastPath: fast, calls, warnings, parts: parts.map((p) => p.text) } });
+  if (verifs.length) {
+    push({
+      type: "verification",
+      verification: {
+        ok: verifs.every((v) => v.ok),
+        numbersChecked: verifs.reduce((n, v) => n + v.numbersChecked, 0),
+        unsupported: verifs.flatMap((v) => v.unsupported),
+        badCitations: verifs.flatMap((v) => v.badCitations),
+        uncitedNumberSentences: verifs.reduce((n, v) => n + v.uncitedNumberSentences, 0),
+        citations: verifs.flatMap((v) => v.citations),
+        misbound: verifs.flatMap((v) => v.misbound),
+      },
+    });
+  }
+  if (listed.size > 1) state.listed = Array.from(listed.values());
+  if (listedCompanies.size > 1) state.listedCompanies = Array.from(listedCompanies);
+  ms.total = Date.now() - t0;
+  push({ type: "done", id: randomUUID(), cached: false, dataVersion, state, sources: Array.from(sources.values()), trace: { ms, costUsd: tally.inputCostUsd + tally.outputCostUsd, model, calls: blocksTotal, rows } });
 }
 
 /** The AI service is busy, or its stream broke off ("Failed to parse stream" when the connection is cut). */
@@ -595,6 +871,8 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
   }
   mark("plan", s);
   trace.intent = thePlan.intent;
+  // V1: a plan that asks for totals also gets them split by the 2-4 things that explain them (track, mentor, company…)
+  if (v1On()) thePlan = withDimensions(thePlan, question);
 
   const state: ChatState = { people: resolution.people.map(({ uid, name }) => ({ uid, name })), companies: [...resolution.companies] };
 
@@ -642,9 +920,9 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
     try {
       const r = await runPlanner(ctx, { question, todayIst: todayIst(), history, resolved: resolvedForPlanner, listed: input.state?.listed, listedCompanies: input.state?.listedCompanies, repair: { previous: raw, errors: compiled.errors } }, prefer);
       vectors = new Map([...vectors, ...(await embedSearches(r.plan))]);
-      const again = compilePlan(r.plan, ctx, { question, companyContext: companyContext(r.plan), vectors, otherThan, earlier });
+      const again = compilePlan(v1On() ? withDimensions(r.plan, question) : r.plan, ctx, { question, companyContext: companyContext(r.plan), vectors, otherThan, earlier });
       if (again.items.length || again.clarify) {
-        thePlan = r.plan;
+        thePlan = v1On() ? withDimensions(r.plan, question) : r.plan;
         raw = r.raw;
         compiled = again;
       }
@@ -711,7 +989,12 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
       if (b.tool !== "person" && !it.noChart) b.chart = chartFor(b);
       return b;
     });
-    const keep = (id: string) => !c.items.find((it) => it.id === id)?.optional || fresh.find((b) => b.id === id)!.rows.length > 0;
+    // an extra block that came back empty is left out; a split with one group says nothing ("one mentor's people: all in one track")
+    const keep = (id: string) => {
+      const it = c.items.find((x) => x.id === id);
+      const rows = fresh.find((b) => b.id === id)!.rows.length;
+      return !it?.optional || rows > (it.title.startsWith(DIM_PREFIX) ? 1 : 0);
+    };
     ran.push(...c.items.filter((it) => keep(it.id)));
     blocks.push(...fresh.filter((b) => keep(b.id)), ...c.notes);
     return fresh;
@@ -779,6 +1062,7 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
   const asked = history.length || trace.fastPath ? thePlan.standalone || question : question;
   const write = async (gate: AnswerGate, correction?: { draft: string; problems: string[] }): Promise<string> => {
     let draft = "";
+    const explain = new Explainer();
     const stop = new AbortController();
     const onAbort = () => stop.abort();
     input.signal?.addEventListener("abort", onAbort, { once: true });
@@ -790,11 +1074,13 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
       if (at < 0) return out;
       checked = true;
       const head = out.slice(0, at);
-      const add = missingFacts(text + head, facts);
+      const add = missingFacts(text + head, mustHave);
       return add ? `${head.trimEnd()}\n\n${add}\n\n${out.slice(at)}` : out;
     };
     const show = (out: string) => {
       if (!out) return;
+      // V1: no database code reaches the person, and a short form is explained the first time
+      if (v1On()) out = explain.apply(plainCodes(out));
       if (!text) {
         ms.firstToken = Date.now() - t0;
         ms.answerTtft = Date.now() - s;
@@ -804,7 +1090,7 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
       if (!quiet) emit({ type: "token", text: out });
     };
     try {
-      for await (const ev of streamAnswer({ question: asked, intent: thePlan!.intent, blocks, facts, todayIst: todayIst(), history, correction, contextCompanies: input.state?.companies }, prefer, stop.signal)) {
+      for await (const ev of streamAnswer({ question: asked, intent: thePlan!.intent, blocks, facts, todayIst: todayIst(), history, correction, contextCompanies: input.state?.companies, notes: v1On() ? [dimensionNote(blocks, asked)].filter(Boolean) : undefined }, prefer, stop.signal)) {
         if (ev.type !== "text") {
           model = ev.model;
           gate.strict = !!model && !/^gemini/i.test(model);
@@ -831,14 +1117,23 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
     }
     return draft;
   };
+  // the writer is told the key facts; the split lines are only checked after it wrote (its note says how to use the splits)
   const facts = keyFacts(asked, blocks);
+  const mustHave = [...facts, ...(v1On() ? dimensionFacts(blocks, asked) : [])];
   const first0 = blocks[0];
   // a complete list, short or long: "12 people are in interviews" when the list has 20 is stopped
   const listSize = wholeList(thePlan.intent, blocks)?.people ?? (thePlan.intent === "list" && first0?.tool === "interviews" && first0.columns.includes("name") && first0.rows.length >= first0.total && (first0.people ?? 0) > 30 ? first0.people : undefined);
   let gate = new AnswerGate(blocks, question, false, "", listSize);
   let draft = "";
   let dataOnly = false; // the answer is not worth keeping: the data alone, or words from the backup AI
-  try {
+  if (codeWriter()) {
+    // CHAT_WRITER=code: no model writes; the answer is put together from the rows (the floor under every model)
+    text = plainCodes(composeAnswer(asked, thePlan.intent, blocks, mustHave));
+    text = new Explainer().apply(text);
+    ms.firstToken = Date.now() - t0;
+    emit({ type: "token", text });
+    model = "code";
+  } else try {
     draft = await onceMore(
       () => {
         gate = new AnswerGate(blocks, question, false, "", listSize);
@@ -881,7 +1176,9 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
       text += note;
       emit({ type: "token", text: note });
     }
-    // the numbers are already here: show them rather than an error (and never keep this in the cache)
+    // the numbers are already here: show them rather than an error (and never keep this in the cache).
+    // V1: the whole answer, put together from the rows by code, instead of one line
+    else if (v1On()) emit({ type: "token", text: (text = `${new Explainer().apply(plainCodes(composeAnswer(asked, thePlan.intent, blocks, mustHave)))}\n\n_The AI writer was busy, so this answer was put together straight from the data._`) });
     else emit({ type: "token", text: (text = `${safeLead(blocks) || "Here is the data for your question."}\n\nThe AI that writes the explanation is busy right now, so this is only the data. Ask again in a minute for the full answer.`) });
   }
   if (gate.leadFailed && !input.signal?.aborted) {
@@ -908,14 +1205,20 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
   }
   if (backupPlan || isWeakBackup(model)) {
     dataOnly = true;
-    if (text.trim()) {
+    if (text.trim() && !mistralOnly()) {
       const note = "\n\nThe main AI is busy, so a backup AI helped with this answer. Ask again in a few minutes for a fuller one.";
       text += note;
       emit({ type: "token", text: note });
     }
   }
   if (!text.trim()) {
-    text = safeLead(blocks) || "I found the data for this. The full list is in the table below.";
+    // V1: every sentence the writer tried was stopped by the number check, so the answer is put together from the rows
+    // by code (always true to the data) rather than one bare line; not kept in the cache, the writer may do better next time
+    if (v1On() && blocks.some((b) => b.rows.length)) {
+      text = new Explainer().apply(plainCodes(composeAnswer(asked, thePlan.intent, blocks, mustHave)));
+      dataOnly = true;
+    }
+    if (!text.trim()) text = safeLead(blocks) || "I found the data for this. The full list is in the table below.";
     emit({ type: "token", text });
   }
   const verification = verifyAnswer(text, blocks, question);

@@ -33,7 +33,9 @@ interface Item {
   cat: string;
   q: string;
   /** people = document search: the people NAMED in the answer are checked against `gold` (key = everyone whose documents really show it). */
-  kind: "number" | "top" | "must" | "refuse" | "clarify" | "chitchat" | "people";
+  kind: "number" | "top" | "must" | "refuse" | "clarify" | "chitchat" | "people" | "parts";
+  /** parts items (V1, 2026-12-21): a question with several asks, or one ask that needs several splits. EVERY part must be in the answer. */
+  parts?: Part[];
   /** people items: at least this many named (default 3) and this share of them right (default 0.8). */
   minNamed?: number;
   precisionMin?: number;
@@ -54,6 +56,16 @@ interface Item {
   keys?: string[];
   /** number items: the gold value may appear anywhere (not necessarily in the direct answer). */
   anyPlace?: boolean;
+}
+
+/** One ask inside a multi-part question: checked anywhere in the answer. */
+interface Part {
+  label?: string;
+  kind: "number" | "top" | "must";
+  gold?: string;
+  k?: number;
+  keys?: string[];
+  must?: string[];
 }
 
 interface Outcome {
@@ -162,7 +174,9 @@ async function main() {
     return (await runBatch([{ id: "g", sql: g.sql, entities: g.entities }])).g.rows;
   };
 
-  const set = JSON.parse(readFileSync(join(SET, "golden.json"), "utf8")) as { items: Item[] };
+  const set = JSON.parse(readFileSync(join(SET, "golden.json"), "utf8")) as { items: Item[]; mustNot?: string[] };
+  // a set may forbid words in EVERY answer (V1 set: database codes and jargon a beginner can't read)
+  if (set.mustNot?.length) for (const it of set.items) it.mustNot = [...(it.mustNot ?? []), ...set.mustNot];
   const items: Item[] = [...set.items];
 
   if (SYNTHETIC) {
@@ -306,6 +320,25 @@ async function main() {
         const recall = right.size ? good.length / right.size : 0;
         pass = named.length >= (it.minNamed ?? 3) && precision >= (it.precisionMin ?? 0.8) && recall >= (it.recallMin ?? 0);
         why = `named ${named.length}, ${good.length} right of ${right.size} in the data${good.length < named.length ? ` (not shown by the documents: ${named.filter((x) => !right.has(x)).join(", ")})` : ""}`;
+      } else if (it.kind === "parts") {
+        const failed: string[] = [];
+        for (const [i, part] of (it.parts ?? []).entries()) {
+          const name = part.label || `part ${i + 1}`;
+          if (part.kind === "number") {
+            const row = (await gold(part.gold!))[0] ?? {};
+            const want = Object.values(row).map(Number).filter(Number.isFinite);
+            const missing = want.filter((n) => !hasNumber(answer, n));
+            if (!want.length || missing.length) failed.push(`${name}: missing ${missing.join(", ") || "(no gold value)"} (gold ${want.join(", ")})`);
+          } else if (part.kind === "top") {
+            const keys = part.keys ?? (await gold(part.gold!)).slice(0, part.k ?? 1).map((r) => String(r.key ?? ""));
+            const missing = keys.filter((k) => k && k !== "null" && !mentions(answer, k));
+            if (missing.length) failed.push(`${name}: missing ${missing.join(", ")}`);
+          }
+          const miss = (part.must ?? []).filter((r) => !new RegExp(r, "i").test(answer));
+          if (miss.length) failed.push(`${name}: missing /${miss.join("/, /")}/`);
+        }
+        pass = !!it.parts?.length && !failed.length && !!answer.trim();
+        why = pass ? `all ${it.parts!.length} parts answered` : failed.join(" · ");
       } else if (it.kind === "must") {
         const miss = (it.must ?? []).filter((r) => !new RegExp(r, "i").test(answer));
         pass = !miss.length && !!answer.trim();
@@ -394,7 +427,7 @@ async function main() {
   const tooled = outcomes.filter((o) => o.toolOk !== null);
   const refusals = outcomes.filter((o) => o.cat === "refuse");
   const kindOf = new Map(run.map((it) => [it.id, it.kind]));
-  const factual = outcomes.filter((o) => ["count", "top", "analysis", "person", "company", "follow-up", "documents", "interviews", "advice", "intent", "resume", "stakeholder", "mentor", "product"].includes(o.cat) && !["refuse", "chitchat", "clarify"].includes(kindOf.get(o.id) ?? ""));
+  const factual = outcomes.filter((o) => ["count", "top", "analysis", "person", "company", "follow-up", "documents", "interviews", "advice", "intent", "resume", "stakeholder", "mentor", "product", "multi", "dims", "plain", "turn", "users"].includes(o.cat) && !["refuse", "chitchat", "clarify"].includes(kindOf.get(o.id) ?? ""));
   const lat = (k: string) => outcomes.map((o) => o.ms[k]).filter((v): v is number => typeof v === "number");
   const metrics = {
     items: outcomes.length,
