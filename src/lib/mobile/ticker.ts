@@ -15,6 +15,7 @@ import { syncRecordingRequests } from "@/lib/team/recording-requests";
 import { hubspotApplicationsTick } from "@/lib/hubspot/applications";
 import { suggestionsTick } from "@/lib/mobile/pool/suggestions";
 import { interviewReportsTick, interviewRoundsTick } from "@/lib/interview-rounds/tick";
+import { resumeLoopTick } from "@/lib/resume-loop/pass";
 
 /**
  * Once a minute: new Mentor assignments, reminders, escalations and job news become pushes (1.11.0:
@@ -74,6 +75,8 @@ async function tickOnce(): Promise<TickResult> {
     beside("interview-rounds", () => interviewRoundsTick(), "[interview-rounds] tick failed:");
     beside("interview-reports", () => interviewReportsTick(), "[interview-reports] tick failed:");
   }
+  // Résumé refinement loop (RESUME_LOOP_SHEET_ID): rejections → feedback documents → updated résumés, every 10 min.
+  if (process.env.RESUME_LOOP_SHEET_ID) beside("resume-loop", () => resumeLoopTick(), "[resume-loop] tick failed:");
   // "Ask the pool": new and replaced resumes / feedback docs, every 10 minutes (its own turn-taking; never throws).
   beside("chat-docs", () => refreshDocsIfDue(), "[chat-docs] tick failed:");
   const [tasks, preps, pool, shares, academy] = await Promise.allSettled([

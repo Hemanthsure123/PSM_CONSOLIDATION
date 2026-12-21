@@ -283,3 +283,44 @@ Server settings (Render → Environment):
 - "TR-1 Result" = Cleared copies the row to **TR-1 Cleared** (MR, the final round, same flow and the same
   scorecard sections); "MR Result" = Cleared to **MR Cleared**. Both round tabs have a Panel Name column (tracking only). "Meeting Status" says what is happening; the hidden columns hold the automation's state.
 - Models: Gemini → OpenAI → Mistral with key rotation; a busy row retries after 2, 5, 10, then every 30 minutes.
+
+## Résumé refinement loop
+
+Academy assessed candidates whose profile was not shortlisted for a job get feedback on their résumé, and
+the loop closes when an updated résumé is collected and verified. Code: `src/lib/resume-loop/`; on when
+`RESUME_LOOP_SHEET_ID` is set (the ticker runs a pass every `RESUME_LOOP_EVERY_MIN` minutes, default 10).
+
+**Scope.** Shortlisting tasks in "Profile Shortlisting - New" dated on or after `RESUME_LOOP_FROM`. For each task's job:
+- *Company screening*: the company sheet (via `app.company_shares`) shows a screening / résumé-shortlisting rejection.
+- *NxtWave screening*: the candidate applied (internal sheet) but isn't in the company sheet, once the task was
+  delivered 24 h ago and the company sheet was read after that. A job with no company sheet in the CRPs master
+  never produces rejections (who was sent can't be told); the tracker says so.
+
+**Kasif's sheet** (anyone with the link can edit): one row per Academy assessed candidate — the row count always
+equals the assessed pool (new people added, removed ones deleted, at most 25 a pass). Grey columns are the
+automation's; white columns are Kasif's (document shared, up to 5 updated résumés + Verified, project quality,
+ATS friendly, verifiable links, notes). "Not shortlisted for ▼" lists the candidate's jobs (✓ analysed, ○ not yet);
+"Open that tab" follows the pick. "Why not shortlisted" is the internal screening note — never in the document.
+Hidden: UID, Doc ID, Tab map, State (JSON: the rejections, résumé checks, when each résumé was verified).
+
+**Documents** (team account; the Docs API is off in the service account's project): one Google Doc per
+candidate in `RESUME_LOOP_DOCS_FOLDER_ID`, anyone with the link can view, found again by Drive appProperties
+`rlUid`. Tab "Overview" + one tab per job, pre-filled with what the company looked for and a checked résumé review
+(feedback-docs review engine), then "Improvement points for companies like X" (Kasif writes them) and a fixed
+checklist. The wording is always "your profile was not shortlisted": never who screened.
+
+**Done properly** = the tab's improvement section has at least 3 real points (4+ words each) or 25 words. Only
+documents whose Drive modifiedTime changed are re-read. **Updated résumés**: each link is checked once (opens? text
+PDF? GitHub / live links open?) and the result is a note on the cell; ATS friendly / Verifiable links are
+suggested when empty. **Loop status**: analysis pending → share the document → waiting for updated résumé →
+résumé to verify → Closed ✓ (a résumé verified after the latest rejection); a new rejection reopens it.
+
+**Tracker** (anyone with the link can view), rewritten every pass: Dashboard (KPI 1 rejections to analyse,
+KPI 2 % analysed properly, KPI 3 % loops closed; turnaround vs the 48 h target; documents shared; résumé quality;
+jobs in scope with why a job has no rejections; weekly trend), Candidates (every assessed candidate), By company,
+Pending > 48 h (one row per candidate).
+
+**Setup / by hand.** `npx tsx scripts/resume-loop-setup.ts` (folder, sheets, sharing, layout; prints the env ids);
+`npx tsx scripts/resume-loop-pass.ts [--docs]` (one pass; `--docs` needs the team account, i.e. the server).
+Test: `npx tsx scripts/resume-loop-selftest.ts`.
+
