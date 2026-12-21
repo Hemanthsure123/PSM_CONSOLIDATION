@@ -1,11 +1,14 @@
 import "server-only";
 import type { sheets_v4 } from "googleapis";
-import { getSheetsWriter } from "@/lib/sheets";
+import { getSheetsWriter, withSheetsRetry } from "@/lib/sheets";
 
 /**
  * Small Sheets helpers for the résumé loop's two spreadsheets (service account, edit access): read a
  * tab by header name, write single cells / rows, set a cell's dropdown. Writes go in batches.
  */
+
+/** Sheets calls share the service account's per-minute quota with every other job: retry for about a minute. */
+export const sr = <T>(fn: () => Promise<T>): Promise<T> => withSheetsRetry(fn, 5, 4000);
 
 export const q = (t: string) => `'${t.replace(/'/g, "''")}'`;
 
@@ -28,12 +31,12 @@ export interface Table {
 }
 
 export async function tabIds(spreadsheetId: string): Promise<Map<string, number>> {
-  const meta = await getSheetsWriter().spreadsheets.get({ spreadsheetId, fields: "sheets.properties(title,sheetId)" });
+  const meta = await sr(() => getSheetsWriter().spreadsheets.get({ spreadsheetId, fields: "sheets.properties(title,sheetId)" }));
   return new Map((meta.data.sheets ?? []).map((s) => [s.properties!.title!, s.properties!.sheetId!]));
 }
 
 export async function readTable(spreadsheetId: string, tab: string, gid: number): Promise<Table> {
-  const res = await getSheetsWriter().spreadsheets.values.get({ spreadsheetId, range: `${q(tab)}!A1:BZ5000`, valueRenderOption: "FORMATTED_VALUE" });
+  const res = await sr(() => getSheetsWriter().spreadsheets.values.get({ spreadsheetId, range: `${q(tab)}!A1:BZ5000`, valueRenderOption: "FORMATTED_VALUE" }));
   const all = (res.data.values ?? []).map((r) => r.map((c) => String(c ?? "")));
   const headers = (all[0] ?? []).map((h) => h.trim());
   const rows = all.slice(1);
@@ -58,11 +61,13 @@ export async function readLinks(spreadsheetId: string, tab: string, cols: number
   const out = new Map<string, string>();
   if (!cols.length || rowCount <= 0) return out;
   const ranges = cols.map((c) => `${q(tab)}!${colLetter(c)}2:${colLetter(c)}${rowCount + 1}`);
-  const res = await getSheetsWriter().spreadsheets.get({
-    spreadsheetId,
-    ranges,
-    fields: "sheets.data(startColumn,startRow,rowData.values(formattedValue,hyperlink,chipRuns.chip.richLinkProperties.uri,textFormatRuns.format.link.uri))",
-  });
+  const res = await sr(() =>
+    getSheetsWriter().spreadsheets.get({
+      spreadsheetId,
+      ranges,
+      fields: "sheets.data(startColumn,startRow,rowData.values(formattedValue,hyperlink,chipRuns.chip.richLinkProperties.uri,textFormatRuns.format.link.uri))",
+    }),
+  );
   for (const block of res.data.sheets?.[0]?.data ?? []) {
     const c0 = block.startColumn ?? 0;
     const r0 = block.startRow ?? 1;
@@ -107,19 +112,22 @@ export async function writeCells(spreadsheetId: string, tab: string, cells: Cell
     flush();
   }
   for (let i = 0; i < data.length; i += 400) {
-    await getSheetsWriter().spreadsheets.values.batchUpdate({ spreadsheetId, requestBody: { valueInputOption: "USER_ENTERED", data: data.slice(i, i + 400) } });
+    const part = data.slice(i, i + 400);
+    await sr(() => getSheetsWriter().spreadsheets.values.batchUpdate({ spreadsheetId, requestBody: { valueInputOption: "USER_ENTERED", data: part } }));
   }
 }
 
 export async function appendRows(spreadsheetId: string, tab: string, firstRow: number, rows: (string | number)[][]): Promise<void> {
   if (!rows.length) return;
   const width = Math.max(...rows.map((r) => r.length));
-  await getSheetsWriter().spreadsheets.values.update({
-    spreadsheetId,
-    range: `${q(tab)}!A${firstRow}:${colLetter(width - 1)}${firstRow + rows.length - 1}`,
-    valueInputOption: "USER_ENTERED",
-    requestBody: { values: rows },
-  });
+  await sr(() =>
+    getSheetsWriter().spreadsheets.values.update({
+      spreadsheetId,
+      range: `${q(tab)}!A${firstRow}:${colLetter(width - 1)}${firstRow + rows.length - 1}`,
+      valueInputOption: "USER_ENTERED",
+      requestBody: { values: rows },
+    }),
+  );
 }
 
 export const listRule = (values: string[], strict = true): sheets_v4.Schema$DataValidationRule => ({
@@ -150,5 +158,8 @@ export function cellNote(gid: number, row: number, col: number, note: string): s
 }
 
 export async function batch(spreadsheetId: string, requests: sheets_v4.Schema$Request[]): Promise<void> {
-  for (let i = 0; i < requests.length; i += 300) await getSheetsWriter().spreadsheets.batchUpdate({ spreadsheetId, requestBody: { requests: requests.slice(i, i + 300) } });
+  for (let i = 0; i < requests.length; i += 300) {
+    const part = requests.slice(i, i + 300);
+    await sr(() => getSheetsWriter().spreadsheets.batchUpdate({ spreadsheetId, requestBody: { requests: part } }));
+  }
 }

@@ -22,7 +22,7 @@ import { addTabs, createDoc, type DocTab, docsReady, docUrl, listDocs, readDoc, 
 import { loadAndDetect } from "./load";
 import { type CandidateRow, type CandidateState, improvementWritten, isDoneProperly, kpis, loopStatus, parseState, type RejectionRow, rejectionRows, type RejState } from "./model";
 import { checkUpdatedResume, linksRating } from "./resume-check";
-import { batch, cellNote, cellRule, type CellWrite, colLetter, readLinks, readTable, writeCells } from "./sheet";
+import { batch, cellNote, cellRule, type CellWrite, colLetter, readLinks, readTable, sr, writeCells } from "./sheet";
 import { ensureWorkingLayout } from "./setup";
 import { writeTracker } from "./tracker";
 import type { sheets_v4 } from "googleapis";
@@ -420,7 +420,7 @@ export async function resumeLoopPass(opts: { docs?: boolean; now?: number; log?:
     .filter((x) => x.uid && !pool.has(x.uid));
   if (gone.length && gone.length <= 25 && det.pool.length >= 0.9 * existingRows) {
     const del = [...gone].sort((a, b) => b.i - a.i).map((x) => ({ deleteDimension: { range: { sheetId: gid, dimension: "ROWS", startIndex: x.i + 1, endIndex: x.i + 2 } } }));
-    await getSheetsWriter().spreadsheets.batchUpdate({ spreadsheetId: id, requestBody: { requests: del } });
+    await sr(() => getSheetsWriter().spreadsheets.batchUpdate({ spreadsheetId: id, requestBody: { requests: del } }));
     res.removed = gone.length;
   } else if (gone.length) res.errors.push(`${gone.length} rows are not in the assessed pool any more (not removed automatically: too many at once)`);
 
@@ -445,7 +445,14 @@ export async function resumeLoopTick(): Promise<void> {
   const st = (g.__resumeLoop ??= { at: 0 });
   if (Date.now() - st.at < env.everyMin() * 60_000) return;
   st.at = Date.now();
-  const r = await resumeLoopPass({ docs: true });
+  let r: PassResult;
+  try {
+    r = await resumeLoopPass({ docs: true });
+  } catch (e) {
+    // A failed pass (a busy quota, a sleeping database) is tried again in 2 minutes, not 10.
+    st.at = Date.now() - Math.max(0, env.everyMin() - 2) * 60_000;
+    throw e;
+  }
   st.last = r;
   if (r.errors.length) console.warn("[resume-loop]", r.errors.slice(0, 5).join(" | "));
 }

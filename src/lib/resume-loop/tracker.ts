@@ -4,7 +4,7 @@ import { getSheetsWriter } from "@/lib/sheets";
 import { env, LOOP, type LoopStatus, SLA_H, TRACKER_TABS, WHERE } from "./config";
 import { TASK_STATE_TEXT, type TaskResult } from "./detect";
 import { type CandidateRow, isDoneProperly, isShared, type Kpis, type RejectionRow, weekOf } from "./model";
-import { batch, q } from "./sheet";
+import { batch, q, sr } from "./sheet";
 import { ensureTrackerLayout, HEAD_BG, rgb } from "./setup";
 
 /**
@@ -28,8 +28,8 @@ const pctText = (v: number | null) => (v === null ? "–" : `${v}%`);
 type Cell = string | number;
 
 async function rewrite(id: string, tab: string, rows: Cell[][]): Promise<void> {
-  await getSheetsWriter().spreadsheets.values.clear({ spreadsheetId: id, range: `${q(tab)}!A1:Z3000` });
-  if (rows.length) await getSheetsWriter().spreadsheets.values.update({ spreadsheetId: id, range: `${q(tab)}!A1`, valueInputOption: "USER_ENTERED", requestBody: { values: rows } });
+  await sr(() => getSheetsWriter().spreadsheets.values.clear({ spreadsheetId: id, range: `${q(tab)}!A1:Z3000` }));
+  if (rows.length) await sr(() => getSheetsWriter().spreadsheets.values.update({ spreadsheetId: id, range: `${q(tab)}!A1`, valueInputOption: "USER_ENTERED", requestBody: { values: rows } }));
 }
 
 export async function writeTracker(input: {

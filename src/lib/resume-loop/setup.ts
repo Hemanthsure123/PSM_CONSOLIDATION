@@ -20,7 +20,7 @@ import {
   VERIFIED,
   VERIFIED_OPTIONS,
 } from "./config";
-import { batch, listRule, q, tabIds } from "./sheet";
+import { batch, listRule, q, sr, tabIds } from "./sheet";
 
 /**
  * The two spreadsheets' layout: tabs, headers, dropdowns, widths, hidden state columns, colours and
@@ -47,7 +47,7 @@ async function ensureTabs(id: string, titles: string[]): Promise<Map<string, num
 }
 
 async function headersOf(id: string, tab: string): Promise<string[]> {
-  const r = await getSheetsWriter().spreadsheets.values.get({ spreadsheetId: id, range: `${q(tab)}!1:1` });
+  const r = await sr(() => getSheetsWriter().spreadsheets.values.get({ spreadsheetId: id, range: `${q(tab)}!1:1` }));
   return (r.data.values?.[0] ?? []).map((c) => String(c).trim());
 }
 
@@ -112,7 +112,7 @@ const autoWarning = (gid: number, col: number, owner: string): sheets_v4.Schema$
 });
 
 async function clearRulesAndProtections(id: string, gid: number): Promise<sheets_v4.Schema$Request[]> {
-  const meta = await getSheetsWriter().spreadsheets.get({ spreadsheetId: id, fields: "sheets(properties.sheetId,conditionalFormats,protectedRanges.protectedRangeId)" });
+  const meta = await sr(() => getSheetsWriter().spreadsheets.get({ spreadsheetId: id, fields: "sheets(properties.sheetId,conditionalFormats,protectedRanges.protectedRangeId)" }));
   const s = meta.data.sheets?.find((x) => x.properties?.sheetId === gid);
   const out: sheets_v4.Schema$Request[] = [];
   for (let i = (s?.conditionalFormats?.length ?? 0) - 1; i >= 0; i--) out.push({ deleteConditionalFormatRule: { sheetId: gid, index: i } });
@@ -188,7 +188,7 @@ export async function ensureWorkingLayout(id: string): Promise<number> {
     { updateSheetProperties: { properties: { sheetId: cg, index: 0 }, fields: "index" } },
   ];
   await batch(id, reqs);
-  await getSheetsWriter().spreadsheets.values.update({ spreadsheetId: id, range: `${q(HOW_TAB)}!A1`, valueInputOption: "RAW", requestBody: { values: HOW_TEXT(owner) } });
+  await sr(() => getSheetsWriter().spreadsheets.values.update({ spreadsheetId: id, range: `${q(HOW_TAB)}!A1`, valueInputOption: "RAW", requestBody: { values: HOW_TEXT(owner) } }));
   return cg;
 }
 
