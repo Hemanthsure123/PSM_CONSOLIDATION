@@ -67,6 +67,18 @@ export function paidBudgetUsd(): number {
   return Number.isFinite(v) && v >= 0 ? v : 8;
 }
 
+/**
+ * Which features may use the paid key at all (the user's rule, 2026-12-14):
+ *  - "Ask the pool" (chat…) runs on the free models only, unless CHAT_PAID_KEY is "after-free" (free keys first, then the paid
+ *    key up to CHAT_DAILY_INR a day; the user's rule, 2026-12-15) or "on" (paid key first: a `--paid` test run);
+ *  - GEMINI_PAID_FEATURES, a comma list, limits the paid key to those features. Unset = every other feature, as before.
+ */
+export function paidFeatureAllowed(feature: string): boolean {
+  if (/^chat/i.test(feature) && !["on", "after-free"].includes(process.env.CHAT_PAID_KEY ?? "")) return false;
+  const only = (process.env.GEMINI_PAID_FEATURES ?? "").split(",").map((f) => f.trim()).filter(Boolean);
+  return !only.length || only.includes(feature);
+}
+
 function paidToday(): Meter["paid"] {
   const m = meter();
   const today = istDay();
@@ -106,6 +118,81 @@ export function paidBudgetLeft(): number {
 export function paidSpentToday(): number {
   void loadPaidSpend();
   return paidToday().spent;
+}
+
+// ── "Ask the pool": its own daily cap on the paid key, in rupees ────────────
+
+/** Answers, plans and document search; the test grader (chat-eval-judge) is not part of the chat's cap. */
+const CHAT_FEATURES = ["chat", "chat-embed"];
+export const isChatFeature = (feature: string): boolean => CHAT_FEATURES.includes(feature);
+/** Kept free below the cap, so the question being answered doesn't go past it. */
+const CHAT_RESERVE_USD = 0.01;
+const CHAT_RELOAD_MS = 60_000;
+
+interface ChatSpend {
+  day: string;
+  usd: number;
+  /** When today's spend was last read from app.llm_usage (0 = not yet: the paid key waits for it). */
+  readAt: number;
+  reading: Promise<void> | null;
+}
+const gChat = globalThis as unknown as { __chatPaidSpend?: ChatSpend };
+
+function chatSpend(): ChatSpend {
+  const day = istDay();
+  if (gChat.__chatPaidSpend?.day !== day) gChat.__chatPaidSpend = { day, usd: 0, readAt: 0, reading: null };
+  return gChat.__chatPaidSpend!;
+}
+
+const positive = (v: string | undefined, fallback: number) => {
+  const n = Number(v ?? "");
+  return v?.trim() && Number.isFinite(n) && n >= 0 ? n : fallback;
+};
+/** Rupees the chat may spend on the paid key in one India day (CHAT_DAILY_INR, default 85; 0 = free keys only). */
+export const chatCapInr = (): number => positive(process.env.CHAT_DAILY_INR, 85);
+/** Rupees per dollar, a little above the market rate so the cap is never passed (USD_INR, default 95; tax not included). */
+export const usdInr = (): number => positive(process.env.USD_INR, 95) || 95;
+
+/**
+ * Reads the chat's paid spend of today from app.llm_usage, at most once a minute: a restart must not forget it, and the local
+ * and the live server share one key. The larger of "read" and "counted here" wins, so a row being written is never lost.
+ */
+export async function loadChatSpend(): Promise<void> {
+  const c = chatSpend();
+  if (Date.now() - c.readAt < CHAT_RELOAD_MS) return;
+  if (!databaseConfigured()) {
+    c.readAt = Date.now();
+    return;
+  }
+  c.reading ??= (async () => {
+    try {
+      if (!(await release117SchemaReady())) return;
+      const rows = await query<{ usd: string | null }>(
+        "select sum(cost_usd)::text as usd from app.llm_usage where day = $1 and tier = 'paid' and provider = 'gemini' and feature = any($2::text[])",
+        [c.day, CHAT_FEATURES],
+      );
+      const pending = [...meter().rows.values()]
+        .filter((r) => r.day === c.day && r.tier === "paid" && r.provider === "gemini" && isChatFeature(r.feature))
+        .reduce((s, r) => s + r.cost, 0);
+      c.usd = Math.max(c.usd, Number(rows[0]?.usd ?? 0) + pending);
+      c.readAt = Date.now();
+    } catch {
+      /* not read: the paid key stays off for the chat until it is */
+    } finally {
+      c.reading = null;
+    }
+  })();
+  await c.reading;
+}
+
+export const chatPaidSpentUsd = (): number => chatSpend().usd;
+
+/** USD the chat may still spend on the paid key today: its own cap, and what is left of the paid key's budget. */
+export function chatPaidLeft(): number {
+  void loadChatSpend();
+  const c = chatSpend();
+  if (!c.readAt) return 0;
+  return Math.max(0, Math.min(chatCapInr() / usdInr() - c.usd, paidBudgetLeft()) - CHAT_RESERVE_USD);
 }
 
 export interface LlmCall {
@@ -186,6 +273,7 @@ export function recordLlmCall(c: LlmCall): void {
           row.cost += usd;
           const p = paidToday();
           p.spent += usd;
+          if (isChatFeature(feature)) chatSpend().usd += usd;
           void budgetAlerts(p.spent);
         }
       }

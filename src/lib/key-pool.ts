@@ -124,7 +124,7 @@ export interface ChatRequest {
   userParts?: ChatPart[];
   /** Strict JSON schema for the answer (OpenAI structured outputs); otherwise plain JSON mode. */
   jsonSchema?: { name: string; schema: Record<string, unknown> };
-  /** GPT-5 / o-series reasoning effort (OpenAI only). */
+  /** GPT-5 / o-series reasoning effort (OpenAI), or gpt-oss's (Groq). */
   reasoningEffort?: string;
   temperature: number;
   /** Default 180 s — whole-repository prompts are slow. */
@@ -141,6 +141,8 @@ export interface ChatRequest {
   maxWaitMs?: number;
   /** 1.17.0: what the call is for, in the usage meter (a surrounding llm context wins). */
   feature?: string;
+  /** The answer is ordinary text, not JSON ("Ask the pool" answers). */
+  plainText?: boolean;
 }
 
 function parseRetryAfter(value: string | null): number {
@@ -219,14 +221,18 @@ async function callOnce(provider: ChatProvider, apiKey: string, model: string, r
         { role: "system", content: req.system },
         { role: "user", content: openai && req.userParts?.length ? req.userParts : req.user },
       ],
-      response_format:
-        openai && req.jsonSchema
-          ? { type: "json_schema", json_schema: { name: req.jsonSchema.name, strict: true, schema: req.jsonSchema.schema } }
-          : { type: "json_object" },
+      ...(req.plainText
+        ? {}
+        : {
+            response_format:
+              openai && req.jsonSchema
+                ? { type: "json_schema", json_schema: { name: req.jsonSchema.name, strict: true, schema: req.jsonSchema.schema } }
+                : { type: "json_object" },
+          }),
       // Reasoning models take a temperature only with reasoning switched off ("none").
       ...(reasoning
         ? { ...(req.reasoningEffort ? { reasoning_effort: req.reasoningEffort } : {}), ...(req.reasoningEffort === "none" ? { temperature: req.temperature } : {}) }
-        : { temperature: req.temperature }),
+        : { temperature: req.temperature, ...(provider === "groq" && /gpt-oss/.test(model) && req.reasoningEffort ? { reasoning_effort: req.reasoningEffort } : {}) }),
     }),
     signal: AbortSignal.timeout(req.timeoutMs ?? 180_000),
   });

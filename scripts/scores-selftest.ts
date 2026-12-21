@@ -69,7 +69,7 @@ check("other verdicts are no verdict", passedOf("Moved to TR2 ( Non-Eliminating 
 {
   const t: Table = [
     ["User ID", "Student Name", "Mobile Number", "Email ID", "YOG", "Cycle", "Bucket", "overall_candidate_score", "Coding Exam user score", "DSA MCQs user score", "College ", "Bach. Degree", "Bach. Department"],
-    [U(1), "Rudhran", "+91 73055 14664", "r@x.com", "2027", "Cycle 12", "Bucket - D", "75.37", "30.37", "1", "Hindustan Institute", "B Tech (Bachelor of Technology)", "Computer Science Engineering (CSE)"],
+    [U(1), "Meera", "+91 90000 00031", "r@x.com", "2027", "Cycle 12", "Bucket - D", "75.37", "30.37", "1", "Hindustan Institute", "B Tech (Bachelor of Technology)", "Computer Science Engineering (CSE)"],
     [U(2), "Asha", "9876543210", "a@x.com", "#N/A", "Cycle 4", "Bucket - A", "227", "120", "10", "#REF!", "", ""],
     [U(3), "Too High", "9876543211", "", "2026", "Cycle 1", "Bucket - B", "231", "", "", "", "", ""],
     ["", "", "", "", "", "", "", "", "", "", "", "", ""],
@@ -80,7 +80,7 @@ check("other verdicts are no verdict", passedOf("Moved to TR2 ( Non-Eliminating 
   check("bucket is the verdict, cycle the attempt", p.rows[0].result === "Bucket D" && p.rows[0].attempt === "cycle-12" && p.rows[0].takenOn === null && p.rows[0].passed === null);
   check("above the maximum: skipped with an issue", p.rows.length === 2 && p.issues.some((i) => /231/.test(i.problem)), p.issues);
   check("blank rows aren't read", p.rowsRead === 3);
-  check("phone and name kept", p.people.find((x) => x.userId === U(1))?.phone === "7305514664" && p.people.find((x) => x.userId === U(1))?.name === "Rudhran");
+  check("phone and name kept", p.people.find((x) => x.userId === U(1))?.phone === "9000000031" && p.people.find((x) => x.userId === U(1))?.name === "Meera");
   const prof = p.profiles.find((x) => x.userId === U(1));
   check("profile from the roster (rank 1)", p.profileRank === 1 && prof?.yog === 2027 && prof.college === "Hindustan Institute" && prof.department.startsWith("Computer"), prof);
   check("#N/A / #REF! read as empty", !p.profiles.some((x) => x.userId === U(2)), p.profiles);
@@ -167,8 +167,8 @@ check("other verdicts are no verdict", passedOf("Moved to TR2 ( Non-Eliminating 
   const b1: Table = [
     ["Interview ID", "Cycle", "Candidate ID", "Candidate Name", "Mobile Number", "Interview Date", "Interview Status", "Part 1", "", "Overall Summary", "", "Interview Recording Link", "Clearance Status", "", "", ""],
     ["", "", "", "", "", "", "", "Ownership", "Part 1 Avg", "Total (/15)", "Performance Band", "", "**Non-eliminating", "College Combined", "Bach. Degree", "Bach. Department"],
-    ["INT-1", "Cycle - 1", U(1), "Gnana", "9014793593", "Mar 7", "Completed", "4", "3.75", "7.42", "Satisfactory – Conditional hire", "https://drive.google.com/file/d/b1/view?usp=drive_link", "Moved to TR2 ( Non-Eliminating till Cycle 4)", "VIT, Amaravati", "B Tech", "CSBS"],
-    ["INT-2", "Cycle - 1", U(2), "Pradyumna", "7799577334", "Mar 7", "Completed", "3", "3.00", "12.5", "Good – Hire with positive feedback", "", "Cleared", "#N/A", "", ""],
+    ["INT-1", "Cycle - 1", U(1), "Asha", "9000000032", "Mar 7", "Completed", "4", "3.75", "7.42", "Satisfactory – Conditional hire", "https://drive.google.com/file/d/b1/view?usp=drive_link", "Moved to TR2 ( Non-Eliminating till Cycle 4)", "VIT, Amaravati", "B Tech", "CSBS"],
+    ["INT-2", "Cycle - 1", U(2), "Kiran", "9000000033", "Mar 7", "Completed", "3", "3.00", "12.5", "Good – Hire with positive feedback", "", "Cleared", "#N/A", "", ""],
   ];
   const p = parseScores(b1, ctx("Academy Bucket B - TR 1 - Interview Audit & Evaluation.csv"));
   check("Bucket B TR-1 audit: the sub-header's Total (/15)", p.assessment === "bucket_b_tr1" && p.sourceKey === "bucket_b_tr1:audit" && p.rows[0].score === 7.42 && p.rows[0].maxScore === 15, p.rows);
@@ -191,7 +191,7 @@ check("other verdicts are no verdict", passedOf("Moved to TR2 ( Non-Eliminating 
     parseScores(
       [
         ["UID", "Candidate Name", "Candidate Email", "Template", "Date", "Status", "Final Verdict", score, "Recording Link", "Clearance Status"],
-        [U(4), "karunyags2005@gmail.com", "x@y.com", "Academy Bucket B", "Aug 13", "completed", "4.4", "8.8", "Event not found in Calendar (check date / time)", "Cleared"],
+        [U(4), "asha@example.com", "x@y.com", "Academy Bucket B", "Aug 13", "completed", "4.4", "8.8", "Event not found in Calendar (check date / time)", "Cleared"],
         [U(5), "Vinayak", "v@y.com", "Academy Bucket B", "Aug 13", "cancelled", "", "0", "", ""],
       ],
       ctx(name),

@@ -114,7 +114,7 @@ test("statuses: prep given and candidate status", () => {
 });
 
 test("small readers: phone, names, process", () => {
-  assert.equal(phone10("+91 93474 39963"), "9347439963");
+  assert.equal(phone10("+91 90000 00036"), "9000000036");
   assert.equal(phone10("12345"), "");
   assert.deepEqual(splitNames("HEMANTH, RAKESH"), ["HEMANTH", "RAKESH"]);
   assert.deepEqual(splitNames("Faraaz "), ["Faraaz"]);
@@ -130,7 +130,7 @@ const header = [
 const row = (over: Record<number, unknown>) => {
   const r: unknown[] = [
     "Edge", 46332, 46333, "16:00 - 17:00", "ABC-123", "Acme", "Ravi Kumar", "9876543210", "", "TR 1", "TR1, TR2", "", "", "", "", "", "", "",
-    "", "", "Online", "", "", "", "https://docs.google.com/document/d/1Ay2yH80U7lwZBb4f6Z8UKSxym6mPUZP_9A/edit", "", "IGNORED",
+    "", "", "Online", "", "", "", "https://docs.google.com/document/d/1ExampleDocExampleDocExampleDoc0000/edit", "", "IGNORED",
   ];
   for (const [k, v] of Object.entries(over)) r[Number(k)] = v;
   return r;
@@ -212,9 +212,9 @@ test("a rescheduled copy keeps its own key whatever the row order; identical row
 });
 
 test("an IMPORTRANGE mirror points at its source sheet and tab", () => {
-  const f = `=IMPORTRANGE("https://docs.google.com/spreadsheets/d/1D__u119jU7SH2afMn5x-20MF54ugCQpL6uqmFlPO0xU/edit","'Edge Team drill down'!A:ZZ")`;
-  assert.deepEqual(parseImportRange(f), { spreadsheetId: "1D__u119jU7SH2afMn5x-20MF54ugCQpL6uqmFlPO0xU", tab: "Edge Team drill down" });
-  assert.deepEqual(parseImportRange('=importrange("1D__u119jU7SH2afMn5x-20MF54ugCQpL6uqmFlPO0xU"; "Sheet1!A1:Z")'), { spreadsheetId: "1D__u119jU7SH2afMn5x-20MF54ugCQpL6uqmFlPO0xU", tab: "Sheet1" });
+  const f = `=IMPORTRANGE("https://docs.google.com/spreadsheets/d/1ExampleSheetExampleSheetExampleSheet000000/edit","'Edge Team drill down'!A:ZZ")`;
+  assert.deepEqual(parseImportRange(f), { spreadsheetId: "1ExampleSheetExampleSheetExampleSheet000000", tab: "Edge Team drill down" });
+  assert.deepEqual(parseImportRange('=importrange("1ExampleSheetExampleSheetExampleSheet000000"; "Sheet1!A1:Z")'), { spreadsheetId: "1ExampleSheetExampleSheetExampleSheet000000", tab: "Sheet1" });
   assert.equal(parseImportRange("Product"), null);
   assert.equal(parseImportRange("=SUM(A1:A3)"), null);
 });

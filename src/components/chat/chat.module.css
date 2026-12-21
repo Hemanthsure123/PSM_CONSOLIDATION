@@ -1,0 +1,167 @@
+/*
+ * The chat's own look: dark only, system font, one neutral grey scale, white as the single accent.
+ * Scoped to .root, so the rest of the (light) app is untouched.
+ */
+.root {
+  --bg: #212121;
+  --side: #171717;
+  --raised: #303030;
+  --hover: #2a2a2a;
+  --line: rgba(255, 255, 255, 0.1);
+  --text: #ececec;
+  --soft: #b4b4b4;
+  --faint: #8f8f8f;
+  --danger: #ff8583;
+  --warn: #e3b341;
+  --chart: #3987e5;
+  color-scheme: dark;
+  background: var(--bg);
+  color: var(--text);
+  font-family: ui-sans-serif, -apple-system, system-ui, "Segoe UI", Helvetica, Arial, sans-serif;
+  font-size: 16px;
+  line-height: 1.75;
+  -webkit-font-smoothing: antialiased;
+}
+.root :is(h1, h2, h3) {
+  font-family: inherit;
+  letter-spacing: normal;
+}
+.root ::selection {
+  background: #4a6fa5;
+  color: #fff;
+}
+.root :focus-visible {
+  outline: 2px solid rgba(255, 255, 255, 0.55);
+  outline-offset: 1px;
+}
+.root :is(textarea, input):focus-visible {
+  outline: none;
+}
+.scroll {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+}
+
+/* waiting: the status text itself moves, nothing else on the page does */
+.waiting {
+  background: linear-gradient(90deg, var(--faint) 35%, #fff 50%, var(--faint) 65%) 0 0 / 250% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: sweep 1.8s linear infinite;
+}
+@keyframes sweep {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -50% 0;
+  }
+}
+
+/* bars: one colour, the number at the tip, its share on hover */
+.bars {
+  display: grid;
+  gap: 10px;
+  font-size: 14px;
+  line-height: 20px;
+}
+.bars li {
+  display: grid;
+  grid-template-columns: minmax(96px, 34%) 1fr;
+  gap: 12px;
+  align-items: center;
+}
+.barLabel {
+  color: var(--soft);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.barTrack {
+  display: flex;
+  align-items: center;
+}
+.bar {
+  height: 16px;
+  min-width: 2px;
+  border-radius: 0 4px 4px 0;
+  background: var(--chart);
+  flex-shrink: 0;
+}
+.barShare {
+  padding-left: 8px;
+  color: var(--soft);
+  opacity: 0;
+}
+.bars li:hover .barShare {
+  opacity: 1;
+}
+.bars li:hover .bar {
+  filter: brightness(1.15);
+}
+
+/* answer text */
+.prose > * + * {
+  margin-top: 1rem;
+}
+.prose h3 {
+  margin-top: 1.5rem;
+  font-size: 1.125rem;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.prose h3 + * {
+  margin-top: 0.5rem;
+}
+.prose :is(ul, ol) {
+  padding-left: 1.5rem;
+}
+.prose ul {
+  list-style: disc;
+}
+.prose ol {
+  list-style: decimal;
+}
+.prose li::marker {
+  color: var(--faint);
+}
+.prose li + li {
+  margin-top: 0.4rem;
+}
+.prose strong {
+  font-weight: 600;
+  color: #fff;
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.table th {
+  position: sticky;
+  top: 0;
+  background: var(--table-bg, var(--bg));
+  padding: 8px 16px 8px 0;
+  text-align: left;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.2);
+}
+.table td {
+  max-width: 340px;
+  padding: 8px 16px 8px 0;
+  vertical-align: top;
+  border-bottom: 1px solid var(--line);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .waiting {
+    animation: none;
+    background: none;
+    color: var(--soft);
+  }
+}

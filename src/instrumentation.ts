@@ -21,5 +21,9 @@ export async function register() {
     setTimeout(() => {
       void import("./lib/team/prep").then((m) => m.warmPrepLookups()).catch(() => undefined);
     }, 20_000).unref?.();
+    // "Ask the pool": load the name roster + field values (one read-only query) so the first question is fast.
+    setTimeout(() => {
+      void import("./lib/chat/context").then((m) => m.warmDataContext()).catch(() => undefined);
+    }, 10_000).unref?.();
   }
 }

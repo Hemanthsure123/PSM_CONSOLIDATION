@@ -73,9 +73,44 @@ export async function query<T extends QueryResultRow = QueryResultRow>(text: str
   return res.rows;
 }
 
+/**
+ * A checked-out client. The pool only listens for errors on IDLE clients, so a connection dropped between two
+ * statements of a transaction ("read ECONNRESET") was an unhandled 'error' event that ended the whole process.
+ * Here it is logged, the next statement fails normally, and the broken client is closed instead of reused.
+ */
+async function checkout(): Promise<{ client: PoolClient; done: () => void }> {
+  const client = await pool().connect();
+  let broken: Error | undefined;
+  const onError = (err: Error) => {
+    broken = err;
+    console.warn("[db] connection lost while in use:", err.message);
+  };
+  client.on("error", onError);
+  return {
+    client,
+    done: () => {
+      client.removeListener("error", onError);
+      client.release(broken);
+    },
+  };
+}
+
+/**
+ * One pooled client for work that must stay on a single connection (e.g. one multi-statement
+ * read-only batch sent in a single round trip). The caller ends any transaction it opens.
+ */
+export async function withClient<T>(work: (client: PoolClient) => Promise<T>): Promise<T> {
+  const { client, done } = await checkout();
+  try {
+    return await work(client);
+  } finally {
+    done();
+  }
+}
+
 /** Several statements as one unit: committed together or rolled back together. */
 export async function transaction<T>(work: (tx: PoolClient) => Promise<T>): Promise<T> {
-  const client = await pool().connect();
+  const { client, done } = await checkout();
   try {
     await client.query("begin");
     const out = await work(client);
@@ -85,6 +120,6 @@ export async function transaction<T>(work: (tx: PoolClient) => Promise<T>): Prom
     await client.query("rollback").catch(() => {});
     throw err;
   } finally {
-    client.release();
+    done();
   }
 }

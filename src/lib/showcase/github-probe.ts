@@ -1,3 +1,4 @@
+import { nextGithubToken, noteGithubResponse } from "@/lib/github-tokens";
 import "server-only";
 import { env } from "@/lib/env";
 import { inspectionCacheKey, readInspectionCache, writeInspectionCache } from "@/lib/github-inspect-cache";
@@ -41,7 +42,7 @@ interface GqlRepo {
 export async function probeGithub(login: string): Promise<SpProbe> {
   const now = new Date().toISOString();
   const fail = (status: SpProbe["status"], note: string, retryAfterMs?: number): SpProbe => ({ status, note, login, name: "", createdAt: "", repos: [], checkedAt: now, ...(retryAfterMs ? { retryAfterMs } : {}) });
-  const token = env.github.token;
+  const token = nextGithubToken() ?? "";
   if (!token) return fail("failed", "GITHUB_TOKEN is not set in .env.local.");
   if (!login) return fail("not-found", "No GitHub username.");
   const key = inspectionCacheKey({ scope: "showcase-probe", v: VERSION, login: login.toLowerCase() });
@@ -56,6 +57,7 @@ export async function probeGithub(login: string): Promise<SpProbe> {
       body: JSON.stringify({ query: QUERY, variables: { login } }),
       signal: ctrl.signal,
     }).finally(() => clearTimeout(timer));
+    noteGithubResponse(token, res);
     const reset = Number(res.headers.get("x-ratelimit-reset"));
     const waitMs = Number.isFinite(reset) && reset > 0 ? Math.max(5_000, reset * 1000 - Date.now() + 2_000) : 60_000;
     if (res.status === 401) return fail("failed", "GitHub rejected GITHUB_TOKEN (401).");

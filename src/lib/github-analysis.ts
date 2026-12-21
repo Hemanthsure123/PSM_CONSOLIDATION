@@ -1,3 +1,4 @@
+import { nextGithubToken, noteGithubResponse, hasOtherGithubToken } from "@/lib/github-tokens";
 import "server-only";
 import { githubToken, parseGithubUser } from "@/lib/coding-stats";
 import type { DomainCommit } from "@/lib/types";
@@ -338,10 +339,12 @@ async function ghGet<T>(url: string, token: string, budget: CallBudget): Promise
     return { ok: false, status: 0, data: null };
   }
   budget.restLeft -= 1;
+  // Round robin: every REST call takes the next token in the pool (the caller's token is the fallback).
+  let tk = nextGithubToken() ?? token;
   try {
     const init: RequestInit = {
       headers: {
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${tk}`,
         Accept: "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": UA,
@@ -354,6 +357,13 @@ async function ghGet<T>(url: string, token: string, budget: CallBudget): Promise
       res = await fetchWithTimeout(url, init);
     } catch {
       res = await fetchWithTimeout(url, init, RETRY_TIMEOUT_MS);
+    }
+    // A refused token is parked; if another token is free, retry once with it.
+    if (noteGithubResponse(tk, res) && hasOtherGithubToken(tk)) {
+      tk = nextGithubToken() ?? tk;
+      (init.headers as Record<string, string>).Authorization = `Bearer ${tk}`;
+      res = await fetchWithTimeout(url, init, RETRY_TIMEOUT_MS);
+      noteGithubResponse(tk, res);
     }
 
     // Trust the server's counter over our own — it also accounts for other callers.

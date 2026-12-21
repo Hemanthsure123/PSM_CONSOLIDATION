@@ -1,3 +1,4 @@
+import { nextGithubToken, noteGithubResponse, hasOtherGithubToken } from "@/lib/github-tokens";
 import "server-only";
 import { Readable, pipeline } from "node:stream";
 import { createGunzip } from "node:zlib";
@@ -147,9 +148,9 @@ export function parseGithubLink(url: string): GithubLink {
 
 // ── REST helpers ─────────────────────────────────────────────────────────────
 
+/** Next token from the round-robin pool (github-tokens.ts), "" when none is set. */
 function token(): string {
-  const t = env.github.token.trim();
-  return t && !/^(ghp|github_pat)_REPLACE/i.test(t) ? t : "";
+  return nextGithubToken() ?? "";
 }
 
 class GithubError extends Error {}
@@ -160,10 +161,17 @@ async function gh(path: string, accept = "application/vnd.github+json", timeoutM
     "X-GitHub-Api-Version": "2022-11-28",
     "User-Agent": "nxtwave-assignment-evaluator",
   };
-  const t = token();
+  let t = token();
   if (t) headers.Authorization = `Bearer ${t}`;
   // no-store: Next.js caches server-side fetches by default — repo data must be live.
-  const res = await fetch(`${API}${path}`, { headers, cache: "no-store", signal: AbortSignal.timeout(timeoutMs) });
+  let res = await fetch(`${API}${path}`, { headers, cache: "no-store", signal: AbortSignal.timeout(timeoutMs) });
+  // A refused token is parked; if another token is free, retry once with it.
+  if (t && noteGithubResponse(t, res) && hasOtherGithubToken(t)) {
+    t = token();
+    headers.Authorization = `Bearer ${t}`;
+    res = await fetch(`${API}${path}`, { headers, cache: "no-store", signal: AbortSignal.timeout(timeoutMs) });
+    noteGithubResponse(t, res);
+  }
   if ((res.status === 403 || res.status === 429) && res.headers.get("x-ratelimit-remaining") === "0") {
     const reset = Number(res.headers.get("x-ratelimit-reset") ?? 0) * 1000;
     const at = reset ? new Date(reset).toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata" }) : "later";

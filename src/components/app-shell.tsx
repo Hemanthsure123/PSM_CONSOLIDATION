@@ -44,6 +44,7 @@ import { SampleProfiles } from "@/components/showcase/sample-profiles";
 import { EligiblePool } from "@/components/pool/eligible-pool";
 import { StandingLookup } from "@/components/pool/standing-lookup";
 import { AiUsage } from "@/components/ai-usage/ai-usage";
+import { ChatWidget } from "@/components/chat/chat-widget";
 
 type View = "home" | "pool" | "lookup" | "wizard" | "analyze" | "showcase" | "dsa" | "projects" | "domain" | "assignment" | "experience" | "qa" | "benchmarks" | "bucketing" | "zaggle" | "academy" | "ai";
 
@@ -506,6 +507,7 @@ export function AppShell() {
           if (next) openFresh(next);
         }}
       />
+      <ChatWidget />
     </BusyProvider>
   );
 }

@@ -2,17 +2,14 @@
  * RSA document — dry run on real data (saves nothing to Drive, the sheet or the database):
  *   npx tsx scripts/rsa-dryrun.ts <transcript.txt> <drill-down url> <resume url> <out.docx> [remarks]
  * Reads the drill-down and the resume like the server does, writes the RSA with the model chain
- * from the transcript file, and saves the .docx locally for review. One model call.
+ * from the transcript file, and saves the .docx locally for review. One model call
+ * (free AI keys; --paid for the paid key).
  */
 import "./server-only-shim";
 import { readFileSync, writeFileSync } from "node:fs";
+import { loadTestEnv } from "./test-keys";
 
-try {
-  process.loadEnvFile(".env.local");
-} catch {
-  console.error("No .env.local in this folder — run from the project root.");
-  process.exit(1);
-}
+loadTestEnv();
 
 async function main() {
   const [transcriptFile, drilldownUrl, resumeUrl, out, remarks = ""] = process.argv.slice(2);

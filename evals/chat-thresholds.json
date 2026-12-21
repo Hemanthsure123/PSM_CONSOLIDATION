@@ -1,0 +1,16 @@
+{
+  "note": "Ask-the-pool gate (scripts/eval-chat.ts). Latency is measured from the run's machine; Render Singapore → Supabase Seoul is closer than a laptop in India, so these are upper bounds. Quality gates (2026-12-12): an LLM judge (gemini-3.8-flash, temp 0, seed) grades each answered item 1-5 on answering the asked question, explaining, faithfulness and clarity.",
+  "factualAccuracyMin": 0.9,
+  "toolChoiceMin": 0.9,
+  "refusalMin": 0.9,
+  "verifiedRateMin": 0.85,
+  "firstContentP50MaxMs": 2000,
+  "firstTokenP50MaxMs": 2600,
+  "firstTokenP95MaxMs": 4500,
+  "qualityMeanMin": 4,
+  "satisfiedRateMin": 0.85,
+  "explainsRateMin": 0.8,
+  "onIntentRateMin": 0.9,
+  "relevantRateMin": 0.9,
+  "searchRecallAt10Min": 0.7
+}

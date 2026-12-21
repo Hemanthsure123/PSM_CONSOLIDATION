@@ -3,17 +3,13 @@
  *   npx tsx scripts/prepdoc-dryrun.ts <row number> [website] [out.docx] [--research]
  * Reads the row's drill-downs and transcripts, researches the company only with --research,
  * writes the document with the LLM chain and saves the .docx locally for review (open it in Word
- * or upload it to Drive). Uses one document generation call.
+ * or upload it to Drive). Uses one document generation call (free AI keys; --paid for the paid key).
  */
 import "./server-only-shim";
 import { writeFileSync } from "node:fs";
+import { loadTestEnv } from "./test-keys";
 
-try {
-  process.loadEnvFile(".env.local");
-} catch {
-  console.error("No .env.local in this folder — run from the project root.");
-  process.exit(1);
-}
+loadTestEnv();
 
 async function main() {
   const row = Number(process.argv[2]);
