@@ -54,6 +54,7 @@ export async function writeTracker(input: {
     [],
     ["THE THREE KPIs", "Value", "Detail"],
     ["KPI 1 · Input: rejections to analyse", k.rejections, `${k.companyScreening} by company screening · ${k.nxtwaveScreening} by NxtWave screening · ${k.rejectedCandidates} candidates`],
+    ["Feedback prepared (document tab ready)", pctText(k.preparedPct), `${k.prepared} of ${k.rejections} rejections have their tab in the candidate's document`],
     [`KPI 2 · Output: analysed properly by ${owner}`, pctText(k.analysedPct), `${k.analysed} of ${k.rejections} (improvement points written in the candidate's document)`],
     ["KPI 3 · Loop closed (verified updated résumé)", pctText(k.closedPct), `${k.closed} of ${k.rejectedCandidates} candidates with a rejection`],
     [],

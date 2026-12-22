@@ -33,7 +33,7 @@ const share = (uid: string, sheetId: string, outcome: string, stage: string, at:
 const base: DetectInput = {
   tasks: [
     { row: 3, day: "2026-12-15", jobId: "JOB-1", company: "Acme Robotics", techStack: "Node.js, SQL", internalSheetId: "int-1", jdUrl: null, doneBy: "Kasif", deliveredAt: now - 48 * H },
-    { row: 4, day: "2026-12-16", jobId: "JOB-2", company: "Beta Labs", techStack: "Python", internalSheetId: "int-2", jdUrl: null, doneBy: "", deliveredAt: now - 2 * H },
+    { row: 4, day: "2026-12-16", jobId: "JOB-2", company: "Beta Labs", techStack: "Python", internalSheetId: "int-2", jdUrl: null, doneBy: "", deliveredAt: now - H },
     { row: 5, day: "2026-12-17", jobId: "JOB-3", company: "Gamma", techStack: "", internalSheetId: "int-3", jdUrl: null, doneBy: "", deliveredAt: now - 72 * H },
     { row: 6, day: "2026-12-18", jobId: "JOB-404", company: "Nowhere", techStack: "", internalSheetId: null, jdUrl: null, doneBy: "", deliveredAt: null },
   ],
@@ -67,16 +67,56 @@ const base: DetectInput = {
 };
 const d = detect(base);
 const keys = d.rejections.map((r) => `${r.uid}:${r.where}`).sort();
-assert.deepEqual(keys, [`u-asha:${WHERE.company}`, `u-kiran:${WHERE.nxtwave}`, `u-meena:${WHERE.nxtwave}`], "company rejection + not sent; old rejection and in-process ignored");
+assert.deepEqual(
+  keys,
+  [`u-asha:${WHERE.company}`, `u-asha:${WHERE.nxtwave}`, `u-kiran:${WHERE.nxtwave}`, `u-meena:${WHERE.nxtwave}`],
+  "company rejection + not sent; no company sheet = every applicant counts; old rejection and in-process ignored",
+);
+assert.ok(d.sent.has("u-ravi|job-1") && d.sent.has("u-asha|job-1") && !d.sent.has("u-kiran|job-1"), "who is in the company sheet");
 assert.equal(d.rejections.find((r) => r.uid === "u-kiran")?.note, "Missing a mandatory skill");
-assert.equal(d.rejections.find((r) => r.uid === "u-asha")?.label, "Acme Robotics · Backend Intern · 10-12 LPA");
-assert.equal(d.tasks[1].state, "waiting_delivery", "delivered 2 h ago: too early to call anyone not shortlisted");
+assert.equal(d.rejections.find((r) => r.uid === "u-asha" && r.where === WHERE.company)?.label, "Acme Robotics · Backend Intern · 10-12 LPA");
+assert.equal(d.tasks[1].state, "waiting_delivery", "delivered 1 h ago: too early to call anyone not shortlisted");
 assert.equal(d.tasks[2].state, "no_company_sheet");
-assert.equal(d.tasks[3].state, "no_requirement");
-// The company sheet not read since the delivery: nobody is called "not sent" yet.
-const stale = detect({ ...base, sheetReadAt: new Map([["co-1", now - 50 * H]]) });
+assert.equal(d.tasks[2].nxtwave, 1);
+assert.equal(d.tasks[3].state, "no_internal_sheet");
+// The company sheet not read since a recent delivery: nobody is called "not sent" yet…
+const recent = { ...base.tasks[0], deliveredAt: now - 10 * H };
+const stale = detect({ ...base, tasks: [recent], sheetReadAt: new Map([["co-1", now - 12 * H]]) });
 assert.equal(stale.tasks[0].state, "company_sheet_not_read");
 assert.equal(stale.rejections.filter((r) => r.where === WHERE.nxtwave).length, 0);
+// …but a sheet the sync never reads stops holding the task back after 24 h.
+const never = detect({ ...base, sheetReadAt: new Map() });
+assert.equal(never.tasks[0].state, "ok");
+assert.equal(never.rejections.filter((r) => r.jobId === "job-1" && r.where === WHERE.nxtwave).length, 2);
+// No delivery time: decided 2 days after the task date.
+const undelivered = (day: string) => detect({ ...base, tasks: [{ ...base.tasks[0], day, deliveredAt: null }] });
+assert.equal(undelivered("2026-12-21").tasks[0].state, "waiting_delivery", "task from today");
+assert.equal(undelivered("2026-12-18").tasks[0].state, "ok", "task 3 days old");
+assert.equal(undelivered("2026-12-18").rejections.filter((r) => r.where === WHERE.nxtwave).length, 2);
+// A job missing from the CRPs master is counted from the task row.
+const noReq = detect({
+  ...base,
+  tasks: [{ row: 7, day: "2026-12-16", jobId: "JOB-9", company: "Delta", techStack: "Java", internalSheetId: "int-9", jdUrl: null, doneBy: "", deliveredAt: now - 30 * H }],
+  applications: new Map([["job-9", [{ uid: "u-ravi", jobId: "job-9", resumeUrl: null, appliedAt: null }]]]),
+});
+assert.equal(noReq.tasks[0].state, "no_requirement");
+assert.equal(noReq.rejections[0]?.label, "Delta · Java");
+// An internal sheet nobody can read.
+assert.equal(detect({ ...base, unreadable: new Set(["int-1"]) }).tasks[0].state, "internal_unreadable");
+// No company sheet: our final shortlist in the internal sheet says who was sent (by phone or email).
+const job3Apps = ["u-asha", "u-kiran", "u-meena"].map((uid) => ({ uid, jobId: "job-3", resumeUrl: null, appliedAt: null }));
+const withList = detect({
+  ...base,
+  tasks: [base.tasks[2]],
+  applications: new Map([["job-3", job3Apps]]),
+  emails: new Map([["u-meena", "meena@example.com"]]),
+  picked: new Map([["int-3", new Set(["9000000004", "meena@example.com"])]]),
+});
+assert.deepEqual(withList.rejections.map((r) => r.uid), ["u-asha"], "only the applicant not on our final list");
+assert.ok(withList.sent.has("u-kiran|job-3") && withList.sent.has("u-meena|job-3"));
+assert.equal(withList.tasks[0].sent, 2);
+// A final list in another internal sheet doesn't count.
+assert.equal(detect({ ...base, tasks: [base.tasks[2]], applications: new Map([["job-3", job3Apps]]), picked: new Map([["int-1", new Set(["9000000004"])]]) }).rejections.length, 3);
 
 // ── "Done properly" ──
 const tab = (points: string[]) =>

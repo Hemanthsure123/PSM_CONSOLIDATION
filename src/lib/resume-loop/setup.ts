@@ -123,7 +123,7 @@ async function clearRulesAndProtections(id: string, gid: number): Promise<sheets
 const HOW_TEXT = (owner: string) => [
   ["Résumé refinement loop — how it works"],
   [""],
-  ["Rows", "One row per Academy assessed candidate (the row count always equals the assessed pool). A candidate enters the loop when their profile was not shortlisted for a job: by the company's screening, or by NxtWave's screening before sending. Shortlisting tasks dated on or after the start day in 'Profile Shortlisting - New' are covered; new tasks are picked up automatically."],
+  ["Rows", "One row per Academy assessed candidate (the row count always equals the assessed pool). A candidate enters the loop when their profile was not shortlisted for a job: by the company's screening, or by NxtWave's screening before sending (applied, but not in the company sheet once the shortlist is delivered, or 2 days after the task date; with no company sheet, our final shortlist in the internal sheet tells who was sent). Shortlisting tasks dated on or after the start day in 'Profile Shortlisting - New' are covered; new tasks are picked up automatically. 'Feedback prepared %' = the candidate's rejections whose tab is ready in the document."],
   ["1. Open the loop", `Each candidate has ONE feedback document ("Feedback document"), with one tab per company (Company · Role). The automation adds the tab with a checked résumé review. ${owner}: pick the company in "Not shortlisted for ▼", click "Open that tab", and write 3–5 improvement points under "Improvement points" (replace the grey line).`],
   ["2. Done properly", `The automation reads every tab. A company counts as analysed (✓ in the dropdown, "Analysed properly", "Analysis %") only when at least 3 real points (or 25 words) are written. Nothing to mark by hand.`],
   ["3. Share", `When every company is ✓, send the document link on WhatsApp and set "Document shared?". The document never names who screened: it says the profile was not shortlisted and how to improve for similar companies.`],
@@ -141,10 +141,24 @@ export async function ensureWorkingLayout(id: string): Promise<number> {
   const hg = ids.get(HOW_TAB)!;
   const ch = await headersOf(id, CANDIDATES_TAB);
   if (ch.join("|") === CANDIDATE_HEADERS.join("|")) return cg;
+  // A new column in the layout: insert it in place so every existing column keeps its data.
+  if (ch.some(Boolean)) {
+    let k = 0;
+    const isSubsequence = CANDIDATE_HEADERS.every((h) => (ch[k] === h ? (k++, true) : true)) && k === ch.filter(Boolean).length;
+    if (!isSubsequence) throw new Error(`"${CANDIDATES_TAB}" columns were moved by hand: put them back in order before the automation runs`);
+    const inserts: sheets_v4.Schema$Request[] = [];
+    const cur = [...ch];
+    CANDIDATE_HEADERS.forEach((h, i) => {
+      if (cur[i] === h) return;
+      inserts.push({ insertDimension: { range: { sheetId: cg, dimension: "COLUMNS", startIndex: i, endIndex: i + 1 }, inheritFromBefore: i > 0 } });
+      cur.splice(i, 0, h);
+    });
+    if (inserts.length) await batch(id, inserts);
+  }
   const owner = env.owner();
   const ci = (h: string) => CANDIDATE_HEADERS.indexOf(h);
   const cw: Record<string, number> = {
-    [C.name]: 190, [C.phone]: 105, [C.mentor]: 90, [C.track]: 110, [C.latest]: 105, [C.rejections]: 85, [C.analysed]: 85, [C.pct]: 75,
+    [C.name]: 190, [C.phone]: 105, [C.mentor]: 90, [C.track]: 110, [C.latest]: 105, [C.rejections]: 85, [C.prepared]: 95, [C.analysed]: 85, [C.pct]: 75,
     [C.pick]: 300, [C.open]: 90, [C.doc]: 120, [C.why]: 260, [C.shared]: 150, [C.loop]: 210, [C.notes]: 220, [C.updated]: 120,
   };
   for (let n = 1; n <= UPDATED_SLOTS; n++) {
@@ -159,7 +173,7 @@ export async function ensureWorkingLayout(id: string): Promise<number> {
     colRule(cg, ci(C.ats), ATS_OPTIONS),
     colRule(cg, ci(C.links), LINKS_OPTIONS),
     ...Array.from({ length: UPDATED_SLOTS }, (_, i) => colRule(cg, ci(C.verified(i + 1)), VERIFIED_OPTIONS)),
-    { repeatCell: { range: { sheetId: cg, startRowIndex: 1, endRowIndex: ROWS, startColumnIndex: ci(C.pct), endColumnIndex: ci(C.pct) + 1 }, cell: { userEnteredFormat: { numberFormat: { type: "PERCENT", pattern: "0%" } } }, fields: "userEnteredFormat.numberFormat" } },
+    ...[C.pct, C.prepared].map((h) => ({ repeatCell: { range: { sheetId: cg, startRowIndex: 1, endRowIndex: ROWS, startColumnIndex: ci(h), endColumnIndex: ci(h) + 1 }, cell: { userEnteredFormat: { numberFormat: { type: "PERCENT", pattern: "0%" } } }, fields: "userEnteredFormat.numberFormat" } })),
     { repeatCell: { range: { sheetId: cg, startRowIndex: 1, endRowIndex: ROWS, startColumnIndex: ci(C.latest), endColumnIndex: ci(C.latest) + 1 }, cell: { userEnteredFormat: { numberFormat: { type: "DATE", pattern: "d mmm yyyy" } } }, fields: "userEnteredFormat.numberFormat" } },
     { repeatCell: { range: { sheetId: cg, startRowIndex: 1, endRowIndex: ROWS, startColumnIndex: 0, endColumnIndex: CANDIDATE_HEADERS.length }, cell: { userEnteredFormat: { wrapStrategy: "CLIP", verticalAlignment: "MIDDLE" } }, fields: "userEnteredFormat(wrapStrategy,verticalAlignment)" } },
     textColor(cg, ci(C.loop), LOOP.closed, "1E7B3A", "E6F4EA"),

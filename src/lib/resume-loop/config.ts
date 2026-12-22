@@ -31,8 +31,12 @@ export const env = {
   owner: () => process.env.RESUME_LOOP_OWNER?.trim() || "Kasif",
 };
 
-/** Hours after a shortlisting task was delivered before "not sent" counts as not shortlisted (sharing lags). */
-export const SEND_GRACE_H = 24;
+/** Hours after a shortlisting task was delivered before "not sent" counts as not shortlisted (the company sheets sync hourly). */
+export const SEND_GRACE_H = 2;
+/** A task with no delivery time counts as decided this many hours after its task date. */
+export const DECIDE_AFTER_H = 48;
+/** A company sheet the hourly sync has not read since the delivery stops holding a task back after this. */
+export const SHEET_READ_WAIT_H = 24;
 /** Hours Kasif has for one analysis (turnaround target on the tracker). */
 export const SLA_H = 48;
 /** Per pass: new document tabs, documents read for the "done properly" check, updated-résumé checks. */
@@ -83,6 +87,7 @@ export const C = {
   track: "Track",
   latest: "Latest rejection",
   rejections: "Rejections (input)",
+  prepared: "Feedback prepared %",
   analysed: "Analysed properly",
   pct: "Analysis %",
   pick: "Not shortlisted for ▼",
@@ -113,6 +118,7 @@ export const CANDIDATE_HEADERS: string[] = [
   C.track,
   C.latest,
   C.rejections,
+  C.prepared,
   C.analysed,
   C.pct,
   C.pick,
@@ -144,6 +150,7 @@ export const AUTO_CANDIDATE_COLS = new Set<string>([
   C.track,
   C.latest,
   C.rejections,
+  C.prepared,
   C.analysed,
   C.pct,
   C.open,

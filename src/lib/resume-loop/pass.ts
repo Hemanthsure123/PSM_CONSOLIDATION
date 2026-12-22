@@ -15,6 +15,7 @@ import {
   tabTitle,
   UPDATED_SLOTS,
   VERIFIED,
+  WHERE,
 } from "./config";
 import { overviewBlocks, type TabReview, tabBlocks } from "./content";
 import type { Rejection } from "./detect";
@@ -60,6 +61,8 @@ export interface PassResult {
   removed: number;
   rejections: number;
   newRejections: number;
+  /** NxtWave-screening rejections dropped because the candidate is now in the company sheet. */
+  dropped: number;
   tabsAdded: number;
   docsRead: number;
   resumesChecked: number;
@@ -101,7 +104,7 @@ export async function resumeLoopPass(opts: { docs?: boolean; now?: number; log?:
   const log = opts.log ?? (() => undefined);
   const id = env.sheetId();
   if (!id) throw new Error("RESUME_LOOP_SHEET_ID is not set");
-  const res: PassResult = { candidates: 0, added: 0, removed: 0, rejections: 0, newRejections: 0, tabsAdded: 0, docsRead: 0, resumesChecked: 0, docs: "off", errors: [], ms: 0 };
+  const res: PassResult = { candidates: 0, added: 0, removed: 0, rejections: 0, newRejections: 0, dropped: 0, tabsAdded: 0, docsRead: 0, resumesChecked: 0, docs: "off", errors: [], ms: 0 };
 
   const gid = await ensureWorkingLayout(id);
   const det = await loadAndDetect(now);
@@ -146,6 +149,13 @@ export async function resumeLoopPass(opts: { docs?: boolean; now?: number; log?:
     if (!p) continue;
     const stateRaw = table.get(i, C.state);
     const state = parseState(stateRaw);
+    // Sent after all (the company sheet has them now): a "not shortlisted by NxtWave" not yet analysed goes.
+    for (const [key, s] of Object.entries(state.rej)) {
+      if (s.where === WHERE.nxtwave && det.sent.has(key) && !isDoneProperly(s)) {
+        delete state.rej[key];
+        res.dropped++;
+      }
+    }
     for (const r of rejByUid.get(uid) ?? []) {
       const had = state.rej[r.key];
       if (had) {
@@ -338,6 +348,8 @@ export async function resumeLoopPass(opts: { docs?: boolean; now?: number; log?:
     const done = rej.filter(isDoneProperly).length;
     put(C.latest, rej.length ? isoDay(rej[0].at) : "", rej.length ? dayText(rej[0].at) : "");
     put(C.rejections, rej.length);
+    const prepared = rej.filter((s) => s.tabId && r.docId).length;
+    put(C.prepared, rej.length ? prepared / rej.length : "", rej.length ? `${Math.round((prepared / rej.length) * 100)}%` : "");
     put(C.analysed, rej.length ? done : "", rej.length ? String(done) : "");
     put(C.pct, rej.length ? done / rej.length : "", rej.length ? `${Math.round((done / rej.length) * 100)}%` : "");
 

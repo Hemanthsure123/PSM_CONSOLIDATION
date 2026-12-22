@@ -1,9 +1,11 @@
 import "server-only";
+import { google, type sheets_v4 } from "googleapis";
 import { query } from "@/lib/db/client";
 import { getDrive } from "@/lib/drive";
 import { extractSpreadsheetId, getSheets, withSheetsRetry } from "@/lib/sheets";
 import { buildApplications, jobOfTitle, poolLookup } from "@/lib/mobile/pool/applications";
 import { readInternalSheet } from "@/lib/mobile/pool/applications-sync";
+import { withTeam } from "@/lib/team/google";
 import { env } from "./config";
 import { type Application, detect, type DetectInput, type Rejection, type Requirement, type Share, type Task, type TaskResult } from "./detect";
 
@@ -24,7 +26,7 @@ export interface PoolPerson {
 }
 
 const short = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 200);
-const g = globalThis as unknown as { __rlInternal?: Map<string, { modified: string; at: number; apps: Application[]; notes: Map<string, string> }> };
+const g = globalThis as unknown as { __rlInternal?: Map<string, { modified: string; at: number; apps: Application[]; notes: Map<string, string>; picked: Set<string> }> };
 const internalCache = (g.__rlInternal ??= new Map());
 const REFRESH_MS = 3 * 3600_000;
 
@@ -116,32 +118,69 @@ export async function readPool(): Promise<PoolPerson[]> {
 
 const lower = (s: string) => s.trim().toLowerCase();
 
-/** "Not Shortlisted Because" by phone, from our screening tabs in an internal sheet. */
-async function readScreeningNotes(sheetId: string): Promise<Map<string, string>> {
-  const out = new Map<string, string>();
-  const meta = await withSheetsRetry(() => getSheets().spreadsheets.get({ spreadsheetId: sheetId, fields: "sheets.properties(title,sheetType)" }));
+/** A tab holding our final list for the company ("final shortlist", "final shortlisted", "Final Ranking"…), never the input list. */
+export const FINAL_TAB = /final|shortlisted|selected|send ?list/i;
+const NOT_FINAL_TAB = /need|not ?shortlisted|reject|applied|eligible|registered/i;
+const PHONE_CELL = /^\+?[\d\s()-]{10,16}$/;
+const EMAIL_CELL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const PICKED_STATUS = /^(shortlisted|send|selected)$/i;
+
+/**
+ * From an internal sheet, our screening's notes and our final list:
+ *  - notes: phone (10 digits) → "Not Shortlisted Because", from the screening tabs;
+ *  - picked: phones and emails of the people we shortlisted — every phone / email in a final-list
+ *    tab, plus rows marked "Shortlisted" in a screening tab's Status column. Used as the "sent"
+ *    list when a job has no company sheet.
+ */
+async function readOurLists(sheetId: string, client: sheets_v4.Sheets = getSheets()): Promise<{ notes: Map<string, string>; picked: Set<string> }> {
+  const notes = new Map<string, string>();
+  const picked = new Set<string>();
+  const meta = await withSheetsRetry(() => client.spreadsheets.get({ spreadsheetId: sheetId, fields: "sheets.properties(title,sheetType)" }));
   const titles = (meta.data.sheets ?? []).map((s) => s.properties).filter((p) => p?.title && (p.sheetType ?? "GRID") === "GRID").map((p) => p!.title!);
-  if (!titles.length) return out;
+  if (!titles.length) return { notes, picked };
   const q = (t: string) => `'${t.replace(/'/g, "''")}'`;
-  const heads = await withSheetsRetry(() => getSheets().spreadsheets.values.batchGet({ spreadsheetId: sheetId, ranges: titles.map((t) => `${q(t)}!A1:BZ1`) }));
-  const wanted: { title: string; phone: number; why: number }[] = [];
+  const heads = await withSheetsRetry(() => client.spreadsheets.values.batchGet({ spreadsheetId: sheetId, ranges: titles.map((t) => `${q(t)}!A1:BZ1`) }));
+  const wanted: { title: string; final: boolean; phone: number; why: number; status: number }[] = [];
   (heads.data.valueRanges ?? []).forEach((vr, i) => {
     const h = (vr.values?.[0] ?? []).map((c) => lower(String(c ?? "")));
     const why = h.findIndex((x) => x === "not shortlisted because");
     const phone = h.findIndex((x) => x === "phone" || x === "phone number" || x === "mobile number");
-    if (why >= 0 && phone >= 0) wanted.push({ title: titles[i], phone, why });
+    const status = h.findIndex((x) => x === "status");
+    const final = FINAL_TAB.test(titles[i]) && !NOT_FINAL_TAB.test(titles[i]);
+    if (final || (phone >= 0 && (why >= 0 || status >= 0))) wanted.push({ title: titles[i], final, phone, why, status });
   });
-  if (!wanted.length) return out;
-  const data = await withSheetsRetry(() => getSheets().spreadsheets.values.batchGet({ spreadsheetId: sheetId, ranges: wanted.map((w) => `${q(w.title)}!A2:BZ3000`) }));
+  if (!wanted.length) return { notes, picked };
+  const data = await withSheetsRetry(() => client.spreadsheets.values.batchGet({ spreadsheetId: sheetId, ranges: wanted.map((w) => `${q(w.title)}!A1:BZ3000`) }));
   (data.data.valueRanges ?? []).forEach((vr, i) => {
     const w = wanted[i];
-    for (const r of vr.values ?? []) {
+    const rows = vr.values ?? [];
+    if (w.final) {
+      for (const r of rows)
+        for (const c of r) {
+          const v = String(c ?? "").trim();
+          if (EMAIL_CELL.test(v)) picked.add(v.toLowerCase());
+          else if (PHONE_CELL.test(v)) {
+            const d = v.replace(/\D/g, "").slice(-10);
+            if (d.length === 10) picked.add(d);
+          }
+        }
+      return;
+    }
+    for (const r of rows.slice(1)) {
       const phone = String(r[w.phone] ?? "").replace(/\D/g, "").slice(-10);
-      const why = String(r[w.why] ?? "").replace(/\s+/g, " ").trim();
-      if (phone.length === 10 && why && !out.has(phone)) out.set(phone, why.slice(0, 300));
+      if (phone.length !== 10) continue;
+      const why = w.why >= 0 ? String(r[w.why] ?? "").replace(/\s+/g, " ").trim() : "";
+      if (why && !notes.has(phone)) notes.set(phone, why.slice(0, 300));
+      if (w.status >= 0 && PICKED_STATUS.test(String(r[w.status] ?? "").trim())) picked.add(phone);
     }
   });
-  return out;
+  return { notes, picked };
+}
+
+function isNoAccess(err: unknown): boolean {
+  const e = err as { code?: number | string; status?: number };
+  const code = Number(e?.code ?? e?.status);
+  return code === 404 || (code === 403 && !/rate ?limit|quota/i.test(short(err))) || /does not have permission|not found/i.test(short(err));
 }
 
 const pace = (() => {
@@ -154,18 +193,26 @@ const pace = (() => {
 })();
 
 /** Applicants (Academy assessed only) and screening notes of one internal sheet, re-read when it changed. */
-async function internalSheet(sheetId: string, jobs: { jobId: string; role: string }[], pool: ReturnType<typeof poolLookup>): Promise<{ apps: Application[]; notes: Map<string, string> }> {
+async function internalSheet(sheetId: string, jobs: { jobId: string; role: string }[], pool: ReturnType<typeof poolLookup>): Promise<{ apps: Application[]; notes: Map<string, string>; picked: Set<string> }> {
   const meta = await getDrive()
     .files.get({ fileId: sheetId, fields: "modifiedTime", supportsAllDrives: true })
     .catch(() => null);
   const modified = meta?.data.modifiedTime ?? "";
   const hit = internalCache.get(sheetId);
   if (hit && hit.modified === modified && Date.now() - hit.at < REFRESH_MS) return hit;
-  const tabs = await readInternalSheet(sheetId, pace);
+  // The service account first; a sheet shared only with the team account is read through it.
+  const read = async (client?: sheets_v4.Sheets) => {
+    const tabs = await readInternalSheet(sheetId, pace, client);
+    const lists = await readOurLists(sheetId, client).catch(() => ({ notes: new Map<string, string>(), picked: new Set<string>() }));
+    return { tabs, ...lists };
+  };
+  const { tabs, notes, picked } = await read().catch((err) => {
+    if (!isNoAccess(err)) throw err;
+    return withTeam((auth) => read(google.sheets({ version: "v4", auth })));
+  });
   const built = buildApplications({ jobIds: jobs.map((j) => j.jobId), jobs: jobs.map((j) => ({ jobId: lower(j.jobId), role: j.role })) }, tabs, pool);
   const apps: Application[] = built.applications.map((a) => ({ uid: a.uid, jobId: lower(a.jobId), resumeUrl: a.resumeUrl, appliedAt: a.appliedAt }));
-  const notes = await readScreeningNotes(sheetId).catch(() => new Map<string, string>());
-  const entry = { modified, at: Date.now(), apps, notes };
+  const entry = { modified, at: Date.now(), apps, notes, picked };
   internalCache.set(sheetId, entry);
   return entry;
 }
@@ -173,6 +220,8 @@ async function internalSheet(sheetId: string, jobs: { jobId: string; role: strin
 export interface Detection {
   tasks: TaskResult[];
   rejections: Rejection[];
+  /** Rejection keys of candidates who are in the job's company sheet. */
+  sent: Set<string>;
   pool: PoolPerson[];
   errors: string[];
 }
@@ -226,6 +275,8 @@ export async function loadAndDetect(now = Date.now()): Promise<Detection> {
   const lookup = poolLookup(pool.map((p) => ({ uid: p.uid, phone: p.phone, email: p.email })));
   const applications = new Map<string, Application[]>();
   const notes = new Map<string, Map<string, string>>();
+  const picked = new Map<string, Set<string>>();
+  const unreadable = new Set<string>();
   const byInternal = new Map<string, { jobId: string; role: string }[]>();
   for (const t of tasks) {
     if (!t.internalSheetId) continue;
@@ -238,8 +289,10 @@ export async function loadAndDetect(now = Date.now()): Promise<Detection> {
     try {
       const r = await internalSheet(sheetId, jobs, lookup);
       notes.set(sheetId, r.notes);
+      picked.set(sheetId, r.picked);
       for (const a of r.apps) applications.set(a.jobId, [...(applications.get(a.jobId) ?? []), a]);
     } catch (e) {
+      unreadable.add(sheetId);
       errors.push(`internal sheet ${sheetId}: ${short(e)}`);
     }
   }
@@ -253,10 +306,13 @@ export async function loadAndDetect(now = Date.now()): Promise<Detection> {
     applications,
     notes,
     phones: new Map(pool.map((p) => [p.uid, (p.phone ?? "").replace(/\D/g, "").slice(-10) || null])),
+    emails: new Map(pool.map((p) => [p.uid, (p.email ?? "").trim().toLowerCase() || null])),
+    picked,
+    unreadable,
     fromMs: dayStartMs(env.from()),
     now,
     jobOfTitle: (title, jobs) => jobOfTitle(title, jobs.map((j) => ({ jobId: lower(j.jobId), role: j.role }))),
   };
-  const { rejections, tasks: results } = detect(input);
-  return { tasks: results, rejections, pool, errors };
+  const { rejections, tasks: results, sent } = detect(input);
+  return { tasks: results, rejections, sent, pool, errors };
 }

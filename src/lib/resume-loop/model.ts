@@ -140,6 +140,9 @@ export interface Kpis {
   rejections: number;
   companyScreening: number;
   nxtwaveScreening: number;
+  /** Rejections whose document tab is ready (the feedback prepared). */
+  prepared: number;
+  preparedPct: number | null;
   analysed: number;
   analysedPct: number | null;
   pending: number;
@@ -176,6 +179,8 @@ export function kpis(cands: CandidateRow[], rej: RejectionRow[], loops: Map<stri
     rejections: rej.length,
     companyScreening: rej.filter((r) => r.where === WHERE.company).length,
     nxtwaveScreening: rej.filter((r) => r.where === WHERE.nxtwave).length,
+    prepared: rej.filter((r) => r.check !== CHECK.preparing).length,
+    preparedPct: pct(rej.filter((r) => r.check !== CHECK.preparing).length, rej.length),
     analysed: done.length,
     analysedPct: pct(done.length, rej.length),
     pending: rej.filter((r) => r.check === CHECK.pending || r.check === CHECK.noTab).length,
