@@ -124,7 +124,7 @@ const HOW_TEXT = (owner: string) => [
   ["Résumé refinement loop — how it works"],
   [""],
   ["Rows", "One row per Academy assessed candidate (the row count always equals the assessed pool). A candidate enters the loop when their profile was not shortlisted for a job: by the company's screening, or by NxtWave's screening before sending (applied, but not in the company sheet once the shortlist is delivered, or 2 days after the task date; with no company sheet, our final shortlist in the internal sheet tells who was sent). Shortlisting tasks dated on or after the start day in 'Profile Shortlisting - New' are covered; new tasks are picked up automatically. 'Feedback prepared %' = the candidate's rejections whose tab is ready in the document."],
-  ["1. Open the loop", `Each candidate has ONE feedback document ("Feedback document"), with one tab per company (Company · Role). The automation adds the tab with a checked résumé review. ${owner}: pick the company in "Not shortlisted for ▼", click "Open that tab", and write 3–5 improvement points under "Improvement points" (replace the grey line).`],
+  ["1. Open the loop", `Each candidate has ONE feedback document ("Feedback document"), with one tab per company. The automation adds the tab with only the company, role and CTC on it. ${owner}: pick the company in "Not shortlisted for ▼", click "Open that tab", and write 3–5 improvement points below that line.`],
   ["2. Done properly", `The automation reads every tab. A company counts as analysed (✓ in the dropdown, "Analysed properly", "Analysis %") only when at least 3 real points (or 25 words) are written. Nothing to mark by hand.`],
   ["3. Share", `When every company is ✓, send the document link on WhatsApp and set "Document shared?". The document never names who screened: it says the profile was not shortlisted and how to improve for similar companies.`],
   ["4. Close the loop", `Collect the updated résumé (a Drive link anyone can view) and paste it in "Updated résumé 1" (up to 5). The automation checks it (text PDF? GitHub and live links open?) and adds a note to the cell. Review it and set "Verified" to ${VERIFIED.yes} or ${VERIFIED.fix}.`],
@@ -134,13 +134,25 @@ const HOW_TEXT = (owner: string) => [
   ["Turnaround target", `${SLA_H} hours from detection to the improvement points written.`],
 ];
 
+let howChecked = false;
+
 /** Kasif's working sheet: "How it works" + "Candidates" (one row per assessed candidate). */
 export async function ensureWorkingLayout(id: string): Promise<number> {
   const ids = await ensureTabs(id, [HOW_TAB, CANDIDATES_TAB]);
   const cg = ids.get(CANDIDATES_TAB)!;
   const hg = ids.get(HOW_TAB)!;
   const ch = await headersOf(id, CANDIDATES_TAB);
-  if (ch.join("|") === CANDIDATE_HEADERS.join("|")) return cg;
+  if (ch.join("|") === CANDIDATE_HEADERS.join("|")) {
+    // Once per server start: the "How it works" text follows the code.
+    if (!howChecked) {
+      const want = HOW_TEXT(env.owner());
+      const now = await sr(() => getSheetsWriter().spreadsheets.values.get({ spreadsheetId: id, range: `${q(HOW_TAB)}!A1:B${want.length}` }));
+      const same = want.every((row, i) => row.every((c, j) => String(now.data.values?.[i]?.[j] ?? "") === c));
+      if (!same) await sr(() => getSheetsWriter().spreadsheets.values.update({ spreadsheetId: id, range: `${q(HOW_TAB)}!A1`, valueInputOption: "RAW", requestBody: { values: want } }));
+      howChecked = true;
+    }
+    return cg;
+  }
   // A new column in the layout: insert it in place so every existing column keeps its data.
   if (ch.some(Boolean)) {
     let k = 0;

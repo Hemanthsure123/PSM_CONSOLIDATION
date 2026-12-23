@@ -2,15 +2,15 @@ import "server-only";
 import { google, type docs_v1, type drive_v3 } from "googleapis";
 import { shareViewOnly } from "@/lib/team/drive";
 import { teamStatus, withTeam } from "@/lib/team/google";
-import { type Block, tabText, writeRequests } from "./content";
+import { type Block, migrationRequests, tabText, writeRequests } from "./content";
 
 /**
  * The candidates' feedback documents, as the team Google account (the Docs API is on only in its
  * project). One Google Doc per candidate in RESUME_LOOP_DOCS_FOLDER_ID, found again by its Drive
- * appProperties {rlUid}; anyone with the link can view. First tab "Overview", then one tab per job.
+ * appProperties {rlUid}; anyone with the link can view. One tab per job, holding only its
+ * "Company · Role · CTC" line (Kasif writes below it).
  */
 
-export const OVERVIEW = "Overview";
 export const docUrl = (id: string) => `https://docs.google.com/document/d/${id}/edit`;
 export const tabUrl = (id: string, tabId: string) => `https://docs.google.com/document/d/${id}/edit?tab=${tabId}`;
 
@@ -79,7 +79,7 @@ export async function readDoc(id: string): Promise<DocTab[]> {
   return withDocs(async (docs) => flatten((await docs.documents.get({ documentId: id, includeTabsContent: true })).data.tabs));
 }
 
-/** A new document for a candidate (anyone with the link can view); its first tab is "Overview". */
+/** A new document for a candidate (anyone with the link can view); its own first tab takes the first job. */
 export async function createDoc(folderId: string, uid: string, name: string): Promise<string> {
   await pace();
   const id = await withDocs(async (_docs, drive) => {
@@ -104,27 +104,38 @@ async function update(id: string, requests: Record<string, unknown>[]): Promise<
 }
 
 /**
- * Adds one tab per new job (after the existing ones), writes them, and rewrites the Overview tab.
- * Returns the new tabs' ids in the order given.
+ * Adds one tab per new job (after the existing ones) and writes them. A new document's own empty
+ * first tab takes the first job. Returns the new tabs' ids in the order given.
  */
-export async function addTabs(id: string, existing: DocTab[], adds: { title: string; blocks: Block[] }[], overview: Block[]): Promise<string[]> {
-  const first = existing[0];
+export async function addTabs(id: string, existing: DocTab[], adds: { title: string; blocks: Block[] }[], used: Set<string>): Promise<string[]> {
+  if (!adds.length) return [];
   const ids: string[] = [];
-  if (adds.length) {
+  const reqs: Record<string, unknown>[] = [];
+  const blank = existing.length === 1 && !used.has(existing[0].tabId) && !existing[0].text.trim() ? existing[0] : null;
+  if (blank) {
+    ids.push(blank.tabId);
+    reqs.push({ updateDocumentTabProperties: { tabProperties: { tabId: blank.tabId, title: adds[0].title }, fields: "title" } });
+  }
+  const rest = blank ? adds.slice(1) : adds;
+  if (rest.length) {
     // addDocumentTab is newer than the googleapis typings.
-    const replies = await update(id, adds.map((a) => ({ addDocumentTab: { tabProperties: { title: a.title } } })));
+    const replies = await update(id, rest.map((a) => ({ addDocumentTab: { tabProperties: { title: a.title } } })));
     for (const r of replies as { addDocumentTab?: { tabProperties?: { tabId?: string } } }[]) {
       const t = r.addDocumentTab?.tabProperties?.tabId;
       if (!t) throw new Error("the new document tab has no id");
       ids.push(t);
     }
   }
-  const reqs: Record<string, unknown>[] = [];
-  adds.forEach((a, i) => reqs.push(...writeRequests(a.blocks, ids[i])));
-  if (first) {
-    if (first.title !== OVERVIEW) reqs.push({ updateDocumentTabProperties: { tabProperties: { tabId: first.tabId, title: OVERVIEW }, fields: "title" } });
-    reqs.push(...writeRequests(overview, first.tabId, first.end));
-  }
+  adds.forEach((a, i) => reqs.push(...writeRequests(a.blocks, ids[i], i === 0 && blank ? blank.end : undefined)));
   await update(id, reqs);
   return ids;
+}
+
+/** Moves a document of the first layout to the empty one (see migrationRequests). */
+export async function migrateDoc(id: string, labels: Map<string, string>): Promise<{ rewritten: number; deleted: number }> {
+  const tabs = await readDoc(id);
+  const plan = migrationRequests(tabs, labels);
+  // deleteTab is newer than the googleapis typings.
+  await update(id, plan.requests);
+  return { rewritten: plan.rewritten, deleted: plan.deleted };
 }

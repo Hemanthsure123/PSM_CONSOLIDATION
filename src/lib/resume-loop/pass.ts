@@ -1,6 +1,4 @@
 import "server-only";
-import { type JobToReview, reviewResumes } from "@/lib/feedback-docs/review";
-import type { ResumeReview } from "@/lib/feedback-docs/model";
 import {
   C,
   CANDIDATES_TAB,
@@ -8,6 +6,7 @@ import {
   env,
   type LoopStatus,
   MAX_DOC_READS_PER_PASS,
+  MAX_MIGRATIONS_PER_PASS,
   MAX_RESUME_CHECKS_PER_PASS,
   MAX_TABS_PER_PASS,
   pickLabel,
@@ -17,9 +16,9 @@ import {
   VERIFIED,
   WHERE,
 } from "./config";
-import { overviewBlocks, type TabReview, tabBlocks } from "./content";
+import { tabBlocks } from "./content";
 import type { Rejection } from "./detect";
-import { addTabs, createDoc, type DocTab, docsReady, docUrl, listDocs, readDoc, tabUrl } from "./docs";
+import { addTabs, createDoc, type DocTab, docsReady, docUrl, listDocs, migrateDoc, readDoc, tabUrl } from "./docs";
 import { loadAndDetect } from "./load";
 import { type CandidateRow, type CandidateState, improvementWritten, isDoneProperly, kpis, loopStatus, parseState, type RejectionRow, rejectionRows, type RejState } from "./model";
 import { checkUpdatedResume, linksRating } from "./resume-check";
@@ -33,7 +32,8 @@ import { getSheetsWriter } from "@/lib/sheets";
  * One pass of the résumé refinement loop (every RESUME_LOOP_EVERY_MIN minutes on the server, or by
  * hand from scripts/resume-loop-pass.ts):
  *   1. find who was not shortlisted (detect) and keep one row per Academy assessed candidate;
- *   2. documents (team account): a tab per new job with the résumé review, the Overview rewritten;
+ *   2. documents (team account): a tab per new job holding only "Company · Role · CTC" (documents of
+ *      the first layout are moved to it once, keeping what Kasif wrote);
  *      changed documents are read and a job counts as analysed once its improvement points are written;
  *   3. updated résumés: checked once each (text PDF, links open), a note on the cell;
  *   4. the candidate's counts, dropdown, links, loop status; the tracker rewritten.
@@ -64,6 +64,8 @@ export interface PassResult {
   /** NxtWave-screening rejections dropped because the candidate is now in the company sheet. */
   dropped: number;
   tabsAdded: number;
+  /** Documents moved to the empty layout this pass. */
+  migrated: number;
   docsRead: number;
   resumesChecked: number;
   docs: "on" | "off" | "unavailable";
@@ -82,29 +84,13 @@ interface Row {
   resumes: { url: string; verified: string; col: number }[];
 }
 
-function toTabReview(rv: ResumeReview | undefined, key: string): TabReview | null {
-  if (!rv) return null;
-  const job = rv.jobs.get(key);
-  return {
-    readable: rv.readable,
-    problem: rv.unavailable ? null : rv.problem,
-    noLinks: rv.noLinks,
-    genericBullets: rv.genericBullets,
-    spellingIssues: rv.spellingIssues,
-    core: job?.core ?? [],
-    mustNotShown: job?.mustNotShown ?? [],
-    listedOnly: job?.listedOnly ?? [],
-    sameFieldInternship: job?.sameFieldInternship ?? null,
-  };
-}
-
 export async function resumeLoopPass(opts: { docs?: boolean; now?: number; log?: (s: string) => void } = {}): Promise<PassResult> {
   const t0 = Date.now();
   const now = opts.now ?? t0;
   const log = opts.log ?? (() => undefined);
   const id = env.sheetId();
   if (!id) throw new Error("RESUME_LOOP_SHEET_ID is not set");
-  const res: PassResult = { candidates: 0, added: 0, removed: 0, rejections: 0, newRejections: 0, dropped: 0, tabsAdded: 0, docsRead: 0, resumesChecked: 0, docs: "off", errors: [], ms: 0 };
+  const res: PassResult = { candidates: 0, added: 0, removed: 0, rejections: 0, newRejections: 0, dropped: 0, tabsAdded: 0, migrated: 0, docsRead: 0, resumesChecked: 0, docs: "off", errors: [], ms: 0 };
 
   const gid = await ensureWorkingLayout(id);
   const det = await loadAndDetect(now);
@@ -186,52 +172,51 @@ export async function resumeLoopPass(opts: { docs?: boolean; now?: number; log?:
         const docs = await listDocs(folder);
         for (const r of rows) if (!r.docId && docs.has(r.uid)) r.docId = docs.get(r.uid)!.id;
 
-        // New tabs, oldest first.
+        // Documents of the first layout (pre-filled review + Overview) → one "Company · Role · CTC" line per tab.
+        const created = new Set<Row>();
+        for (const r of rows.filter((x) => x.docId && x.state.layout !== 2).slice(0, MAX_MIGRATIONS_PER_PASS)) {
+          try {
+            const labels = new Map(Object.values(r.state.rej).flatMap((s) => (s.tabId ? [[s.tabId, s.label] as [string, string]] : [])));
+            await migrateDoc(r.docId, labels);
+            r.state.layout = 2;
+            delete r.state.docReadAt;
+            res.migrated++;
+          } catch (e) {
+            res.errors.push(`emptying the document of ${r.name}: ${short(e)}`);
+          }
+        }
+        log(`moved ${res.migrated} documents to the empty layout`);
+
+        // New tabs, oldest first (a document still in the first layout waits for its move).
         const todo = rows
+          .filter((r) => !r.docId || r.state.layout === 2)
           .flatMap((r) => Object.entries(r.state.rej).filter(([, s]) => !s.tabId).map(([key, s]) => ({ r, key, s })))
           .sort((a, b) => a.s.detectedAt - b.s.detectedAt || a.s.at - b.s.at)
           .slice(0, MAX_TABS_PER_PASS);
         const groups = new Map<Row, { key: string; s: RejState }[]>();
         for (const t of todo) groups.set(t.r, [...(groups.get(t.r) ?? []), { key: t.key, s: t.s }]);
-        const items: { url: string; label: string; jobs: JobToReview[] }[] = [];
-        for (const [r, list] of groups) {
-          const byUrl = new Map<string, JobToReview[]>();
-          for (const { key, s } of list) {
-            if (!s.resumeUrl) continue;
-            const d = detByKey.get(key);
-            byUrl.set(s.resumeUrl, [...(byUrl.get(s.resumeUrl) ?? []), { key, company: s.company, role: s.role, techStack: d?.techStack ?? "", jdUrl: d?.jdUrl ?? null }]);
-          }
-          for (const [url, jobs] of byUrl) items.push({ url, label: r.name, jobs });
-        }
-        const reviewed = items.length ? await reviewResumes(items, () => undefined) : null;
-        log(`reviewed ${items.length} résumés`);
-        const created = new Set<Row>();
         for (const [r, list] of groups) {
           try {
             if (!r.docId) {
               r.docId = await createDoc(folder, r.uid, r.name);
+              r.state.layout = 2;
               created.add(r);
             }
             const tabs = await readDoc(r.docId);
-            const used = new Set(Object.values(r.state.rej).map((s) => s.tabId).filter(Boolean));
+            const used = new Set(Object.values(r.state.rej).map((s) => s.tabId).filter((t): t is string => Boolean(t)));
             const adds: { key: string; title: string; blocks: ReturnType<typeof tabBlocks> }[] = [];
             for (const { key, s } of list) {
               const title = tabTitle(s.company, s.role);
-              const found = tabs.find((t, k) => k > 0 && t.title === title && !used.has(t.tabId));
+              const found = tabs.find((t) => t.title === title && !used.has(t.tabId));
               if (found) {
                 s.tabId = found.tabId;
                 s.check = CHECK.pending;
                 used.add(found.tabId);
                 continue;
               }
-              const url = s.resumeUrl ? (reviewed?.canonical.get(s.resumeUrl) ?? s.resumeUrl) : null;
-              const review = url ? toTabReview(reviewed?.reviews.get(url), key) : null;
-              adds.push({ key, title, blocks: tabBlocks({ company: s.company, role: s.role, ctc: s.ctc, date: dayText(s.at), techStack: detByKey.get(key)?.techStack ?? "", review }) });
+              adds.push({ key, title, blocks: tabBlocks(s.label) });
             }
-            const jobs = Object.values(r.state.rej)
-              .sort((a, b) => a.at - b.at)
-              .map((s) => ({ label: s.label, date: dayText(s.at) }));
-            const ids = await addTabs(r.docId, tabs, adds, overviewBlocks(r.name, jobs));
+            const ids = await addTabs(r.docId, tabs, adds, used);
             adds.forEach((a, k) => {
               const s = r.state.rej[a.key];
               s.tabId = ids[k];
@@ -466,5 +451,6 @@ export async function resumeLoopTick(): Promise<void> {
     throw e;
   }
   st.last = r;
+  if (r.migrated || r.tabsAdded) console.log(`[resume-loop] pass: ${r.migrated} documents emptied, ${r.tabsAdded} tabs added, ${r.docsRead} read, ${r.rejections} rejections`);
   if (r.errors.length) console.warn("[resume-loop]", r.errors.slice(0, 5).join(" | "));
 }

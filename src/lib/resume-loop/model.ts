@@ -34,6 +34,8 @@ export interface CandidateState {
   verifiedAt: Record<string, number>;
   /** The document's modifiedTime when its tabs were last read. */
   docReadAt?: string;
+  /** 2 = the document has the empty layout (one "Company · Role · CTC" line per tab, no Overview). */
+  layout?: 2;
   /** The dropdown's options last written (to rewrite only on change). */
   options?: string[];
 }
@@ -213,20 +215,33 @@ export function weekOf(ms: number): string {
 }
 
 /**
- * The improvement points Kasif wrote under "Improvement points …" in a tab: done properly when the
- * placeholder is gone and there are at least 3 points or 25 words.
+ * The improvement points Kasif wrote in a tab: done properly with at least 3 points (4+ words each)
+ * or 25 words. A tab is the "Company · Role · CTC" line and the points below it; a tab still in the
+ * first layout (pre-filled review) counts only what is under its "Improvement points" heading.
  */
 export const IMPROVE_HEADING = "Improvement points";
 export const NEXT_HEADING = "Before your next application";
 export const PLACEHOLDER = "Your improvement points will be added here.";
 
-export function improvementWritten(tabText: string): boolean | null {
+const strip = (l: string) => l.replace(/^[\s•●○◦▪\-*\d.)]+/, "").trim();
+
+/** The lines Kasif wrote in a tab (without the header line, the placeholder or the first layout's template). */
+export function improvementLines(tabText: string): string[] {
   const lines = tabText.replace(/\r/g, "").split("\n");
   const start = lines.findIndex((l) => l.trim().startsWith(IMPROVE_HEADING));
-  if (start < 0) return null;
-  const endRel = lines.slice(start + 1).findIndex((l) => l.trim().startsWith(NEXT_HEADING));
-  const body = lines.slice(start + 1, endRel < 0 ? undefined : start + 1 + endRel).map((l) => l.replace(/^[\s•●○◦▪\-*\d.)]+/, "").trim());
-  const points = body.filter((l) => l && !l.includes(PLACEHOLDER) && !/^\(.*\)$/.test(l));
+  let body: string[];
+  if (start >= 0) {
+    const endRel = lines.slice(start + 1).findIndex((l) => l.trim().startsWith(NEXT_HEADING));
+    body = lines.slice(start + 1, endRel < 0 ? undefined : start + 1 + endRel);
+  } else {
+    const first = lines.findIndex((l) => l.trim());
+    body = first < 0 ? [] : lines.slice(first + 1);
+  }
+  return body.map((l) => l.trim()).filter((l) => l && !l.includes(PLACEHOLDER) && !/^\(.*\)$/.test(l));
+}
+
+export function improvementWritten(tabText: string): boolean {
+  const points = improvementLines(tabText).map(strip).filter(Boolean);
   const words = points.join(" ").split(/\s+/).filter((w) => /[A-Za-z]/.test(w)).length;
   const real = points.filter((l) => l.split(/\s+/).length >= 4);
   return real.length >= 3 || words >= 25;

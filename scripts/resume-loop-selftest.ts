@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { CHECK, jobLabel, LOOP, pickLabel, tabTitle, VERIFIED, WHERE } from "@/lib/resume-loop/config";
 import { type Application, detect, type DetectInput, isScreeningRejection, type Share } from "@/lib/resume-loop/detect";
 import { type CandidateRow, emptyState, improvementWritten, kpis, loopStatus, PLACEHOLDER, rejectionRows } from "@/lib/resume-loop/model";
-import { lookedFor, overviewBlocks, resumeFindings, tabBlocks, writeRequests } from "@/lib/resume-loop/content";
+import { isOldLayout, migrationRequests, OVERVIEW, tabBlocks, writeRequests } from "@/lib/resume-loop/content";
 
 const H = 3600_000;
 const now = Date.parse("2026-12-21T10:00:00Z");
@@ -128,7 +128,12 @@ assert.equal(
   true,
 );
 assert.equal(improvementWritten(tab(["Rewrite the two project sections so each bullet says what you built with Node.js, how it was tested, and what changed for the users, with a number where you can."])), true, "25+ words");
-assert.equal(improvementWritten("no such heading"), null);
+// The empty layout: the "Company · Role · CTC" line, then Kasif's points.
+const emptyTab = (points: string[]) => ["Acme · Backend Intern · 10-12 LPA", ...points].join("\n");
+assert.equal(improvementWritten(emptyTab([])), false, "the header alone");
+assert.equal(improvementWritten(""), false, "an empty tab");
+assert.equal(improvementWritten(emptyTab(["Build one REST API project in Node.js and deploy it", "Move SQL from the skills list into a project bullet", "Add GitHub links to both projects"])), true);
+assert.equal(improvementWritten(emptyTab(["Add links", "Fix typos"])), false, "two short lines");
 
 // ── Loop status ──
 const cand = (over: Partial<CandidateRow> = {}): CandidateRow => ({ uid: "u-asha", name: "Asha Test", mentor: "M", shared: "", resumes: [], quality: "", ats: "", links: "", state: emptyState(), ...over });
@@ -162,32 +167,59 @@ assert.equal(k.overdue, 1, "the pending one is 50 h old");
 assert.equal(k.atsYes, 1);
 
 // ── The document ──
-assert.deepEqual(lookedFor("MERN Full Stack - HTML, CSS, React").slice(0, 3), ["MERN Full Stack", "HTML", "CSS"]);
-const blocks = tabBlocks({ company: "Acme", role: "Backend Intern", ctc: "10-12", date: "16 Dec 2026", techStack: "Node.js, SQL", review: null });
+const blocks = tabBlocks("Acme · Backend Intern · 10-12 LPA");
 const text = blocks.map((x) => x.text).join("\n");
-assert.ok(text.includes("Your profile was not shortlisted for this job."));
-assert.ok(!/reject|we did not|NxtWave screening/i.test(text), "never says who screened");
-assert.ok(text.includes(PLACEHOLDER));
+assert.equal(text, "Acme · Backend Intern · 10-12 LPA\n", "only the company, role and CTC");
+assert.equal(blocks[0].style, "HEADING_1");
 assert.equal(improvementWritten(text), false, "a fresh tab is not done");
-assert.deepEqual(resumeFindings({ readable: true, problem: null, noLinks: true, genericBullets: null, spellingIssues: false, core: [{ skill: "Node.js", shown: "listed_only" }], mustNotShown: ["SQL"], listedOnly: [], sameFieldInternship: null }), [
-  "Node.js: only in your Skills list, not used in any project",
-  "Not in your résumé: SQL",
-  "No GitHub or live links for your projects",
-]);
-// Docs index math: every range inside the inserted text, bullets cover only bullet lines.
+assert.equal(isOldLayout(text), false);
+// Docs index math: every range inside the inserted text.
 const reqs = writeRequests(blocks, "t.1") as Record<string, { range?: { startIndex: number; endIndex: number } }>[];
 const end = 1 + text.length + 1;
 for (const r of reqs) {
   const range = Object.values(r)[0]?.range;
   if (range) assert.ok(range.startIndex >= 1 && range.endIndex <= end && range.startIndex < range.endIndex, JSON.stringify(r));
 }
-const bullets = reqs.filter((r) => "createParagraphBullets" in r).map((r) => r.createParagraphBullets.range!);
-for (const bRange of bullets) {
-  const covered = text.slice(bRange.startIndex - 1, bRange.endIndex - 2);
-  assert.ok(!covered.includes("What ") || covered.startsWith("Node"), `bullets stay off headings: ${covered.slice(0, 60)}`);
-}
+assert.ok(!reqs.some((r) => "createParagraphBullets" in r), "no bullets");
 // A rewrite deletes the old body first.
-const rewrite = writeRequests(overviewBlocks("Asha Test", [{ label: "Acme · SDE", date: "16 Dec 2026" }]), "t.0", 300) as Record<string, unknown>[];
-assert.ok("deleteContentRange" in rewrite[0]);
+assert.ok("deleteContentRange" in (writeRequests(blocks, "t.0", 300)[0] as Record<string, unknown>));
+
+// ── Moving a first-layout document to the empty one ──
+const oldTab = (points: string[]) =>
+  ["Acme · Backend Intern", "16 Dec 2026", "Your profile was not shortlisted for this job.", "What your résumé showed", "Node.js: not in your résumé", "Improvement points for companies like Acme", ...points, "Before your next application", "One page, a text PDF"].join("\n");
+const overviewText = "Résumé feedback\nFor Asha Test\nEach tab of this document is one job where your profile was not shortlisted.\nYour jobs\nAcme · Backend Intern";
+const kasif = ["Build one REST API project in Node.js and deploy it", "Add GitHub links to both projects"];
+const mig = migrationRequests(
+  [
+    { tabId: "t.0", title: OVERVIEW, text: overviewText, end: 400 },
+    { tabId: "t.1", title: "Acme · Backend Intern", text: oldTab([PLACEHOLDER]), end: 900 },
+    { tabId: "t.2", title: "Beta · SDE", text: oldTab(kasif), end: 900 },
+    { tabId: "t.3", title: "Gone · Intern", text: oldTab([PLACEHOLDER]), end: 900 },
+    { tabId: "t.4", title: "Delta · DA", text: emptyTab([]), end: 40 },
+  ],
+  new Map([
+    ["t.1", "Acme · Backend Intern · 10-12 LPA"],
+    ["t.2", "Beta · SDE · 8 LPA"],
+    ["t.4", "Delta · DA"],
+  ]),
+);
+const inserted = mig.requests.flatMap((r) => ("insertText" in r ? [(r as { insertText: { text: string; location: { tabId: string } } }).insertText] : []));
+assert.deepEqual(
+  inserted.map((x) => [x.location.tabId, x.text]),
+  [
+    ["t.1", "Acme · Backend Intern · 10-12 LPA\n"],
+    ["t.2", `Beta · SDE · 8 LPA\n${kasif.join("\n")}\n`],
+  ],
+  "job tabs rewritten to their line, Kasif's points kept; a tab already empty is left alone",
+);
+const deleted = mig.requests.flatMap((r) => ("deleteTab" in r ? [(r as { deleteTab: { tabId: string } }).deleteTab.tabId] : []));
+assert.deepEqual(deleted, ["t.0", "t.3"], "the Overview and a pre-filled tab of a job no longer in the loop are deleted");
+assert.equal(mig.rewritten, 2);
+assert.ok(mig.requests.findIndex((r) => "deleteTab" in r) > mig.requests.findIndex((r) => "insertText" in r), "rewrites first, deletes last");
+// A document with only the Overview keeps that tab, emptied.
+const only = migrationRequests([{ tabId: "t.0", title: OVERVIEW, text: overviewText, end: 400 }], new Map());
+assert.equal(only.deleted, 0);
+assert.ok(only.requests.length === 1 && "deleteContentRange" in only.requests[0]);
+assert.equal(migrationRequests([{ tabId: "t.4", title: "Delta · DA", text: emptyTab(kasif), end: 90 }], new Map([["t.4", "Delta · DA"]])).requests.length, 0, "already moved: nothing to do");
 
 console.log("resume-loop selftest: ok");

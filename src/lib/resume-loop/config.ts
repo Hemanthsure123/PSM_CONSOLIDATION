@@ -4,7 +4,7 @@
  * tasks in "Profile Shortlisting - New" dated on or after RESUME_LOOP_FROM.
  *
  * Opening the loop: each candidate gets ONE Google Doc (team account, anyone with the link can view)
- * with one tab per job they were not shortlisted for, pre-filled with a checked résumé review; Kasif
+ * with one tab per job they were not shortlisted for, holding only "Company · Role · CTC"; Kasif
  * writes the improvement points and marks the row Done. Closing the loop: Kasif collects up to five
  * updated résumés per candidate and marks each Verified. Two sheets: Kasif's working sheet and the
  * tracker (KPIs) — both kept by the server; no database table is needed (state lives in the sheets,
@@ -40,7 +40,8 @@ export const SHEET_READ_WAIT_H = 24;
 /** Hours Kasif has for one analysis (turnaround target on the tracker). */
 export const SLA_H = 48;
 /** Per pass: new document tabs, documents read for the "done properly" check, updated-résumé checks. */
-export const MAX_TABS_PER_PASS = 20;
+export const MAX_TABS_PER_PASS = 60;
+export const MAX_MIGRATIONS_PER_PASS = 60;
 export const MAX_DOC_READS_PER_PASS = 40;
 export const MAX_RESUME_CHECKS_PER_PASS = 8;
 export const UPDATED_SLOTS = 5;

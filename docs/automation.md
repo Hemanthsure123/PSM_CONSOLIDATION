@@ -305,11 +305,11 @@ Hidden: UID, Doc ID, Tab map, State (JSON: the rejections, résumé checks, when
 
 **Documents** (team account; the Docs API is off in the service account's project): one Google Doc per
 candidate in `RESUME_LOOP_DOCS_FOLDER_ID`, anyone with the link can view, found again by Drive appProperties
-`rlUid`. Tab "Overview" + one tab per job, pre-filled with what the company looked for and a checked résumé review
-(feedback-docs review engine), then "Improvement points for companies like X" (Kasif writes them) and a fixed
-checklist. The wording is always "your profile was not shortlisted": never who screened.
+`rlUid`. One tab per job, holding only its "Company · Role · CTC" line; Kasif writes the improvement points
+below it (no overview tab, nothing pre-filled). Documents made with the first layout (Overview + a pre-filled
+résumé review) are moved to this one once (`state.layout = 2`), keeping any points already written.
 
-**Done properly** = the tab's improvement section has at least 3 real points (4+ words each) or 25 words. Only
+**Done properly** = below the tab's first line there are at least 3 real points (4+ words each) or 25 words. Only
 documents whose Drive modifiedTime changed are re-read. **Updated résumés**: each link is checked once (opens? text
 PDF? GitHub / live links open?) and the result is a note on the cell; ATS friendly / Verifiable links are
 suggested when empty. **Loop status**: analysis pending → share the document → waiting for updated résumé →
