@@ -26,6 +26,8 @@ export interface Roster {
 export interface PersonMatch extends PersonRef {
   score: number;
   matched: string[];
+  /** every matched word is spelt exactly as in the name (a one-word match must be exact to name anyone, 2026-12-27) */
+  exact?: boolean;
 }
 
 export interface Resolution {
@@ -110,6 +112,9 @@ export function companyKey(name: string): string {
     .trim();
 }
 
+/** Initials written apart or together are one name: "a p moller" (A.P. Moller) = "ap moller" (AP Moller, 2026-12-25). */
+const joinedInitials = (key: string) => key.replace(/\b[a-z](?: [a-z]\b)+/g, (m) => m.replace(/ /g, ""));
+
 /** Company key without "ai" / "io" words (Neurofin AI Technologies → "neurofin"). */
 const keyNoAi = (name: string) => companyKey(name).replace(/\b(ai|io)\b/g, " ").replace(/\s+/g, " ").trim();
 
@@ -184,9 +189,11 @@ export function buildIndex(roster: Roster): RosterIndex {
 
 /** People mentioned in free text. */
 export function findPeople(index: RosterIndex, text: string): { people: PersonMatch[]; ambiguous: PersonMatch[] } {
-  const q = tokens(text).filter((t) => !STOP.has(t) && !/^\d+$/.test(t));
+  // a plural of a stop word is a stop word too: "rates" scored 0.93 against a pool first name like "Ratesh" and named that
+  // person in "high selection rates" (2026-12-27 review)
+  const q = tokens(text).filter((t) => !STOP.has(t) && !(t.endsWith("s") && STOP.has(t.slice(0, -1))) && !(t.endsWith("es") && STOP.has(t.slice(0, -2))) && !/^\d+$/.test(t));
   if (!q.length) return { people: [], ambiguous: [] };
-  const scores = new Map<number, { hits: Set<string>; sim: number }>();
+  const scores = new Map<number, { hits: Set<string>; sim: number; exact: number }>();
   for (const qt of q) {
     // exact token hits via the index; fuzzy hits only for longer tokens (scan is fine at pool size)
     const exact = index.byToken.get(qt) ?? [];
@@ -199,10 +206,11 @@ export function findPeople(index: RosterIndex, text: string): { people: PersonMa
     for (const i of cand) {
       const best = Math.max(...index.nameTokens[i].map((nt) => tokenSim(qt, nt)));
       if (best < 0.92) continue;
-      const s = scores.get(i) ?? { hits: new Set<string>(), sim: 0 };
+      const s = scores.get(i) ?? { hits: new Set<string>(), sim: 0, exact: 0 };
       if (!s.hits.has(qt)) {
         s.hits.add(qt);
         s.sim += best;
+        if (best >= 0.999) s.exact++;
       }
       scores.set(i, s);
     }
@@ -212,7 +220,7 @@ export function findPeople(index: RosterIndex, text: string): { people: PersonMa
     const toks = index.nameTokens[i];
     const hits = s.hits.size;
     if (hits >= 1) {
-      matches.push({ ...index.people[i], score: s.sim / Math.max(toks.length, 1) + hits, matched: Array.from(s.hits) });
+      matches.push({ ...index.people[i], score: s.sim / Math.max(toks.length, 1) + hits, matched: Array.from(s.hits), exact: s.exact === hits });
     }
   }
   if (!matches.length) return { people: [], ambiguous: [] };
@@ -237,22 +245,39 @@ export function findPeople(index: RosterIndex, text: string): { people: PersonMa
     }
     return { people, ambiguous };
   }
-  // only single-token hits: unique → resolved; shared → ambiguous
-  if (tied.length === 1) return { people: [top], ambiguous: [] };
+  // only single-token hits: one word names a person only when it is spelt exactly as in a name; a near word never does on its
+  // own ("rates" ~ a first name like "Ratesh" took over "which candidates have high selection rates"), while a two-word name with one typo
+  // still resolves above (2026-12-27 review)
+  const single = tied.filter((m) => m.exact);
+  // a long name one letter off ("zorvikander" for a pool "Zorvikandar") still names that one person when the question is about
+  // a person's outcome ("i guess zorvikander is not hired"): only one near match, 7+ letters, very close (2026-12-26 review, r30)
+  if (!single.length && tied.length === 1 && tied[0].matched[0].length >= 7 && /\b(?:hired|placed|selected|rejected|offers?|status|profiles?|sent|interviews?|cleared)\b/i.test(text)) {
+    const qt = tied[0].matched[0];
+    if (Math.max(...tokens(tied[0].name).map((nt) => tokenSim(qt, nt))) >= 0.95) return { people: tied, ambiguous: [] };
+  }
+  if (!single.length) return { people: [], ambiguous: [] };
+  // unique → resolved; shared → ambiguous
+  if (single.length === 1) return { people: single, ambiguous: [] };
   // …unless the words cover ONE person's whole name ("Sunil T" when the others are "Sunil Kumar …")
-  const whole = tied.filter((m) => tokens(m.name).length === m.matched.length);
+  const whole = single.filter((m) => tokens(m.name).length === m.matched.length);
   if (whole.length === 1) return { people: whole, ambiguous: [] };
-  return { people: [], ambiguous: tied.slice(0, 6) };
+  return { people: [], ambiguous: single.slice(0, 6) };
 }
 
 /** Companies mentioned in free text (whole n-gram match on normalised keys, fuzzy for long single words). */
 export function findCompanies(index: RosterIndex, text: string): string[] {
   const norm = ` ${companyKey(text)} `;
+  const joined = ` ${joinedInitials(companyKey(text))} `;
   const qt = tokens(text);
+  // "blend 360" is Blend360, "mo engage" is MoEngage, "deccanai" is Deccan AI: the same letters with the spaces moved (2026-12-26)
+  const words = companyKey(text).split(" ").filter(Boolean);
+  const squashed = new Set<string>(words);
+  for (let i = 0; i < words.length; i++) for (let n = 2; n <= 3 && i + n <= words.length; n++) squashed.add(words.slice(i, i + n).join(""));
   const found: Array<{ name: string; len: number }> = [];
   for (const c of index.companies) {
     const keys = [c.key, c.keyNoAi].filter((k) => k && k.length >= 3);
-    let hit = keys.some((k) => norm.includes(` ${k} `));
+    let hit = keys.some((k) => norm.includes(` ${k} `) || joined.includes(` ${joinedInitials(k)} `));
+    if (!hit) hit = keys.some((k) => k.replace(/ /g, "").length >= 5 && !STOP.has(k.replace(/ /g, "")) && squashed.has(k.replace(/ /g, "")));
     // typos of one-word companies ("Claix" → Calix); 5+ letters, not a common word
     if (!hit && !c.key.includes(" ") && c.key.length >= 5) hit = qt.some((t) => t.length >= 5 && !STOP.has(t) && jaroWinkler(t, c.key) >= 0.94);
     if (hit && !STOP.has(c.key)) found.push({ name: c.name, len: c.key.length });
@@ -283,7 +308,7 @@ export function resolvePersonName(index: RosterIndex, name: string): { match?: P
 export function resolveCompanyName(index: RosterIndex, name: string): string | undefined {
   const key = companyKey(name);
   if (!key) return undefined;
-  const exact = index.companies.find((c) => c.key === key || c.keyNoAi === keyNoAi(name));
+  const exact = index.companies.find((c) => c.key === key || c.keyNoAi === keyNoAi(name) || joinedInitials(c.key) === joinedInitials(key));
   if (exact) return exact.name;
   const found = findCompanies(index, name)[0];
   if (found) return found;

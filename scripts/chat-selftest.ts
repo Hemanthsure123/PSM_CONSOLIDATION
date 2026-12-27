@@ -258,6 +258,19 @@ ok("a whole short name beats other people sharing its first word", () => {
   assert.equal(resolve(ix, "tell me about Sunil Varma").people[0]?.uid, "s3");
 });
 
+ok("a plural data word or one fuzzy word never names a person (2026-12-27)", () => {
+  const ix = buildIndex({ people: [{ uid: "z1", name: "Ratesh Quillon" }, { uid: "z2", name: "Zorvik Talmane" }], companies: [] });
+  // "rates" is the plural of a data word, not a name close to "Ratesh"
+  for (const q of ["Which candidates have five or more profiles sent and high selection rates?", "candidates with at least 5 profiles sent and the best selection rates"]) {
+    const r = resolve(ix, q);
+    assert.equal(r.people.length + r.ambiguousPeople.length, 0, q);
+  }
+  // one word names a person only when it is exact; two words with one typo still do
+  assert.equal(resolve(ix, "how is Zorvk doing").people.length, 0);
+  assert.equal(resolve(ix, "how is Zorvik doing").people[0]?.uid, "z2");
+  assert.equal(resolve(ix, "status of Zorvik Talmne").people[0]?.uid, "z2");
+});
+
 /* ---------------- router ---------------- */
 ok("fast path: one person lookup, greetings; counting goes to the planner", () => {
   const p = fastPath("tell me about Asha Rao", resolve(index, "tell me about Asha Rao"));
@@ -427,8 +440,11 @@ ok("search keywords and names can't reach SQL as SQL", () => {
 
 ok("an entity brings the entities it reads, first, and a costly one is not materialized", () => {
   const w = withClause(["skill_match"]);
-  assert.ok(w.indexOf("shares as (") > 0 && w.indexOf("requirements as (") > 0);
-  assert.ok(w.indexOf("skill_match as not materialized (") > w.indexOf("requirements as ("));
+  // skill_match reads shares (and each share's own job through fact_requirement), no longer every requirement of the company
+  assert.ok(w.indexOf("shares as (") > 0 && w.indexOf("fact_requirement as (") >= 0);
+  assert.ok(w.indexOf("skill_match as not materialized (") > w.indexOf("shares as ("));
+  const r = withClause(["requirements"]);
+  assert.ok(r.indexOf("requirements as (") > 0);
 });
 
 ok("must-have skill spellings", () => {
@@ -669,10 +685,19 @@ ok("company overview: 'hired' is the selected column, and a wrong first sentence
   const b = blk({ tool: "company", title: "Acme: overall (all profiles we sent)", columns: ["profiles_sent", "people", "selected", "rejected", "still_active"], rows: [{ profiles_sent: 33, people: 28, selected: 2, rejected: 20, still_active: 0 }], total: 1 });
   assert.equal(verifyAnswer("We have hired 2 people at Acme out of 33 profiles sent [E1].", [b]).ok, true);
   assert.equal(verifyAnswer("20 were hired out of 33 profiles [E1].", [b]).ok, false);
-  assert.equal(overviewLead([b]), "We sent 33 profiles to Acme: 2 hired, 20 rejected [E1].");
+  assert.equal(overviewLead([b]), "We sent 33 profiles to Acme, 28 different people (some went for more than one role): 2 hired, 20 rejected [E1].");
   const g = new AnswerGate([b], "How is Acme going?", true, overviewLead([b]));
   const shown = g.push("Acme hired 20 people [E1].\n\nIt rejected 20 [E1].\n") + g.end();
-  assert.match(shown, /^We sent 33 profiles to Acme: 2 hired, 20 rejected \[E1\]\./);
+  assert.match(shown, /^We sent 33 profiles to Acme, 28 different people \(some went for more than one role\): 2 hired, 20 rejected \[E1\]\./);
+});
+ok("company overview: in the company's rounds apart from no reply yet, and the people in rounds by name (2026-12-27)", () => {
+  const o = blk({ tool: "company", title: "Acme: Academy assessed profiles we sent (company sheets)", columns: ["profiles_sent", "people", "selected", "rejected", "still_active", "in_company_rounds", "sent_no_reply_yet"], rows: [{ profiles_sent: 18, people: 18, selected: 0, rejected: 11, still_active: 7, in_company_rounds: 3, sent_no_reply_yet: 4 }], total: 1 });
+  assert.equal(overviewLead([o]), "We sent 18 profiles to Acme: none hired, 11 rejected, 3 in the company's rounds now, 4 sent with no reply yet [E1].");
+  const next = blk({ id: "E2", tool: "company", title: "Acme: interviews coming up or waiting for a result", columns: ["name", "uid", "round", "result", "interview_on", "interview_time", "prep"], rows: [{ name: "Zorvik Talmane", uid: "u1", round: "Technical round 2", result: "to_be_scheduled", interview_on: null, interview_time: null, prep: null }, { name: "Quillon Ashbury", uid: "u2", round: "Technical round 1", result: "result_awaited", interview_on: null, interview_time: null, prep: null }], total: 2 });
+  const miss = missingFacts("We sent 18 profiles to Acme [E1]. 3 are in the company's rounds [E1].", keyFacts("how is the Acme process going for our people?", [o, next]));
+  assert.match(miss, /\*\*In the company's rounds now:\*\* Zorvik Talmane \(Technical round 2, date not fixed yet\); Quillon Ashbury \(Technical round 1, waiting for the result\) \[E2\]\./);
+  assert.doesNotMatch(missingFacts("Zorvik Talmane and Quillon Ashbury are in the rounds [E2]. We sent 18 profiles [E1].", keyFacts("how is the Acme process going for our people?", [o, next])), /In the company's rounds now/);
+  assert.equal(verifyAnswer(overviewLead([o]), [o]).ok, true);
 });
 
 ok("a rate comes with its two numbers, and different people get their own total", () => {
@@ -974,7 +999,9 @@ ok("interview questions: later in the week, typos, and the whole pipeline", () =
   assert.equal(interviewAsk("can you please cross check again, may be expected or in progress interviews, that might happen next week", "2026-12-13")?.focus, "pipeline");
   assert.equal(interviewAsk("Are there any other interviews scheduled for later in the week?", "2026-12-14")?.from, "2026-12-15");
   const titles = compileTool(interviewQueries("pipeline", { from: "2026-12-21", to: "2026-12-27" })).map((q) => q.title);
-  assert.deepEqual(titles.slice(1), ["Interviews due, date not fixed yet", "Interviews held, waiting for the company's result", "People in a company's rounds now, by company", "People in a company's rounds now"]);
+  // 2026-12-26: the period's dated rounds first, then the rounds open now and the sheet rows that only look like live interviews
+  assert.ok(titles[0].startsWith("Company interview rounds dated from"));
+  assert.deepEqual(titles.slice(1), ["Company interview rounds open now (lined up, due or waiting for a result)", "Company interview rounds open now, one by one (with the prep and the sheet's last update)", "Rounds the company has put on hold (paused), by company", "Profiles the company sheet still shows at a round (not all are live interviews), in all, with how many had no update for 30 days or more", "Profiles the company sheet still shows at a round (not all are live interviews), by company"]);
   assert.ok(compileTool(interviewQueries("schedule", { from: "2099-01-01", to: "2099-01-07" })).some((q) => q.title.startsWith("Interviews due")));
 });
 ok("a company we never sent anyone to says so", () => {
@@ -1042,7 +1069,7 @@ ok("'sent' is every profile we sent, and a company answer says how many", () => 
   const c = compileQuery({ entity: "shares", measures: [{ fn: "count", as: "total_shared" }], filters: [{ field: "status", op: "in", values: ["selected", "rejected"] }] });
   assert.deepEqual(c.columns, ["profiles_with_the_statuses_counted_here"]);
   const b = blk({ tool: "company", title: "Acme: overall (all profiles we sent)", columns: ["profiles_sent", "people", "selected", "rejected", "still_active"], rows: [{ profiles_sent: 33, people: 28, selected: 2, rejected: 20, still_active: 0 }], total: 1 });
-  assert.match(missingFacts("All roles are closed [E1].", keyFacts("How is Acme going?", [b])), /We sent 33 profiles to Acme: 2 hired, 20 rejected/);
+  assert.match(missingFacts("All roles are closed [E1].", keyFacts("How is Acme going?", [b])), /We sent 33 profiles to Acme, 28 different people \(some went for more than one role\): 2 hired, 20 rejected/);
 });
 
 ok("a percentage must come from the data, not from any pair of numbers", () => {
@@ -1147,6 +1174,26 @@ ok("resume links: written by code, safe, never checked as numbers", () => {
   assert.doesNotMatch(blockForPrompt(b), /amazonaws/);
   assert.ok(safeLink(url));
   for (const bad of ["http://evil.example/x.pdf", "https://evil.example/x.pdf", "javascript:alert(1)"]) assert.equal(safeLink(bad), false, bad);
+});
+ok("resume links say only what is recorded; one person's hiring-company file comes first, files counted (2026-12-27)", () => {
+  const u = (n: number) => `https://nw-forms-backend-media-static.s3.ap-south-1.amazonaws.com/2026/12/0${n}/zt-${n}.pdf`;
+  // no via and no company column: no made-up "applied", no "company not recorded", just the link and the date
+  const bare = blk({ title: "Resume links", columns: ["name", "uid", "on_date", "resume_url"], rows: [{ name: "Zorvik Talmane", uid: "z1", on_date: "2026-12-02", resume_url: u(1) }], total: 1 });
+  assert.equal(missingFacts("", keyFacts("resume of Zorvik Talmane", [bare])), `* 2 Dec 2026: [Open resume](${u(1)}) [E1]`);
+  // seven files: the newest five are applications, the file sent to the company that hired them is older
+  const rows = [
+    ...[9, 8, 7, 6, 5].map((d) => ({ name: "Zorvik Talmane", uid: "z1", company: `Co${d}`, role: "SDE", via: "applied", on_date: `2026-12-0${d}`, resume_url: u(d) })),
+    { name: "Zorvik Talmane", uid: "z1", company: "Brellis", role: "SDE", via: "sent_by_us", on_date: "2026-11-02", resume_url: u(2) },
+    { name: "Zorvik Talmane", uid: "z1", company: "Quillon", role: "SDE", via: "sent_by_us", on_date: "2026-11-20", resume_url: u(3) },
+  ];
+  const files = blk({ title: "Resume links", columns: ["name", "uid", "company", "role", "via", "on_date", "resume_url"], rows, total: rows.length });
+  const count = blk({ id: "E2", title: "Resume files on record", columns: ["resume_files", "uses", "files_sent_by_us", "latest_on", "hired_at"], rows: [{ resume_files: 7, uses: 7, files_sent_by_us: 2, latest_on: "2026-12-09", hired_at: "Brellis" }], total: 1 });
+  const lines = missingFacts("", keyFacts("resume of Zorvik Talmane", [files, count])).split("\n");
+  assert.match(lines[0], /^\* Brellis \(SDE\); sent by us 2 Nov 2026: \[Open resume\]/, "the hiring company's file first");
+  assert.match(lines[1], /^\* Quillon \(SDE\); sent by us 20 Nov 2026: /, "then the latest file we sent");
+  assert.match(lines[2], /^\* Co9 \(SDE\); applied 9 Dec 2026: /);
+  assert.equal(lines.length, 6);
+  assert.equal(lines[5], "The rest are in the table below (7 different files on record).");
 });
 
 ok("a count of people is never called profiles", () => {

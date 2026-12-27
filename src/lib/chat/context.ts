@@ -38,7 +38,19 @@ export interface DataContext {
   sources: Record<SourceName, string | null>;
 }
 
-export type SourceName = "pool sheet" | "company sheets" | "interview schedule" | "HubSpot" | "CRP sheet" | "our shortlisting reviews" | "internal assessment marks" | "mentor activity" | "resumes";
+export type SourceName =
+  | "pool sheet"
+  | "company sheets"
+  | "interview schedule"
+  | "HubSpot"
+  | "CRP sheet"
+  | "our shortlisting reviews"
+  | "internal assessment marks"
+  | "mentor activity"
+  | "resumes"
+  | "Academy and Edge records"
+  | "company sheet counts"
+  | "our screening tool";
 
 /** Where each entity's data comes from. */
 const SOURCES_OF: Record<EntityName, SourceName[]> = {
@@ -47,6 +59,7 @@ const SOURCES_OF: Record<EntityName, SourceName[]> = {
   interviews: ["interview schedule", "company sheets"],
   job_matches: ["CRP sheet"],
   applications: ["HubSpot"],
+  job_applications: ["HubSpot"],
   reviews: ["our shortlisting reviews"],
   scores: ["internal assessment marks"],
   requirements: ["CRP sheet"],
@@ -56,10 +69,15 @@ const SOURCES_OF: Record<EntityName, SourceName[]> = {
   documents: ["resumes"],
   resumes: ["company sheets"],
   skill_match: ["resumes", "company sheets"],
+  all_candidates: ["Academy and Edge records", "pool sheet"],
+  product_funnel: ["company sheet counts"],
+  product_rounds: ["company sheet counts"],
+  screening: ["our screening tool"],
+  screening_runs: ["our screening tool"],
 };
 
 /** Sources our syncs should refresh by themselves: older than this many minutes = out of date, and the answer says so. */
-const STALE_AFTER_MIN: Partial<Record<SourceName, number>> = { "pool sheet": 180, "company sheets": 180, "interview schedule": 30, HubSpot: 24 * 60, "CRP sheet": 180, resumes: 24 * 60 };
+const STALE_AFTER_MIN: Partial<Record<SourceName, number>> = { "pool sheet": 180, "company sheets": 180, "interview schedule": 30, HubSpot: 24 * 60, "CRP sheet": 180, resumes: 24 * 60, "company sheet counts": 26 * 60 };
 
 export interface SourceAge {
   source: SourceName;
@@ -94,7 +112,10 @@ const SOURCES_SQL = `json_build_object(
   'our shortlisting reviews', (select max(updated_at) from app.application_reviews),
   'internal assessment marks', (select max(updated_at) from placement.assessment_scores),
   'mentor activity', (select max(at) from app.pool_events),
-  'resumes', (select greatest((select max(updated_at) from chat.documents), (select max(at) from app.sync_marks where name = 'chat:docs:done'))))`;
+  'resumes', (select greatest((select max(updated_at) from chat.documents), (select max(at) from app.sync_marks where name = 'chat:docs:done'))),
+  'Academy and Edge records', (select greatest((select max(updated_at) from placement.academy_records), (select max(updated_at) from placement.edge2_records), (select max(updated_at) from placement.edge1_records))),
+  'company sheet counts', (select max(computed_at) from app.drive_funnels),
+  'our screening tool', (select max(finished_at) from automation.screening_runs))`;
 
 const FACT_SHARES_SQL = `(select coalesce(json_agg(json_build_array(s.id, s.uid, s.sheet_id, coalesce(s.tab, ''), s.company, coalesce(s.role, ''), s.status,
     case when jsonb_typeof(s.rounds) = 'array' then s.rounds else '[]'::jsonb end, extract(epoch from s.changed_at)::bigint,

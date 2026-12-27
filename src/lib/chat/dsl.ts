@@ -300,7 +300,7 @@ function checkLabels(entity: EntityName, spec: QuerySpec, measures: Measure[], e
     if (prior) throw new DslError(`measures "${prior}" and "${e.alias}" compute the same thing (${e.expr}); to count a subset next to the total, give that measure "where" (e.g. {"fn":"count","as":"${e.alias}","where":[{"field":"status","op":"eq","value":"selected"}]}) or use fn "pct"`);
     seen.set(e.expr, e.alias);
   });
-  // "78 of Rakesh's people got hired" from a count labelled rakesh_hired that filters only the mentor (2026-12-15)
+  // "78 of Orrin's people got hired" from a count labelled orrin_hired that filters only the mentor (2026-12-15)
   const OUTCOME_WORDS = /(?:^|_)(hired|selected|placed|placements?|offers?|rejected|rejections?|joined|cleared|shortlisted)(?:_|$)/;
   const OUTCOME_FIELDS = /^(status|share_status|stage_group|stage|result|final_status|drop_stage|outcome|decision|sent|passed|cleared)$/;
   const about = (fs: Filter[] = []): boolean => fs.some((f) => f && (OUTCOME_FIELDS.test(String(f.field)) || ((f.op === "in_entity" || f.op === "not_in_entity") && about(f.sub_filters))));
@@ -341,6 +341,7 @@ const LIST_DEFAULTS: Record<EntityName, string[]> = {
   interviews: ["name", "uid", "company", "role", "round", "interview_on", "interview_time", "result", "prep"],
   job_matches: ["name", "uid", "company", "role", "match_pct", "matched_skills", "missing_skills", "mentor"],
   applications: ["name", "uid", "company", "role", "stage", "applied_on", "ctc_min"],
+  job_applications: ["company", "role", "applicant_type", "name", "stage", "applied_on", "ctc_min"],
   reviews: ["name", "uid", "company", "role", "sent", "primary_reason", "reviewed_on"],
   scores: ["name", "uid", "assessment", "score", "max_score", "pct", "taken_on", "result"],
   resumes: ["name", "uid", "company", "role", "via", "on_date", "resume_url"],
@@ -350,6 +351,11 @@ const LIST_DEFAULTS: Record<EntityName, string[]> = {
   feedback: ["name", "uid", "company", "role", "result", "reason"],
   documents: ["name", "uid", "doc_type", "section", "text"],
   skill_match: ["name", "uid", "company", "status", "drop_stage", "skill", "in_resume"],
+  all_candidates: ["name", "product", "also_in", "internal_stage", "internal_score", "yog", "college"],
+  product_funnel: ["company", "role", "kind", "product", "profiles", "hired", "rejected", "dropped", "in_process"],
+  product_rounds: ["company", "role", "product", "round", "reached", "cleared", "rejected", "pending"],
+  screening: ["name", "uid", "company", "role", "fit_score", "meets_must_haves", "shortlisted_by_tool", "must_haves_missing", "screened_on"],
+  screening_runs: ["company", "role", "screened_on", "applicant_tab", "applicants_checked", "met_every_must_have", "passed_every_check", "shortlisted", "shortlist_cap", "pool_people_shortlisted", "latest_for_its_tab"],
 };
 
 /**

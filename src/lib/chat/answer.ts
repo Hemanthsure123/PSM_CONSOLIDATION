@@ -6,6 +6,7 @@ import { evidenceForPrompt, overviewOf, type EvidenceBlock } from "./evidence";
 import { asksWhyRejected } from "./gate";
 import { UNDATED } from "./tools";
 import { keyOrder, type ChatKeys } from "./stats";
+import { captureOn, captureWriter, hashKey, replayOn, replayText } from "./replay";
 import type { Intent } from "./planner";
 
 /**
@@ -58,6 +59,7 @@ INTERVIEWS ARE COMPANY INTERVIEWS
 - Interview results in a period: also say how many are still waiting for a result, so nobody reads a low number as a bad result.
 - "Result not recorded" = the interview was held long ago and nobody wrote the result down: say exactly that. It is not "waiting for a result".
 - Interview dates are known only for interviews in our schedule; never guess a date.
+- A guess in the question ("i guess X is not hired") that the data contradicts: start with "Actually," and the fact, never "Yes" or "you're right". A hire with no day recorded is "hired in <hired month>", never a day.
 
 NUMBERS MUST BE RIGHT
 - Put the citation right after each sentence or bullet that states a fact: "23 people were hired [E1]." Cite only block ids that exist.
@@ -100,6 +102,7 @@ PEOPLE
   table under your answer, so name nobody one by one. Give the total, how it splits (the block's COUNTS line: by company, by round, by result), what needs attention,
   and say "The full list is in the table below." (Document search results are the exception: see below.)
 - About one person: start with where they stand now with companies (name each company still active), then only what was asked.
+  Asked for an update or the latest: also say the most recent change and its date (the first row of their companies list).
 - Use names or "they": never write he, she, his or her about a person.
 - Resume search results are the closest matches, not a full list. ALWAYS name the best ones, up to 8, whatever the length of the list: only people whose snippet
   really shows what was asked, one bullet each with what they did; leave the others out without mentioning them. Say "the closest matches", never "I found 20 people":
@@ -120,6 +123,8 @@ PEOPLE FIRST (the reader is often a manager)
 RESUME LINKS
 - A block with a resume link column: write ONE or TWO sentences only: whose resumes, how many different people and resume files, for which company or
   period, and when the latest is from. Never write a web address, never list the people: the list with "Open resume" links is added below your text.
+  Count FILES, not rows: one file used for several applications is one file; a "resume_files" column, when there, is the number of different files
+  (2026-12-27: 34 rows were said as "34 résumés" for 31 files).
 - Nothing in the period asked: say so, then say when the latest one is from (from the block of latest links).
 
 The screen shows the chart or the full table itself when it helps, so never write a table and do not repeat long lists of numbers: say what they mean.
@@ -197,8 +202,28 @@ export function needsDeepAnswer(input: Pick<AnswerInput, "intent" | "blocks">): 
   return input.intent === "analysis" || input.blocks.some((b) => b.tool === "search" || b.tool === "placement" || b.tool === "summary" || b.tool === "overview") || input.blocks.filter((b) => b.tool === "company" || b.tool === "person").length > 3;
 }
 
+/** The writer prompt's key for the measurement hooks (replay.ts): the prompt without today's date, earlier answers or a correction. */
+export const writerKey = (input: AnswerInput): string => hashKey(answerPrompt({ ...input, history: [], correction: undefined, todayIst: "" }));
+
 export async function* streamAnswer(input: AnswerInput, preferKeys: ChatKeys, signal?: AbortSignal): AsyncGenerator<GeminiStreamEvent> {
   const deep = needsDeepAnswer(input);
+  if (captureOn() || replayOn()) {
+    // measurement only (scripts/eval-chat.ts): log the prompt, or answer with a text written elsewhere from this same prompt
+    const key = writerKey(input);
+    if (captureOn()) captureWriter({ key, question: input.question, deep, correction: !!input.correction, system: ANSWER_SYSTEM, prompt: answerPrompt(input) });
+    if (replayOn()) {
+      const text = replayText(key);
+      if (!text) {
+        console.warn(`[replay] miss ${key}: ${input.question.slice(0, 90)}`);
+        throw new Error(`the replay writer is unavailable: no text for ${key}`);
+      }
+      // a correction gets the same text back: the last-try gate then keeps only its sentences that pass
+      if (input.correction) console.warn(`[replay] lead check stopped ${key}: ${input.correction.problems.join(" · ").slice(0, 300)}`);
+      yield { type: "done", model: "replay:writer", key: "replay", paid: false };
+      yield { type: "text", text };
+      return;
+    }
+  }
   let started = false;
   try {
     if (geminiOff()) throw new Error("Gemini is switched off for a test");

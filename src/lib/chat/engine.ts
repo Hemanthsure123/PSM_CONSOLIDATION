@@ -6,29 +6,32 @@ import { embedQueryText, geminiEmbed } from "@/lib/gemini-keys";
 import { freshenSchedule, getDataContext, sourcesOf, versionOf, type DataContext, type SourceAge } from "./context";
 import { chartFor } from "./chart";
 import { wholeList } from "./answer";
-import { AnswerGate } from "./gate";
+import { AnswerGate, withoutHeadCopies } from "./gate";
 import { compileQuery, DslError, type Filter, type QuerySpec } from "./dsl";
 import { guardSql } from "./sql-guard";
 import { runBatch, runEach, type BatchItem, type BatchResult } from "./executor";
 import { normalize, resolve, resolveCompanyName, resolvePersonName, type PersonRef, type Resolution } from "./resolver";
 import { plan as runPlanner, plannerSystem, type Intent, type Plan, type PlanCall } from "./planner";
 import { CHITCHAT_REPLY, DOCUMENT_WORDS, fastPath } from "./router";
-import { COMPANY_FOCUS, companyQueries, INTERVIEW_FOCUS, interviewQueries, overviewQueries, summaryQueries, undatedQuery, type InterviewFocus, PERSON_FOCUS, personQueries, placementQueries, type CompanyFocus, type PersonFocus, type ToolQuery } from "./tools";
+import { COMPANY_FOCUS, compileAny, companyQueries, INTERVIEW_FOCUS, interviewQueries, overviewQueries, summaryQueries, undatedQuery, type InterviewFocus, PERSON_FOCUS, personQueries, placementQueries, type AnyToolQuery, type CompanyFocus, type PersonFocus } from "./tools";
 import { searchSql, WORDS_COLUMN } from "./search";
 import { keyFacts, missingFacts, topLine } from "./key-facts";
-import { blankGroupLast, columnsOf, countsOf, cutByLimit, publicBlock, totalsOf, type EvidenceBlock, type PublicEvidence, isGroups, safeLead } from "./evidence";
+import { blankGroupLast, columnsOf, countsOf, cutByLimit, peopleIn, publicBlock, totalsOf, type EvidenceBlock, type PublicEvidence, isGroups, safeLead } from "./evidence";
 import { ANSWER_SYSTEM, streamAnswer } from "./answer";
-import { mentorPlan, overviewPlan, resumePlan, termPlan, vaguePlan } from "./intents";
+import { afterComplaint, COMPLAINT_OPTIONS, COMPLAINT_REPLY, complaintOf, complaintPart, lastRealQuestion, mentorPlan, overviewPlan, resumePlan, termPlan, vaguePlan } from "./intents";
 import { asAsked, bestForRole, inProcess, noProfileSent, withPeople, rolesNotOpenings, roundsAsked } from "./as-asked";
 import { isWeakBackup } from "./fallback";
 import { verifyAnswer, type Verification } from "./verify";
 import { cacheGet, cacheKey, cachePut, chatKeyPreference, planGet, planPut, recordTrace, type Trace } from "./stats";
 import { ENTITY_BY_NAME, type EntityName } from "./semantic-model";
-import { analyzeAsks, perEntity, type AskPart } from "./split";
+import { analyzeAsks, askKind, perEntity, type AskPart } from "./split";
 import { DIM_PREFIX, dimensionFacts, dimensionNote, withDimensions } from "./dimensions";
 import { composeAnswer } from "./compose";
 import { Explainer, plainCodes, withoutRepeats } from "./plain";
 import { mistralOnly } from "./fallback";
+import { asksCompanyNeed, asksMonthFunnel, informalWords, mergedFollowUp, monthsOf, rankingMode, recipeFacts, recipeHead, recipePlan, spanOf } from "./recipes";
+import { periodAsked } from "./periods";
+import { answerRules } from "./rules";
 
 /**
  * "Ask the pool" — the engine. Transport-agnostic: ask() yields ChatEvents that the CLI prints and
@@ -62,6 +65,8 @@ export interface ChatInput {
   noAnswerCache?: boolean;
   /** V1: answer this as asked, without splitting it into its asks (each part of a split question). */
   whole?: boolean;
+  /** The message complained about the last answer before asking this: say sorry first (2026-12-26). */
+  sorry?: boolean;
 }
 
 export interface PlanSummary {
@@ -72,6 +77,22 @@ export interface PlanSummary {
   warnings: string[];
   /** V1: the asks a question with several of them was split into, in the order they are answered. */
   parts?: string[];
+  /** The fixed plan (recipe) that answered it, if any (agent evals check the plan, 2026-12-25). */
+  recipe?: string;
+  /** V1: each part's recipe (null = no fixed plan), in the order of `parts` (2026-12-26: a split question showed none). */
+  recipes?: Array<string | null>;
+}
+
+/**
+ * The recipe of a question split into parts: the one recipe its parts used ("improve-chances" when the other part had no
+ * fixed plan), else each one in part order ("placements + why-selected"); nothing when no part used one (2026-12-26:
+ * the plan of a split question named no recipe, so nobody could tell which fixed plan answered it).
+ */
+export function partsRecipe(recipes: Array<string | null | undefined>): { recipe?: string; recipes?: Array<string | null> } {
+  const list = recipes.map((r) => r || null);
+  const used = Array.from(new Set(list.filter((r): r is string => !!r)));
+  if (!used.length) return {};
+  return { recipe: used.join(" + "), recipes: list };
 }
 
 export type ChatEvent =
@@ -120,7 +141,7 @@ const MANY_COMPANIES = /\b(?:those|these|the|them|which|what)\s+(?:\w+\s+)?compa
 const PRONOUN = /\b(he|she|they|him|her|them|his|hers|their|theirs|this (person|candidate|student|company)|that (person|candidate|student|company)|same (person|company)|it|its)\b/i;
 
 const NOT_IN_DATA_REPLY =
-  "That isn't recorded in the data I can read. I can answer from: the Academy assessed pool (people, tracks, mentors, eligibility, resumes, internal marks), the companies we sent them to, company interviews and results, HubSpot applications, our shortlisting reviews, company requirements and mentor activity. Academy people who are not assessed, GitHub code and interview recordings are not included.";
+  "That isn't recorded in the data I can read. I can answer from: the Academy assessed pool (people, tracks, mentors, eligibility, resumes, internal marks), the companies we sent them to, company interviews and results, HubSpot applications, our shortlisting reviews, company requirements and mentor activity; and which product anyone is from (Academy assessed, Academy non-assessed, Edge 2.0, Edge 1.0) with each product's profiles and rounds company by company. Academy learners with no Academy marks, GitHub code and interview recordings are not included.";
 
 function todayIst(): string {
   const d = new Date(Date.now() + 330 * 60_000);
@@ -128,8 +149,11 @@ function todayIst(): string {
 }
 
 /** Follow-ups ("what about their TR-2?") reuse the people / companies of the previous answer. */
+/** "how many we sent", "were the remaining people bad", "why only 1 profile": the subject of the answer before (2026-12-26) */
+// "cross check if those pool ppl were actually weak" after a company's not-sent answer: that company still (2026-12-27, v-r21)
+const ELLIPSIS = /\b(?:we (?:sent|send|shared|share)|remaining|the rest|rest of (?:them|the)|only (?:\d+|one) (?:profiles?|people|candidates?)|those (?:pool )?(?:people|ppl|folks|candidates|students|applicants|ones|profiles))\b/i;
 function withFollowUp(r: Resolution, question: string, state?: ChatState): Resolution {
-  if (!state || !PRONOUN.test(question)) return r;
+  if (!state || !(PRONOUN.test(question) || (ELLIPSIS.test(question) && question.split(/\s+/).length <= 14))) return r;
   const out = { ...r };
   if (!r.people.length && !r.ambiguousPeople.length && state.people.length === 1) {
     out.people = [{ ...state.people[0], score: 1, matched: ["(from the previous answer)"] }];
@@ -140,7 +164,7 @@ function withFollowUp(r: Resolution, question: string, state?: ChatState): Resol
 }
 
 /**
- * Mentor / team names ("Gaurav", "Rakesh") also appear as tokens of candidates' names. A match made ONLY on a
+ * Mentor / team names ("Orrin", "Tamsel") also appear as tokens of candidates' names. A match made ONLY on a
  * team member's name is the team member (filter mentor / actor), not a candidate.
  */
 function withoutTeamNames(r: Resolution, ctx: DataContext): Resolution {
@@ -240,6 +264,9 @@ async function embedSearches(p: Plan, early?: Promise<number[] | null>): Promise
  */
 function onlyInterviews(call: PlanCall, question: string): void {
   if (call.entity !== "interviews" || /\b(tests?|assessments?|assignments?|coding|oa)\b/i.test(question)) return;
+  // "which rounds do we clear least" is about every round: grouped by round, or asked about rounds / stages / steps, and the word
+  // interview not used, the online test and the assignment stay in (2026-12-26 review: the assignment, cleared least, was dropped)
+  if (!/\binterview/i.test(question) && (call.group_by?.some((g) => g === "round") || /\b(rounds?|stages?|steps?)\b/i.test(question))) return;
   const filters = (call.filters ?? []) as AnyFilter[];
   if (filters.some((f) => f?.field === "round_type" || f?.field === "round") || call.group_by?.some((g) => g === "round_type")) return;
   call.filters = [...filters, { field: "round_type", op: "eq", value: "interview" }] as PlanCall["filters"];
@@ -291,7 +318,7 @@ export function applicationCounts(call: PlanCall, question: string): void {
 }
 
 /** The period a planner's interview query asks for, when it lies in the past or is running ("interview_month eq 2026-11"). */
-function pastPeriod(filters: AnyFilter[]): { from: string; to?: string; rest: AnyFilter[] } | null {
+function pastPeriod(filters: AnyFilter[]): { from: string; to?: string; rest: AnyFilter[]; results?: string[] } | null {
   let from = "";
   let to = "";
   const dates = filters.filter((f) => f?.field === "interview_on" || f?.field === "interview_month");
@@ -310,7 +337,11 @@ function pastPeriod(filters: AnyFilter[]): { from: string; to?: string; rest: An
   const rest = filters.filter((f) => f && !dates.includes(f) && f.field !== "round_type" && f.field !== "result");
   // "upcoming" looks ahead: nothing can be missing from the past
   if (filters.some((f) => f?.field === "result" && [f.value, ...(f.values ?? [])].some((v) => v === "upcoming" || v === "to_be_scheduled"))) return null;
-  return { from, to: to || undefined, rest };
+  // the one result asked for ("cleared TR1 in December") is the result of the undated ones too (2026-12-26 review: every result
+  // was counted as maybe-December, 8 where 3 were TR1 clears)
+  const asked = filters.filter((f) => f?.field === "result" && (f.op === "eq" || f.op === "in"));
+  const results = asked.length === 1 ? [asked[0].value, ...(asked[0].values ?? [])].filter((v): v is string => typeof v === "string" && !!v) : undefined;
+  return { from, to: to || undefined, rest, ...(results?.length ? { results } : {}) };
 }
 
 /** Asked why interviews / TR1 go wrong: resume rejections and our own reasons for not sending a profile explain something else. */
@@ -351,9 +382,10 @@ function compilePlan(p: Plan, ctx: DataContext, opts: { question?: string; compa
     const sources = entities.map((e) => ENTITY_BY_NAME[e].source).filter(Boolean);
     out.items.push({ id: "", sql, countSql, overallSql, entities, tool, title, describe: sources.length ? `${describe} (${sources.join("; ")})` : describe, columns, additive, fromPlanner });
   };
-  const addTool = (tool: EvidenceBlock["tool"], queries: ToolQuery[], prefix = "") => {
+  const addTool = (tool: EvidenceBlock["tool"], queries: AnyToolQuery[], prefix = "") => {
     for (const q of queries) {
-      const c = compileQuery(q.spec);
+      // a DSL spec, or guarded SQL for what the DSL cannot say (the CRPs master's roles each job once, 2026-12-27)
+      const c = compileAny(q);
       add(tool, prefix + q.title, c.sql, c.entities, c.describe, c.columns, false, c.additive, c.countSql, c.overallSql);
       if (q.noChart) out.items[out.items.length - 1].noChart = true;
       if (q.optional) out.items[out.items.length - 1].optional = true;
@@ -380,7 +412,7 @@ function compilePlan(p: Plan, ctx: DataContext, opts: { question?: string; compa
         const c = compileQuery(call as QuerySpec, enumValues(ctx));
         add("query", call.title || c.describe, c.sql, c.entities, c.describe, c.columns, true, c.additive, c.countSql, c.overallSql);
         const span = call.entity === "interviews" ? pastPeriod((call.filters ?? []) as AnyFilter[]) : null;
-        if (span) addTool("query", [undatedQuery(span.from, span.to, span.rest as Filter[])]);
+        if (span) addTool("query", [undatedQuery(span.from, span.to, span.rest as Filter[], span.results)]);
       } else if (call.tool === "sql") {
         const g = guardSql(call.sql ?? "");
         if (!g.ok) throw new DslError(g.error ?? "SQL refused");
@@ -454,7 +486,7 @@ function compilePlan(p: Plan, ctx: DataContext, opts: { question?: string; compa
   // a count gets that company's funnel; a "why" gets the whole explanation. A list stays a list.
   const about = Array.from(new Set([...out.companies, ...(opts.companyContext ?? [])]));
   const wantsWhy = p.intent === "analysis";
-  if (about.length === 1 && (wantsWhy || p.intent === "aggregate") && !out.companyTool.length && !out.people.length && !out.clarify && !p.calls.some((c) => c.tool === "search" || /^(interviews|requirements|job_matches|skill_match|documents)$/.test(String(c.entity ?? "")))) {
+  if (about.length === 1 && !p.exact && (wantsWhy || p.intent === "aggregate") && !out.companyTool.length && !out.people.length && !out.clarify && !p.calls.some((c) => c.tool === "search" || /^(interviews|requirements|job_matches|skill_match|documents)$/.test(String(c.entity ?? "")))) {
     addTool("company", companyQueries(about[0], wantsWhy ? "why" : "funnel"));
     out.companyTool.push(about[0]);
   }
@@ -544,11 +576,65 @@ export async function* ask(input: ChatInput): AsyncGenerator<ChatEvent> {
 }
 
 /** V1: the asks of a question. Several different asks are answered one by one; "tell me about A and B" once per name. */
-async function asksOf(question: string): Promise<AskPart[] | null> {
+export async function asksOf(raw: string, history: Array<{ q: string }> = []): Promise<AskPart[] | null> {
+  // a complaint ("vague. not readable. try again") is one ask: the last real question, answered again
+  if (complaintOf(raw)) return null;
+  // "wrong data, blend 360 is wrong, go with only december data, and also …": only what is asked after the complaint
+  const cp = complaintPart(raw);
+  const after = cp?.rest ?? null;
+  const question = after ?? raw;
   const plan = analyzeAsks(question);
-  if (plan.mode === "split") return plan.parts;
   const ctx = await getDataContext();
-  return perEntity(question, resolve(ctx.index, question).companies);
+  // the companies the complaint doubts, with the month asked, get a check of their own first (2026-12-26: they were dropped)
+  const doubted = cp ? resolve(ctx.index, cp.complaint).companies : [];
+  const month = monthsOf(raw).length === 1 ? monthsOf(raw)[0] : null;
+  const trace: AskPart[] = doubted.length && month ? [{ text: `Why ${doubted.length === 1 ? `is ${doubted[0]}` : `are ${doubted.slice(0, -1).join(", ")} and ${doubted[doubted.length - 1]}`} in the ${month.label} data?`, dependsOnPrevious: false }] : [];
+  if (plan.mode === "split") {
+    // "125 applications to Lokal by 98 people, duplicates? also split by stage, i didn't get your point": the complaint
+    // piece is no ask of its own (alone, it would answer the question before this one again)
+    const asks = plan.parts.filter((p) => !complaintOf(p.text));
+    let parts = asks.length ? asks : plan.parts;
+    // "go with only december data" changes the question before; with none before, its month goes to the other asks (2026-12-26)
+    const at = lastRealQuestion(history);
+    const before = at >= 0 ? history[at].q : "";
+    const changed = parts.flatMap((p) => (askKind(p.text) !== "modify" ? [p] : before ? [{ ...p, text: mergedFollowUp(p.text, before) ?? p.text }] : []));
+    if (changed.length) parts = changed;
+    if (parts.length === 1) return trace.length || parts[0].text !== plan.parts[0]?.text ? [...trace, ...withMonth(question, parts)] : parts;
+    if (keepWhole(question, parts)) return after ? [...trace, { text: question, dependsOnPrevious: false }] : null;
+    return [...trace, ...withMonth(question, parts)];
+  }
+  const each = perEntity(question, resolve(ctx.index, question).companies);
+  if (each) return [...trace, ...each];
+  return after ? [...trace, { text: after, dependsOnPrevious: false }] : null;
+}
+
+/**
+ * One recipe answers the whole message (2026-12-26): "december how many companies, how many applied, how many we shared, stage
+ * wise adding up to 100%" is one month's funnel; "top 10 whose company selection rate is high, whose our screening rate is
+ * high, and mix of both, with their resumes" is one ranking. Split, each piece lost the rest (the month, "both", "their").
+ * A piece with an ask of its own that the recipe doesn't answer ("and what is TR1") still splits the message.
+ */
+export function keepWhole(question: string, parts: AskPart[]): boolean {
+  if (asksMonthFunnel(question)) return parts.every((p) => !rankingMode(p.text) && !["define", "why"].includes(askKind(p.text)));
+  if (rankingMode(question)) return parts.every((p) => !!rankingMode(p.text) || (/\bboth\b|\bmix\b|\bresumes?\b|\bwhose\b|\bwhoose\b|\brates?\b|\bnot (?:just|only)\b|\binternal scores?\b|\bdimensions?\b/i.test(p.text) && askKind(p.text) !== "count") || (p.text.split(/\s+/).length <= 3 && askKind(p.text) === "other"));
+  // "what does Riverbed need and how many of our people fit?": the company's needs and our matches, one recipe
+  if (asksCompanyNeed(question)) return parts.every((p) => asksCompanyNeed(p.text) || /\bfit\w*|\bmatch\w*|\beligible\b|\bsuit\w*|\bqualif\w*/i.test(p.text));
+  return false;
+}
+
+/**
+ * "in december, how many were placed and how many applied": the one period named goes to every piece that names none
+ * (2026-12-26: any period the reader knows, in its words: "in December 2026", "from 1 to 15 December 2026", "since 1 November
+ * 2026"; two months named apart, "november vs december", stay where they are).
+ */
+export function withMonth(question: string, parts: AskPart[]): AskPart[] {
+  const per = spanOf(question);
+  if (!per || per.kind === "list") return parts;
+  return parts.map((p) =>
+    periodAsked(p.text) || monthsOf(p.text).length || ["define", "yesno"].includes(askKind(p.text)) || /\bso far\b|\boverall\b|\ball time\b|\btill (?:now|date)\b|\bwho is\b/i.test(p.text)
+      ? p
+      : { ...p, text: `${p.text.replace(/[?.!\s]+$/, "")} ${per.during}` },
+  );
 }
 
 async function* answerOne(input: ChatInput): AsyncGenerator<ChatEvent> {
@@ -567,8 +653,9 @@ async function* answerOne(input: ChatInput): AsyncGenerator<ChatEvent> {
       if (!(await turn)) return;
     }
     try {
-      const parts = v1On() && !input.whole ? await asksOf(String(input.question ?? "")) : null;
+      const parts = v1On() && !input.whole ? await asksOf(String(input.question ?? ""), input.history ?? []) : null;
       if (parts && parts.length > 1) await multiPipeline(input, parts, push, tally);
+      else if (parts?.length === 1 && parts[0].text !== input.question) await pipeline({ ...input, question: parts[0].text, sorry: !!afterComplaint(String(input.question ?? "")) }, push, tally);
       else await pipeline(input, push, tally);
     } finally {
       releaseSlot();
@@ -611,6 +698,20 @@ export function headline(text: string): string {
 }
 
 /**
+ * The lines code writes before the writer's text: a one-clause sorry on the same line as the answer, the answer written by
+ * code from the data (the recipe head), then the reading it used ("How I counted: …", one sentence, in italics).
+ * 2026-12-26: the reading used to come first and the sorry was two sentences, so the first two sentences of an answer said
+ * how it was counted and never the answer itself.
+ */
+export function answerLead(sorry: string, head: string | null | undefined, assume?: string): string {
+  const s = sorry.trim();
+  const h = (head ?? "").trim();
+  // a head that opens with a list, a table or a heading keeps its own line
+  const sameLine = !!h && !/^(?:[-*•]\s|\||#)/.test(h);
+  return `${s ? (sameLine ? `${s} ` : `${s}\n\n`) : ""}${h ? `${h}\n\n` : ""}${assume?.trim() ? `_${assume.trim()}_\n\n` : ""}`;
+}
+
+/**
  * V1: a question with several different asks ("how many are in rounds, why do people get rejected, and what is TR1?").
  * Each ask runs the whole pipeline on its own (its own plan, data and checked answer) and all of them start together;
  * the answers are shown in order, each under its own heading, as one message with one set of tables.
@@ -641,6 +742,7 @@ async function multiPipeline(input: ChatInput, parts: AskPart[], push: (e: ChatE
   const evidence: PublicEvidence[] = [];
   const calls: PlanSummary["calls"] = [];
   const warnings: string[] = [];
+  const recipes: Array<string | null> = parts.map(() => null);
   let intent: Intent | undefined;
   let fast = true;
   const verifs: Verification[] = [];
@@ -698,6 +800,7 @@ async function multiPipeline(input: ChatInput, parts: AskPart[], push: (e: ChatE
           fast &&= e.plan.fastPath;
           calls.push(...e.plan.calls.map((c) => ({ ...c, id: shiftId(c.id, offset) })));
           warnings.push(...e.plan.warnings);
+          recipes[i] = e.plan.recipe ?? null;
         } else if (e.type === "evidence") {
           mine = e.blocks.map((b) => ({ ...b, id: shiftId(b.id, offset) }));
           push({ type: "evidence", blocks: [...evidence, ...mine] });
@@ -735,7 +838,7 @@ async function multiPipeline(input: ChatInput, parts: AskPart[], push: (e: ChatE
     blocksTotal += mine.length;
   }
   await Promise.all(all);
-  push({ type: "plan", plan: { intent: intent ?? "aggregate", fastPath: fast, calls, warnings, parts: parts.map((p) => p.text) } });
+  push({ type: "plan", plan: { intent: intent ?? "aggregate", fastPath: fast, calls, warnings, parts: parts.map((p) => p.text), ...partsRecipe(recipes) } });
   if (verifs.length) {
     push({
       type: "verification",
@@ -785,8 +888,15 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
   const ms: Record<string, number> = {};
   const mark = (k: string, since: number) => (ms[k] = Date.now() - since);
   const id = randomUUID();
-  const question = String(input.question ?? "").replace(/\s+/g, " ").trim().slice(0, MAX_QUESTION);
-  const history = (input.history ?? []).slice(-6);
+  const typed = String(input.question ?? "").replace(/\s+/g, " ").trim().slice(0, MAX_QUESTION);
+  const pastTurns = (input.history ?? []).slice(-6);
+  // "this is vague / wrong / I didn't get it": the last real question is answered again, plainer, never from the cache
+  // (the app used to greet a complaint with "Hi! I can help you…": 2026-12-25)
+  const complaint = complaintOf(typed);
+  const back = complaint ? lastRealQuestion(pastTurns) : -1;
+  const redo = back >= 0 ? complaint : null;
+  const question = back >= 0 ? pastTurns[back].q : typed;
+  const history = back >= 0 ? pastTurns.slice(0, back) : pastTurns;
   const trace: Trace = { id, at: new Date().toISOString(), intent: "?", fastPath: false, cached: false, ms, calls: 0, rows: 0, verified: null, unsupported: 0, costUsd: 0 };
   const finish = (state: ChatState, dataVersion: string, extra: Partial<Trace> = {}, sources?: SourceAge[]) => {
     ms.total = Date.now() - t0;
@@ -807,13 +917,22 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
   s = Date.now();
   const resolution = withFollowUp(withoutTeamNames(resolve(ctx.index, question), ctx), question, input.state);
   mark("resolve", s);
+  if (complaint && !redo) {
+    // nothing asked before it: say sorry and offer the questions it can answer well
+    push({ type: "plan", plan: { intent: "chitchat", fastPath: true, calls: [], warnings: [] } });
+    push({ type: "clarify", question: COMPLAINT_REPLY, options: COMPLAINT_OPTIONS });
+    push({ type: "token", text: COMPLAINT_REPLY });
+    ms.firstContent = Date.now() - t0;
+    finish(input.state ?? { people: [], companies: [] }, ctx.version);
+    return;
+  }
 
   // 2. cache
   // the interview schedule is read live from the sheet: start now, wait for it only when the question uses interviews
   const schedule = freshenSchedule(ctx);
   const oldSchedule = Date.now() - ctx.scheduleAt > 3 * 60_000;
   const key = cacheKey([normalize(question), history.slice(-2).map((h) => normalize(h.q)), input.state ?? null, versionOf(ctx), RULES_VERSION]);
-  if (!input.noCache && !input.noAnswerCache && !ctx.outdated) {
+  if (!input.noCache && !input.noAnswerCache && !ctx.outdated && !redo) {
     const hit = cacheGet(key) as ChatEvent[] | null;
     const live = hit?.some((e) => e.type === "done" && e.sources?.some((x) => x.source === "interview schedule"));
     if (hit && !(live && oldSchedule)) {
@@ -846,7 +965,12 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
   const before = history[history.length - 1]?.q;
   const asked0 = before ? { question: before, r: resolve(ctx.index, before) } : undefined;
   const mentors = (ctx.enums["people.mentor"] ?? []).map(([m]) => String(m)).filter((m) => m && m !== "null");
-  let thePlan = termPlan(question) ?? mentorPlan(question, mentors) ?? vaguePlan(question, history.length > 0) ?? resumePlan(question, resolution, istDay(), ctx.index, asked0) ?? overviewPlan(question, resolution, istDay()) ?? fastPath(question, resolution) ?? thoseCompanies(question, input.state);
+  // recipes (2026-12-25): the same kind of question always gets the same plan and says how it counted
+  const resolveAlso = (q: string) => withoutTeamNames(resolve(ctx.index, q), ctx);
+  // the code plans read the team's short forms in the words they know ("hows", "ppl", "happend": 2026-12-27); names, the
+  // cache and the AI planner keep the words as typed (recipePlan reads them itself)
+  const asWords = informalWords(question);
+  let thePlan = termPlan(asWords) ?? mentorPlan(asWords, mentors) ?? recipePlan(question, resolution, history.length > 0, input.state, before, mentors, resolveAlso) ?? vaguePlan(asWords, history.length > 0) ?? resumePlan(asWords, resolution, istDay(), ctx.index, asked0) ?? overviewPlan(asWords, resolution, istDay()) ?? fastPath(asWords, resolution) ?? thoseCompanies(asWords, input.state);
   let raw = "";
   let backupPlan = false;
   trace.fastPath = !!thePlan;
@@ -872,7 +996,7 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
   mark("plan", s);
   trace.intent = thePlan.intent;
   // V1: a plan that asks for totals also gets them split by the 2-4 things that explain them (track, mentor, company…)
-  if (v1On()) thePlan = withDimensions(thePlan, question);
+  if (v1On() && !thePlan.exact) thePlan = withDimensions(thePlan, question);
 
   const state: ChatState = { people: resolution.people.map(({ uid, name }) => ({ uid, name })), companies: [...resolution.companies] };
 
@@ -880,11 +1004,11 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
     emit({ type: "plan", plan: { intent: "chitchat", fastPath: trace.fastPath, calls: [], warnings: [] } });
     emit({ type: "token", text: thePlan.reply ?? CHITCHAT_REPLY });
     ms.firstContent = Date.now() - t0;
-    cachePut(key, [...replay, { type: "done", id, cached: true, dataVersion: ctx.version, state: input.state ?? state, trace: { ms: {}, costUsd: 0, calls: 0, rows: 0 } }]);
+    if (!redo) cachePut(key, [...replay, { type: "done", id, cached: true, dataVersion: ctx.version, state: input.state ?? state, trace: { ms: {}, costUsd: 0, calls: 0, rows: 0 } }]);
     finish(input.state ?? state, ctx.version);
     return;
   }
-  if ((thePlan.intent === "clarify" || (!thePlan.calls.length && thePlan.clarify?.options?.length)) && thePlan.clarify) {
+  if ((thePlan.intent === "clarify" || (!thePlan.calls.length && thePlan.clarify?.options?.length && thePlan.intent !== "not_in_data")) && thePlan.clarify) {
     const q = thePlan.clarify.question || "Could you say a bit more about what you mean?";
     emit({ type: "plan", plan: { intent: "clarify", fastPath: trace.fastPath, calls: [], warnings: [] } });
     emit({ type: "clarify", question: q, options: (thePlan.clarify.options ?? []).slice(0, 4) });
@@ -894,10 +1018,13 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
     return;
   }
   if (thePlan.intent === "not_in_data" && !thePlan.calls.length) {
+    const reply = thePlan.reply ?? NOT_IN_DATA_REPLY;
     emit({ type: "plan", plan: { intent: "not_in_data", fastPath: false, calls: [], warnings: [] } });
-    emit({ type: "token", text: NOT_IN_DATA_REPLY });
+    // what the data CAN show instead, as one-tap questions (transcripts: "not loaded yet", never "there are none")
+    if (thePlan.clarify?.options?.length) emit({ type: "clarify", question: reply, options: thePlan.clarify.options.slice(0, 4) });
+    emit({ type: "token", text: reply });
     ms.firstContent = Date.now() - t0;
-    cachePut(key, [...replay, { type: "done", id, cached: true, dataVersion: ctx.version, state: input.state ?? state, trace: { ms: {}, costUsd: 0, calls: 0, rows: 0 } }]);
+    if (!redo) cachePut(key, [...replay, { type: "done", id, cached: true, dataVersion: ctx.version, state: input.state ?? state, trace: { ms: {}, costUsd: 0, calls: 0, rows: 0 } }]);
     finish(input.state ?? state, ctx.version);
     return;
   }
@@ -949,6 +1076,7 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
     standalone: thePlan!.standalone,
     calls: ran.map((it) => ({ id: it.id, tool: it.tool, title: it.title, describe: it.describe })),
     warnings,
+    ...(thePlan!.recipe ? { recipe: thePlan!.recipe } : {}),
   });
   const ran: Compiled["items"] = [];
   const blocks: EvidenceBlock[] = [];
@@ -981,7 +1109,9 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
         columns: columnsOf(r.rows, r.rows.length ? Object.keys(r.rows[0]) : it.columns),
         rows: blankGroupLast(r.rows),
         total: r.all?.n ?? r.rows.length,
-        people: r.all?.people ?? undefined,
+        // a complete list written in SQL counts its people too (by uid, else name): 25 hires of 24 people are 25 rows, and
+        // "(25 people)" over them was wrong (2026-12-27)
+        people: r.all ? (r.all.people ?? undefined) : it.tool !== "search" && !r.truncated && !cutByLimit(it.sql, r.rows.length) ? peopleIn(r.rows) : undefined,
         truncated: r.truncated || (/ group by /.test(it.sql) && (r.all ? r.rows.length < r.all.n : r.rows.length > 1 && cutByLimit(it.sql, r.rows.length))),
         totals: (r.rows.length > 1 && r.overall) || totalsOf(r.rows, it.additive, r.truncated || cutByLimit(it.sql, r.rows.length)),
       };
@@ -1073,9 +1203,10 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
       const at = /(?:\*\*)?you could ask next/i.exec(out)?.index ?? (last ? out.length : -1);
       if (at < 0) return out;
       checked = true;
-      const head = out.slice(0, at);
-      const add = missingFacts(text + head, mustHave);
-      return add ? `${head.trimEnd()}\n\n${add}\n\n${out.slice(at)}` : out;
+      const before = out.slice(0, at);
+      // a fact the code-written head already gives is not added again under the writer's text (2026-12-26 review)
+      const add = missingFacts(`${head ?? ""}\n\n${text}${before}`, mustHave);
+      return add ? `${before.trimEnd()}\n\n${add}\n\n${out.slice(at)}` : out;
     };
     const show = (out: string) => {
       if (!out) return;
@@ -1090,10 +1221,10 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
       if (!quiet) emit({ type: "token", text: out });
     };
     try {
-      for await (const ev of streamAnswer({ question: asked, intent: thePlan!.intent, blocks, facts, todayIst: todayIst(), history, correction, contextCompanies: input.state?.companies, notes: v1On() ? [dimensionNote(blocks, asked)].filter(Boolean) : undefined }, prefer, stop.signal)) {
+      for await (const ev of streamAnswer({ question: asked, intent: thePlan!.intent, blocks, facts, todayIst: todayIst(), history, correction, contextCompanies: input.state?.companies, notes: writerNotes }, prefer, stop.signal)) {
         if (ev.type !== "text") {
           model = ev.model;
-          gate.strict = !!model && !/^gemini/i.test(model);
+          gate.strict = !!model && !/^(gemini|replay:)/i.test(model); // replay: a measurement run's strong writer (replay.ts)
           // one small table and a weak writer: the line made from the data itself says it better
           const plain = isWeakBackup(model) && !text && blocks.length === 1 && !blocks[0].columns.includes("name") && (isGroups(blocks[0]) || blocks[0].rows.every((r) => Object.values(r).every((v) => v === null || v === "" || Number.isFinite(Number(v))))) ? topLine(question, blocks) || safeLead(blocks) : "";
           if (plain) {
@@ -1119,16 +1250,35 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
   };
   // the writer is told the key facts; the split lines are only checked after it wrote (its note says how to use the splits)
   const facts = keyFacts(asked, blocks);
-  const mustHave = [...facts, ...(v1On() ? dimensionFacts(blocks, asked) : [])];
+  const mustHave = [...facts, ...(v1On() ? dimensionFacts(blocks, asked) : []), ...recipeFacts(thePlan, blocks)];
   const first0 = blocks[0];
   // a complete list, short or long: "12 people are in interviews" when the list has 20 is stopped
   const listSize = wholeList(thePlan.intent, blocks)?.people ?? (thePlan.intent === "list" && first0?.tool === "interviews" && first0.columns.includes("name") && first0.rows.length >= first0.total && (first0.people ?? 0) > 30 ? first0.people : undefined);
-  let gate = new AnswerGate(blocks, question, false, "", listSize);
   let draft = "";
   let dataOnly = false; // the answer is not worth keeping: the data alone, or words from the backup AI
+  // the direct answer, written by code from the data (the recipe head), is the first line and the reading it used ("How I
+  // counted: …") comes right under it, so every wording of the question, and every writer, says them the same way
+  // (2026-12-26: the reading came first, so the first two sentences never held the answer)
+  const head = recipeHead(thePlan, blocks);
+  // one clause, on the head's own line: "Sorry about that. Here is …" took both of the first two sentences (2026-12-26)
+  const sorry = redo ? (redo.doubt ? "Sorry about that, I counted it again from the data; here is exactly what I counted:" : "Sorry about that, here is the answer again, more directly:") : input.sorry ? "Sorry about that, here is exactly what the data shows:" : "";
+  const lead = answerLead(sorry, head, thePlan.assume);
+  // answer rules worked out from the data (rates on 5+, sizes, small gaps) and the recipe's own instructions
+  const redoNote = redo
+    ? `The user found the last answer to this question vague or hard to follow. Write the plainest version: the first sentence is the exact answer with its numbers; then at most 4 short bullets; give every rate as "X of Y".${redo.doubt ? " They doubt the numbers: say exactly what was counted (which data, which months, which group of people) so they can check it." : ""}`
+    : "";
+  const headNote = head ? `The answer already starts with these lines, shown above your text: "${head.replace(/\s*\[E\d+\]/g, "")}" They are the direct answer: do not write another first sentence that says the same, and do not list again any number they hold, under any heading (numbers from the other blocks are fine). Go straight on with what they mean and the rest.` : "";
+  const writerNotes = [redoNote, ...(v1On() ? [dimensionNote(blocks, asked)] : []), ...(thePlan.notes ?? []), ...answerRules(blocks, asked, !!thePlan.notes?.length), headNote].filter(Boolean);
+  // the gate knows the head and the notes: a line that says the head again, or copies an instruction, is left out
+  // (2026-12-26 review: heads copied word for word in 7 answers; "Do not say this about any other row" shown to the reader)
+  // the data line put in place of two stopped first sentences ("Title: col val, …") only says the head again when there is
+  // one, so it is left out then (2026-12-26 chunk-1 leftover)
+  const gateFor = (lastTry: boolean, safe = "") => new AnswerGate(blocks, question, lastTry, head ? "" : safe, listSize, { head: head ?? "", notes: writerNotes.filter((x) => x !== headNote) });
+  let gate = gateFor(false);
+  if (lead) emit({ type: "token", text: lead });
   if (codeWriter()) {
     // CHAT_WRITER=code: no model writes; the answer is put together from the rows (the floor under every model)
-    text = plainCodes(composeAnswer(asked, thePlan.intent, blocks, mustHave));
+    text = plainCodes(composeAnswer(asked, thePlan.intent, blocks, mustHave, head ?? ""));
     text = new Explainer().apply(text);
     ms.firstToken = Date.now() - t0;
     emit({ type: "token", text });
@@ -1136,7 +1286,7 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
   } else try {
     draft = await onceMore(
       () => {
-        gate = new AnswerGate(blocks, question, false, "", listSize);
+        gate = gateFor(false);
         return write(gate);
       },
       input.signal,
@@ -1154,10 +1304,10 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
         quiet = true;
         text = "";
         await new Promise((r) => setTimeout(r, 1500));
-        gate = new AnswerGate(blocks, question, true, safeLead(blocks), listSize);
+        gate = gateFor(true, safeLead(blocks));
         await write(gate);
         if (text.trim() && !input.signal?.aborted) {
-          emit({ type: "replace", text });
+          emit({ type: "replace", text: lead + text });
           dataOnly = false;
           trace.rewritten = true;
         } else text = half;
@@ -1178,7 +1328,7 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
     }
     // the numbers are already here: show them rather than an error (and never keep this in the cache).
     // V1: the whole answer, put together from the rows by code, instead of one line
-    else if (v1On()) emit({ type: "token", text: (text = `${new Explainer().apply(plainCodes(composeAnswer(asked, thePlan.intent, blocks, mustHave)))}\n\n_The AI writer was busy, so this answer was put together straight from the data._`) });
+    else if (v1On()) emit({ type: "token", text: (text = `${new Explainer().apply(plainCodes(composeAnswer(asked, thePlan.intent, blocks, mustHave, head ?? "")))}\n\n_The AI writer was busy, so this answer was put together straight from the data._`) });
     else emit({ type: "token", text: (text = `${safeLead(blocks) || "Here is the data for your question."}\n\nThe AI that writes the explanation is busy right now, so this is only the data. Ask again in a minute for the full answer.`) });
   }
   if (gate.leadFailed && !input.signal?.aborted) {
@@ -1186,7 +1336,7 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
     if (process.env.CHAT_DEBUG) console.warn(`[chat] first sentence stopped: ${gate.problems.join(" · ")}\n${draft}`);
     push({ type: "status", text: "Checking the numbers again…" });
     const problems = gate.problems;
-    gate = new AnswerGate(blocks, question, true, safeLead(blocks), listSize);
+    gate = gateFor(true, safeLead(blocks));
     try {
       await write(gate, { draft, problems });
     } catch (err) {
@@ -1211,16 +1361,28 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
       emit({ type: "token", text: note });
     }
   }
-  if (!text.trim()) {
+  // the writer only said the code-written head again (every line left out as a copy, none for a wrong number): the head is
+  // the answer, with nothing put together under it (2026-12-26: "Here is what the data shows for your question" under a full head)
+  if (!text.trim() && !(head && !gate.problems.length)) {
     // V1: every sentence the writer tried was stopped by the number check, so the answer is put together from the rows
     // by code (always true to the data) rather than one bare line; not kept in the cache, the writer may do better next time
     if (v1On() && blocks.some((b) => b.rows.length)) {
-      text = new Explainer().apply(plainCodes(composeAnswer(asked, thePlan.intent, blocks, mustHave)));
+      text = new Explainer().apply(plainCodes(composeAnswer(asked, thePlan.intent, blocks, mustHave, head ?? "")));
       dataOnly = true;
     }
     if (!text.trim()) text = safeLead(blocks) || "I found the data for this. The full list is in the table below.";
     emit({ type: "token", text });
   }
+  // lines the gate never saw (a backup's one line, a first line made from the data, the answer put together by code) may
+  // still say the head again: they go, and the screen gets the answer without them (2026-12-26 review)
+  if (head) {
+    const clean = withoutHeadCopies(text, head);
+    if (clean !== text) {
+      text = clean;
+      emit({ type: "replace", text: lead + text });
+    }
+  }
+  text = lead + text;
   const verification = verifyAnswer(text, blocks, question);
   emit({ type: "verification", verification });
 
@@ -1239,7 +1401,7 @@ async function pipeline(input: ChatInput, push: (e: ChatEvent) => void, tally: U
   const cited = new Set(verification.citations);
   const sources = sourcesOf(ctx, entitiesOf(cited.size ? cited : undefined));
   const ok = !!text.trim();
-  if (ok && verification.ok && !ctx.outdated && !dataOnly) {
+  if (ok && verification.ok && !ctx.outdated && !dataOnly && !redo) {
     cachePut(key, [...replay, { type: "done", id, cached: true, dataVersion: ctx.version, state, sources, trace: { ms: {}, costUsd: 0, calls: trace.calls, rows: trace.rows } }]);
   }
   finish(state, ctx.version, { model, verified: verification.ok, unsupported: verification.unsupported.length, error: ok ? undefined : "empty answer" }, sources);

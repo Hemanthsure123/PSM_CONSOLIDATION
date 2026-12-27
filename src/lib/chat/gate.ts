@@ -11,7 +11,7 @@
  */
 import type { EvidenceBlock } from "./evidence";
 import { plainDate } from "./words";
-import { citationIds, evidenceNumbers, notTheirs, rightNames, unknownNames, verifyAnswer, withoutWrongRounds, wordsToDigits } from "./verify";
+import { CITE_RE, citationIds, evidenceNumbers, notTheirs, rightNames, unknownNames, verifyAnswer, withoutWrongRounds, wordsToDigits } from "./verify";
 
 /** End of a sentence ("…hired [E1]. "), not an initial ("K. Ravi", "A.P. Moller"). */
 const SENTENCE_END = /(?:[a-z0-9%)"'”]{2}|[\])*])[.!?]["')*”]*\s+/g;
@@ -35,8 +35,167 @@ export function asksWhyRejected(question: string): boolean {
 /** "may" in small letters only: "May 2026" is a month. */
 const GUESS = /\b(?:[Ll]ikely|[Pp]robably|[Pp]erhaps|[Pp]resumably|[Pp]ossibly|may|might|could (?:be|have|not))\b/;
 
+/** A writer note copied into the answer word for word ("When you compare the groups in [E5], say each group's size: …", 2026-12-26). */
+const NOTE_LEAK = /\b(?:in|from|of) \[E\d+\],\s+(?:say|give|name|list|write|use|show|do not|don't|never)\b|^\W*when you (?:compare|list|name|write|show|give)\b/i;
 /** "The companies did not write down why": saying that no reason is recorded needs no source. */
 const NO_REASON = /\b(?:not|n't|no|never|nothing|without)\b[^.]{0,60}\b(?:record(?:ed|s)?|wr(?:ite|ote|itten)|reasons?|say|says|said|noted?|explain(?:ed)?|why|data)\b/i;
+/** The mark of an empty block copied as if it were a value: "Examples: (nothing found) [E5]" (2026-12-26 review). */
+const NOTHING_FOUND = /\(nothing found\)|^\W*[^:\n]{1,60}:\W*nothing found\W*(?:\[[^\]\n]*\]\W*)*$/i;
+
+/** The words of a line, to compare it with the head and the notes: no citations or bold marks, small letters, plain numbers. */
+function wordsOf(t: string): string[] {
+  const s = wordsToDigits(t.replace(CITE_RE, " ").replace(/\*\*/g, "")).toLowerCase().replace(/(\p{L})['’](\p{L})/gu, "$1$2");
+  return (s.match(/[\p{L}\p{N}]+(?:[.,]\p{N}+)*/gu) ?? []).map((w) => (/^\d[\d,]*(?:\.\d+)?$/.test(w) ? w.replace(/,/g, "") : w));
+}
+
+/** A name in a line: a bold span, or a capital letter after its first word ("Nimbus Labs", "Academy", "TR1"). */
+function hasName(u: string): boolean {
+  if (/\*\*[^*\n]+\*\*/.test(u)) return true;
+  const ws = u.replace(CITE_RE, " ").replace(/^\s*(?:[-*•]\s+|\d+[.)]\s+)?/, "").split(/\s+/).filter(Boolean);
+  return ws.slice(1).some((w) => /^["'(“]?\p{Lu}/u.test(w) && w !== "I");
+}
+
+/** The code-written head, line by line and sentence by sentence, and its titles ("**Profiles we sent, by product**"). */
+interface HeadIndex {
+  lines: Array<{ key: string; words: Set<string> }>;
+  titles: Set<string>;
+}
+function headIndex(head: string): HeadIndex {
+  const lines: HeadIndex["lines"] = [];
+  const titles = new Set<string>();
+  const add = (t: string) => {
+    const w = wordsOf(t);
+    if (w.length) lines.push({ key: w.join(" "), words: new Set(w) });
+  };
+  for (const u of splitUnits(head, true).units) add(u);
+  for (const l of head.split("\n")) {
+    add(l);
+    const bare = l.replace(CITE_RE, "").trim();
+    const title = /^(?:#{1,4}\s+)?\*\*([^*\n]+)\*\*(?:\s*\([^)\n]*\))?:?\s*$/.exec(bare)?.[1];
+    if (title) titles.add(wordsOf(title).join(" "));
+    if (bare && HEADING.test(bare)) titles.add(wordsOf(bare).join(" "));
+  }
+  titles.delete("");
+  return { lines, titles };
+}
+
+/**
+ * The line only says again what the head says: a line of 6+ words with a number or a name, made of the head's words (all
+ * of them, or 80% of its own words from one line of the head), or a shorter one that is a line of the head word for word.
+ * 2026-12-26 review: the writer copied the head (given to it in a note) into its own text in 7 answers.
+ */
+function copiesHead(u: string, ix: HeadIndex): boolean {
+  const w = wordsOf(u);
+  // a two-word list line ("- Quillon: 19") counts when it is a line of the head word for word (2026-12-26: 17 of a head's
+  // 25 "company: count" lines were listed again under it, because only lines of 3+ words were checked)
+  const shortItem = w.length === 2 && /^\s*(?:[-*•]|\d+[.)])\s/.test(u) && /\d/.test(u.replace(CITE_RE, " "));
+  const key = w.join(" ");
+  // a sentence of the head word for word, even with no number or name after its first word (2026-12-26 eval: "SalesDuo did
+  // not write down why, so the company's reason is not recorded" twice in one answer)
+  if (w.length >= 6 && ix.lines.some((h) => h.key === key)) return true;
+  if ((w.length < 3 && !shortItem) || !(/\d/.test(u.replace(CITE_RE, " ")) || hasName(u))) return false;
+  const own = Array.from(new Set(w));
+  return ix.lines.some((h) => h.key === key || (w.length >= 6 && own.filter((x) => h.words.has(x)).length >= 0.8 * own.length));
+}
+
+/** A heading that is one of the head's own ("**Profiles we sent, by product**" twice). */
+function repeatsHeadTitle(u: string, ix: HeadIndex): boolean {
+  if (!ix.titles.size) return false;
+  const bold = /\*\*([^*\n]+)\*\*/.exec(u)?.[1];
+  return ix.titles.has(wordsOf(u.replace(/:\s*$/, "")).join(" ")) || (!!bold && ix.titles.has(wordsOf(bold).join(" ")));
+}
+
+/** The answer without the lines that only say the head again: for text the gate never saw (a backup's line, the answer code put together). */
+export function withoutHeadCopies(text: string, head: string): string {
+  if (!head.trim() || !text.trim()) return text;
+  const ix = headIndex(head);
+  const GONE = "\u0000"; // a whole line that was left out, so its heading can go with it
+  let out = "";
+  let label = "";
+  let changed = false;
+  for (const u of splitUnits(text, true).units) {
+    const copy = !!u.trim() && !/^\s*\|/.test(u) && (HEADING.test(u) ? repeatsHeadTitle(u, ix) : copiesHead(u, ix));
+    if (!copy) {
+      out += label && u.trim() ? label + u.replace(/^\s+/, "") : u;
+      label = "";
+      continue;
+    }
+    changed = true;
+    // the rest of a bullet keeps the bullet's start
+    label = u.endsWith("\n") ? "" : (/^\s*[-*]\s+(?:\*\*[^*\n]+\*\*:?\s*)?/.exec(u)?.[0] ?? "");
+    if (u.endsWith("\n")) out += out && !out.endsWith("\n") ? "\n" : `${GONE}\n`;
+  }
+  if (!changed) return text;
+  // a heading whose own lines all went, or with nothing at all under it, goes too
+  const lines = out.split("\n");
+  const isHeading = (l: string) => !!l.trim() && l !== GONE && /^\s*(?:#{1,4}\s.*|\*\*[^*]+\*\*:?|[^.!?|]*:)\s*$/.test(l);
+  const kept = lines.filter((l, i) => {
+    if (l === GONE) return false;
+    if (!isHeading(l)) return true;
+    let j = i + 1;
+    let gone = false;
+    for (; j < lines.length && lines[j] === GONE; j++) gone = true;
+    if (!lines.slice(j).some((x) => x.trim() && x !== GONE)) return false;
+    return !(gone && (!lines[j].trim() || isHeading(lines[j])));
+  });
+  return kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/** An order word at the start of a clause of a note: "…: give the counts", "Do not say this", "…, never present it". */
+const ORDER = new Set(["say", "give", "use", "name", "list", "write", "do", "dont", "never", "mention", "leave", "add", "explain", "show", "tell", "avoid", "present", "quote", "compare", "end", "begin", "cite", "copy", "describe", "treat", "lead", "include", "skip", "answer", "repeat", "keep", "put", "start", "go", "call", "offer", "make", "state", "talk", "pick", "follow"]);
+const CLAUSE_WORD = new Set(["and", "or", "then", "but", "so", "also", "please", "just", "always"]);
+interface NoteWord { w: string; order: boolean; content: boolean }
+
+/** A writer note as words: numbers, names and quoted examples are content (an answer may share them); clause-start verbs are orders. */
+function noteWords(note: string): NoteWord[] {
+  const s = note.replace(CITE_RE, " ").replace(/\*\*/g, "").replace(/(\p{L})['’](\p{L})/gu, "$1$2");
+  const quoted: Array<[number, number]> = [];
+  for (const m of s.matchAll(/"[^"\n]*"|“[^”\n]*”/g)) quoted.push([m.index ?? 0, (m.index ?? 0) + m[0].length]);
+  // suggested lines for the answer ("things to do: show these skills on the résumé …", "for example: run the tool …") are
+  // content too, up to the end of their sentence or bracket: an answer that uses them follows the note
+  for (const m of s.matchAll(/\b(?:for example|for instance|e\.g\.|such as|things? to do\b[^:.]*:|to do\b[^:.]*:)/gi)) {
+    const from = (m.index ?? 0) + m[0].length;
+    const stop = s.slice(from).search(/\.(?:\s|$)|\)/);
+    quoted.push([from - 1, stop < 0 ? s.length : from + stop]);
+  }
+  const out: NoteWord[] = [];
+  let end = 0;
+  for (const m of s.matchAll(/[\p{L}\p{N}]+(?:[.,]\p{N}+)*/gu)) {
+    const at = m.index ?? 0;
+    const raw = m[0];
+    const w = raw.toLowerCase();
+    const prev = out[out.length - 1];
+    const clause = !prev || /[.:;,!?(]/.test(s.slice(end, at)) || CLAUSE_WORD.has(prev.w);
+    const content = /^\d/.test(raw) || (!clause && /^\p{Lu}/u.test(raw) && raw !== "I") || quoted.some(([a, b]) => at > a && at < b);
+    // "did not write down why" is a fact, "Do not say this" an order: only the clause's first word (or the one after "never")
+    out.push({ w, order: !content && ORDER.has(w) && (clause || prev?.w === "never"), content });
+    end = at + raw.length;
+  }
+  // "never present it": the word after "never" is an order too ("Do not say" is caught by its "do")
+  for (let i = 0; i + 1 < out.length; i++) if (out[i].w === "never" && !out[i].content && ORDER.has(out[i + 1].w)) out[i].order = out[i + 1].order = true;
+  return out;
+}
+
+/** The line shares a run of 6+ words of a note's instruction with it (not just its facts, names or numbers). */
+function copiesNote(u: string, notes: NoteWord[][]): boolean {
+  const w = wordsOf(u);
+  if (w.length < 6) return false;
+  for (const n of notes)
+    for (let j = 0; j < n.length; j++) {
+      if (n[j].content) continue;
+      for (let i = 0; i < w.length; i++) {
+        if (w[i] !== n[j].w || (i > 0 && j > 0 && w[i - 1] === n[j - 1].w && !n[j - 1].content)) continue; // only from the start of a run
+        let k = 0;
+        let order = false;
+        while (i + k < w.length && j + k < n.length && !n[j + k].content && w[i + k] === n[j + k].w) {
+          order ||= n[j + k].order;
+          k++;
+        }
+        if (k >= 6 && order) return true;
+      }
+    }
+  return false;
+}
 
 export function splitUnits(buffer: string, final = false): { units: string[]; rest: string } {
   const units: string[] = [];
@@ -65,7 +224,13 @@ const tidy = (t: string) =>
     .replace(/(?<![\w/.-])(20\d\d-\d\d-\d\d)(?![\w/-])/g, (d) => plainDate(d) ?? d) // "2026-12-02" → "2 Dec 2026" // "8 to 8 LPA"
     .replace(/\b(table|list) (?:provided |available |shown )?in (?:the )?(?:provided )?(?:evidence|data provided)\b/gi, "$1 below")
     .replace(/\b(?:the )?provided (?:evidence|data)\b/gi, "the data")
-    .replace(/\bthe evidence\b/gi, "the data");
+    .replace(/\bthe evidence\b/gi, "the data")
+    // a column's short forms read out as words: "0 hired pct", "8 avg pay … lpa" (2026-12-26 review)
+    .replace(/(?<![\w/.-])(\d+(?:\.\d+)?) ((?:[a-z]+ ){0,3}?)pct(?![\w/-])/g, (_m, n: string, w: string) => `${n}%${w ? ` ${w.trim()}` : ""}`)
+    .replace(/(?<![\w/.-])([a-z]+) pct(?![\w/-])/g, "$1 share")
+    .replace(/(?<![\w/.-])avg(?![\w/-])/g, "average")
+    .replace(/(?<![\w/.-])Avg(?![\w/-])/g, "Average")
+    .replace(/(?<![\w/.-])lpa(?![\w/-])/g, "LPA");
 
 /** The data has no gender: a person is their name or "they", whatever the writer guessed from the name. */
 export function noGender(t: string): string {
@@ -100,6 +265,8 @@ export class AnswerGate {
   private readonly whyRejected: boolean;
   private readonly numbers: Set<number>;
   private readonly companyRounds: Set<string>;
+  private readonly head: HeadIndex | null;
+  private readonly notes: NoteWord[][];
   readonly dropped: string[] = [];
   readonly problems: string[] = [];
   /** The first sentence failed: stop and rewrite. */
@@ -114,9 +281,13 @@ export class AnswerGate {
     private readonly safeLead = "",
     /** The answer is one complete list of this many people: the first sentence may not give another number of people. */
     private readonly listSize?: number,
+    /** What is shown above the writer's text (the code-written head) and what the writer was told (its notes): neither is said again. */
+    extra: { head?: string; notes?: string[] } = {},
   ) {
     this.interviewsOnly = asksInterviewsOnly(question);
     this.whyRejected = asksWhyRejected(question);
+    this.head = extra.head?.trim() ? headIndex(extra.head) : null;
+    this.notes = (extra.notes ?? []).filter((n) => n.trim()).map(noteWords);
     this.numbers = evidenceNumbers(blocks);
     const day = new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10);
     this.aboutToday = /\btoday\b/i.test(question) || blocks.some((b) => `${b.title} ${b.describe}`.includes(plainDate(day) ?? day) || b.describe.includes(day) || b.rows.some((r) => Object.values(r).some((v) => String(v ?? "").startsWith(day))));
@@ -154,6 +325,21 @@ export class AnswerGate {
         continue;
       }
       if (/^\s*\|/.test(u)) continue; // tables are drawn from the database, never typed by the model
+      // an instruction to the writer copied into the answer, or the mark of an empty block given as a value (2026-12-26 review)
+      if (NOTE_LEAK.test(u) || NOTHING_FOUND.test(u) || (this.notes.length && copiesNote(u, this.notes))) {
+        this.dropped.push(u.trim());
+        continue;
+      }
+      // the head (written by code above this text) said again: a heading of its own is never held, a copied line is left out
+      if (this.head && (HEADING.test(u) ? repeatsHeadTitle(u, this.head) : copiesHead(u, this.head))) {
+        this.dropped.push(u.trim());
+        if (HEADING.test(u)) continue;
+        const bullet = /^\s*[-*]\s+(?:\*\*[^*\n]+\*\*:?\s*)?/.exec(u)?.[0];
+        if (u.endsWith("\n")) this.label = "";
+        else if (bullet) this.label = bullet;
+        if (u.endsWith("\n") && out && !out.endsWith("\n")) out += "\n";
+        continue;
+      }
       const askNext = /^\W*you could ask next\W*$/i.test(u); // also without ** around it
       if (askNext || (HEADING.test(u) && !/\d/.test(u.replace(/\bTR\d\b/g, "")))) {
         // a label left without a line under it goes when the next label comes
@@ -172,8 +358,10 @@ export class AnswerGate {
       }
       // everyone is named right here, so there is no other list to look at
       if (this.started && this.listSize && this.listSize <= 30 && /^\W*(?:the )?full list is in the table below\b[^.]*\.?\s*$/i.test(u)) continue;
-      // a suggested question states no facts: one with a figure in it is left out; and questions alone are no answer
-      if (this.inQuestions && (!this.started || /\d{2,}|%/.test(u.replace(/\b20\d\d\b/g, "")))) {
+      // a suggested question states no facts: one with a figure in it is left out; and questions alone are no answer, unless
+      // the code-written head above is the answer (2026-12-26: the writer only said the head again, so its questions went and
+      // the answer got a "Here is what the data shows" line put together by code in their place)
+      if (this.inQuestions && ((!this.started && !this.head) || /\d{2,}|%/.test(u.replace(/\b20\d\d\b/g, "")))) {
         this.dropped.push(u.trim());
         continue;
       }
