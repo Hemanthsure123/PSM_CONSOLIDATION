@@ -12,7 +12,7 @@ import { DIM_PREFIX, dimensionFacts, dimensionNote, dimensionsFor, withDimension
 import { composeAnswer } from "../src/lib/chat/compose";
 import { Explainer, plainCodes, withoutRepeats } from "../src/lib/chat/plain";
 import { headline, shiftIds } from "../src/lib/chat/engine";
-import type { EvidenceBlock } from "../src/lib/chat/evidence";
+import { peopleIn, rateOf, type EvidenceBlock } from "../src/lib/chat/evidence";
 import type { Plan, PlanCall } from "../src/lib/chat/planner";
 
 let n = 0;
@@ -163,11 +163,86 @@ ok("no data → says so plainly", () => {
   assert.match(composeAnswer("x", "aggregate", [block({ error: "failed" })]), /couldn't work this one out/);
 });
 
+// ── the answer written by code: people, not rows; under a code-written head, only what the head did not say (2026-12-27) ──
+const hires = block({ id: "E3", title: "The people hired, latest first", tool: "sql", columns: ["uid", "name", "company", "hired_month"], rows: [
+  { uid: "u1", name: "Zorvik Talmane", company: "Nimbus Labs", hired_month: "2026-12" },
+  { uid: "u2", name: "Quillon Arde", company: "Orbit Pay", hired_month: "2026-11" },
+  { uid: "u1", name: "Zorvik Talmane", company: "Orbit Pay", hired_month: "2026-09" },
+], total: 3 });
+ok("a list counts different people and names its rows for what they are", () => {
+  assert.equal(peopleIn(hires.rows), 2, "a person hired twice is one person");
+  assert.equal(peopleIn([{ name: "Mirel Okafu" }, { name: "mirel okafu " }, { name: "Tavi Brenn" }]), 2, "no uid: by name");
+  assert.equal(peopleIn([{ company: "Nimbus Labs", n: 3 }]), undefined, "a table of groups has no people");
+  const a = composeAnswer("who got placed", "list", [hires]);
+  assert.match(a, /\(2 people, 3 placements\)/);
+  assert.doesNotMatch(a, /\b3 people\b/);
+  // the same columns on every line, a blank one left out, never another column in its place
+  const mixed = block({ id: "E4", title: "The people hired", tool: "sql", columns: ["uid", "name", "company", "role", "track", "mentor", "hired_month"], rows: [
+    { uid: "u1", name: "Zorvik Talmane", company: "Nimbus Labs", role: "Analyst", track: null, mentor: null, hired_month: "2026-12" },
+    { uid: "u2", name: "Quillon Arde", company: "Orbit Pay", role: "Engineer", track: "Frontend", mentor: "Orrin", hired_month: "2026-11" },
+  ], total: 2 });
+  const m = composeAnswer("who got placed", "list", [mixed]);
+  assert.match(m, /\*\*Zorvik Talmane\*\*: Nimbus Labs, Analyst, Dec 2026 \[E4\]/);
+  assert.match(m, /\*\*Quillon Arde\*\*: Orbit Pay, Engineer, Frontend, Orrin, Nov 2026 \[E4\]/);
+});
+ok("under a code head: no other first line, and nothing the head printed is said again", () => {
+  const sum = block({ id: "E1", title: "Placements", columns: ["placements", "people_hired", "companies", "pool_people", "placed_pct_of_pool"], rows: [{ placements: 3, people_hired: 2, companies: 2, pool_people: 40, placed_pct_of_pool: 5 }], total: 1 });
+  const rounds = block({ id: "E2", title: "Where profiles were rejected", sql: "select drop_stage, count(*) from shares group by drop_stage", columns: ["round_of_rejection", "rejected_profiles", "people", "pct_of_rejections", "rejected_in_all"], rows: [
+    { round_of_rejection: "Resume / profile screening", rejected_profiles: 12, people: 9, pct_of_rejections: 48, rejected_in_all: 25 },
+    { round_of_rejection: "Technical round 1", rejected_profiles: 8, people: 7, pct_of_rejections: 32, rejected_in_all: 25 },
+    { round_of_rejection: "HR round", rejected_profiles: 5, people: 5, pct_of_rejections: 20, rejected_in_all: 25 },
+  ], total: 3 });
+  const head = "**2** students hired so far (**3** placements at **2** companies) [E1]. Most were rejected at **résumé / profile screening**: **12** of **25** [E2]. **Zorvik Talmane** was hired 2 times [E3].";
+  const a = composeAnswer("how many got placed and where are the rest rejected", "analysis", [sum, rounds, hires], [], head);
+  assert.doesNotMatch(a, /Here is what the data shows/);
+  assert.match(a, /\*\*Placements:\*\* 40 pool people, 5% placed out of pool \[E1\]/, "only the cells the head did not give; a share keeps its % sign");
+  assert.doesNotMatch(a, /Resume \/ profile screening: 12/, "a group the head gave is not listed again");
+  assert.match(a, /\* Technical round 1: 8 rejected profiles, 7 people, 32% of rejections \[E2\]/);
+  assert.doesNotMatch(a, /25 rejected in all/, "a total the head gave is not said again, nor on every row");
+  assert.match(a, /\*\*Quillon Arde\*\*: Orbit Pay/);
+  assert.doesNotMatch(a, /\*\*Zorvik Talmane\*\*:/, "a person the head named is not listed again");
+  assert.doesNotMatch(a, /\(2 people/, "the head gave the counts");
+  // the share of a count the head printed from the same table is not said again; zeros after a row's first number are left out
+  const stand = block({ id: "E5", title: "Profiles sent: where they stand now", columns: ["profiles", "people", "hired", "hired_pct", "rejected", "rejected_pct", "on_hold", "on_hold_pct"], rows: [{ profiles: 40, people: 31, hired: 2, hired_pct: 5, rejected: 9, rejected_pct: 22.5, on_hold: 0, on_hold_pct: 0 }], total: 1 });
+  const sent = block({ id: "E6", title: "Companies we sent profiles to", sql: "select company, count(*) from shares group by company", columns: ["company", "profiles_sent", "hired", "rejected"], rows: [{ company: "Nimbus Labs", profiles_sent: 7, hired: 0, rejected: 0 }, { company: "Orbit Pay", profiles_sent: 4, hired: 0, rejected: 3 }], total: 2 });
+  const s = composeAnswer("where do the profiles sent stand", "analysis", [stand, sent], [], "**40** profiles were sent: **2** hired and **9** rejected [E5].");
+  assert.match(s, /\*\*Profiles sent: where they stand now:\*\* 31 people \[E5\]\./);
+  assert.doesNotMatch(s, /5% hired|22\.5%/);
+  assert.match(s, /\* Nimbus Labs: 7 profiles sent \[E6\]/);
+  assert.match(s, /\* Orbit Pay: 4 profiles sent, 3 rejected \[E6\]/);
+  assert.doesNotMatch(s, /\b0 hired/);
+  // with no head, the zeros stay: the table is the whole answer
+  assert.match(composeAnswer("where do the profiles sent go", "aggregate", [sent]), /\* Nimbus Labs: 7 profiles sent, 0 hired, 0 rejected \[E6\]/);
+});
+ok("a total on every row is said once; the rows left out are not counted; one of a thing is singular", () => {
+  const many = block({ id: "E1", title: "Rejections by company", sql: "select company, count(*) from shares group by company", columns: ["company", "rejected", "rejected_in_all"], rows: Array.from({ length: 10 }, (_, i) => ({ company: `Firm ${i + 1}`, rejected: 10 - i, rejected_in_all: 55 })), total: 10 });
+  const a = composeAnswer("rejections by company", "aggregate", [many]);
+  assert.match(a, /\nIn all: 55 rejected in all \[E1\]\./);
+  assert.match(a, /\* Firm 1: 10 rejected \[E1\]/);
+  assert.match(a, /…and the rest in the table below/);
+  assert.doesNotMatch(a, /\d+ more in the table/);
+  const two = block({ id: "E1", title: "Placements by company", sql: "select company, count(*) from shares group by company", columns: ["company", "placements", "people"], rows: [{ company: "Nimbus Labs", placements: 2, people: 2 }, { company: "Orbit Pay", placements: 1, people: 1 }], total: 2 });
+  assert.match(composeAnswer("placements by company", "aggregate", [two]), /\* Orbit Pay: 1 placement, 1 person \[E1\]/);
+});
+ok("a fact the head already gives is not added again", () => {
+  const fact = { line: "**Hired:** Zorvik Talmane [E3].", said: (t: string) => t.includes("Zorvik Talmane") };
+  const a = composeAnswer("who got hired", "list", [hires], [fact], "**Zorvik Talmane** and Quillon Arde were hired [E3].");
+  assert.doesNotMatch(a, /\*\*Hired:\*\*/);
+  assert.match(a, /^\*\*You could ask next\*\*/, "the head said it all: only the next questions follow");
+});
+ok("a rate is shown with the pair it really is", () => {
+  const b = block({ id: "E1", title: "Placements", columns: ["placements", "people_hired", "pool_people", "placed_pct_of_pool"], rows: [{ placements: 25, people_hired: 24, pool_people: 500, placed_pct_of_pool: 4.8 }], total: 1 });
+  assert.equal(rateOf(b), "Placed of pool: 4.8% (24 of 500) [E1].");
+});
+
 // ── plain words ──
 ok("codes become plain words, links keep theirs", () => {
   assert.equal(plainCodes("12 are in_process and 3 no_show"), "12 are in company rounds and 3 did not attend");
   assert.equal(plainCodes("see [resume](https://files.example.com/a_b_c.pdf)"), "see [resume](https://files.example.com/a_b_c.pdf)");
   assert.equal(plainCodes("count_distinct uid"), "different user ID");
+  // short forms keep their capitals (2026-12-27)
+  assert.equal(plainCodes("the avg_role_pay_lpa is 9"), "the average role pay LPA is 9");
+  assert.equal(plainCodes("ctc_min and crp_lines"), "CTC from (LPA) and CRP lines");
 });
 ok("a short form is explained once", () => {
   const e = new Explainer();

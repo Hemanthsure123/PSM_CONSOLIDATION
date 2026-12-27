@@ -8,6 +8,7 @@
  * how many…", "1. … 2. …"). "People with React and Node", "compare hired and rejected" or "between October and November"
  * stay ONE question, because one plan answers them better. Pure (selftested).
  */
+import { periodAsked } from "./periods";
 
 export interface AskPart {
   /** The ask as the person would type it on its own. */
@@ -17,11 +18,11 @@ export interface AskPart {
 }
 
 /** Words that start a new question. */
-const ASK_START = String.raw`(?:how|who|whom|whose|which|what|whats|what's|why|when|where|is|are|was|were|do|does|did|can|could|should|will|has|have|list|show|give|tell|share|send|find|get|any|anyone|anybody)`;
+const ASK_START = String.raw`(?:how|who|whom|whose|which|what|whats|what's|why|when|where|is|are|was|were|do|does|did|can|could|should|will|has|have|list|show|give|tell|share|send|find|get|any|anyone|anybody|let me know|let us know)`;
 /** Requests that carry no subject of their own ("tell me", "please"): a prefix of only these words is not context. */
 const EMPTY_PREFIX = /^(?:(?:please|pls|can you|could you|kindly|i want to know|i need|i would like|i'd like|tell me|give me|show me|let me know|quick(?:ly)?|also|and|so|ok|okay|hey|hi|hello)\b[\s,:;-]*)*$/i;
 /** A follow-up word that points back at the previous answer ("there" as a place, not "are there"; "it" as an object). */
-const BACK_REFERENCE = /\b(?:them|they|those|these|their|theirs|that one|those ones|these ones|same ones|of them|among them|each|both|either)\b|(?<!\b(?:is|are|was|were|be|been)\s)\bthere\b|\b(?:cleared|reached|passed|failed|split|break|show|chart|draw|plot|explain|mean)\s+it\b|\b(?:is|was) (?:that|this|it)\b/i;
+const BACK_REFERENCE = /\b(?:them|they|those|thoose|thse|these|theese|their|theirs|he|him|his|she|her|hers|that one|those ones|these ones|same ones|of them|among them|each|both|either)\b|(?<!\b(?:is|are|was|were|be|been)\s)\bthere\b|\b(?:cleared|reached|passed|failed|split|break|show|chart|draw|plot|explain|mean|fix|check|solve|improve|handle|change|about)\s+it\b|\b(?:is|was) (?:that|this|it)\b/i;
 /** A period said once for the whole message ("… and how many profiles did we send this month"). */
 const PERIOD = /\b(?:today|tomorrow|yesterday|this (?:week|month|year)|last (?:week|month|year)|next (?:week|month)|so far|till now|(?:in|for|during) (?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:tember)?|sept|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?: 20\d\d)?|in 20\d\d)\b[.?!\s]*$/i;
 const HAS_PERIOD = /\b(?:today|tomorrow|yesterday|week|month|year|so far|till now|jan(?:uary)?|feb(?:ruary)?|march|april|june|july|aug(?:ust)?|sep(?:tember)?|sept|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|20\d\d)\b/i;
@@ -116,8 +117,16 @@ export function splitQuestion(raw: string): AskPart[] {
   let parts = merged.slice(0, MAX_PARTS);
   if (merged.length > MAX_PARTS) parts[MAX_PARTS - 1] = merged.slice(MAX_PARTS - 1).join(" and ");
   // a period said once at the end belongs to every ask that names none ("how many applications and how many profiles this month")
-  const last = PERIOD.exec(parts[parts.length - 1])?.[0]?.replace(/[.?!\s]+$/, "");
-  if (last && !/^\s*so far|till now/i.test(last)) parts = parts.map((p, i) => (i < parts.length - 1 && !HAS_PERIOD.test(p) && !BACK_REFERENCE.test(p) ? `${p.replace(/[?.!\s]+$/, "")} ${last}` : p));
+  // (2026-12-26: read by periods.ts too, so "from 1 to 15 dec", "since 1 nov", "in Q4" and "in oct and nov" carry whole, not
+  // "in oct" alone; a bare month name still needs its "in", as before)
+  const tail = parts[parts.length - 1].replace(/[.?!\s]+$/, "");
+  const lp = periodAsked(tail);
+  const said = lp && lp.kind !== "all" && tail.toLowerCase().endsWith(lp.said.toLowerCase()) && (lp.kind !== "month" || /^(?:in|for|during)\b|\bmonth$/i.test(lp.said)) ? lp.said : "";
+  // with the word that leads into it, as typed: "How many applications in Q4 2026?", not "How many applications Q4 2026?"
+  // (2026-12-26 self-test: the reader's said starts at the quarter or the "first half")
+  const led = said ? (new RegExp(String.raw`(?:\b(?:in|for|during|over)\s+(?:the\s+)?)?${said.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i").exec(tail)?.[0] ?? said) : "";
+  const last = led || PERIOD.exec(parts[parts.length - 1])?.[0]?.replace(/[.?!\s]+$/, "");
+  if (last && !/^\s*so far|till now/i.test(last)) parts = parts.map((p, i) => (i < parts.length - 1 && !HAS_PERIOD.test(p) && !periodAsked(p) && !BACK_REFERENCE.test(p) ? `${p.replace(/[?.!\s]+$/, "")} ${last}` : p));
   // a period or subject said once at the start ("in October: how many … and who …")
   const lead = /^(?:in|for|during|at|about|regarding|with)\s+[^,:]{2,40}[,:]\s+/i.exec(parts[0])?.[0];
   if (lead) parts = parts.map((p, i) => (i > 0 && !p.toLowerCase().includes(lead.replace(/[,:\s]+$/, "").toLowerCase()) ? `${lead.replace(/[:\s]+$/, ",").replace(/,?$/, ",")} ${p}` : p));
@@ -160,10 +169,16 @@ export function perEntity(question: string, names: string[]): AskPart[] | null {
 }
 
 /** What kind of answer an ask wants: asks of the same kind are answered together by one plan ("how many sent and how many hired"). */
-export type AskKind = "count" | "list" | "why" | "status" | "define" | "yesno" | "other";
+export type AskKind = "count" | "list" | "why" | "status" | "define" | "yesno" | "modify" | "other";
 
 export function askKind(text: string): AskKind {
   const t = text.toLowerCase().replace(/^(?:please|pls|can you|could you|tell me|give me|show me|let me know)\s+/, "").trim();
+  // "go with only december data", "only december": changes the question before, not a new ask (2026-12-26)
+  if (/^(?:(?:no|ok|okay|so|then|now|but|and)\s+)*(?:go with|use|consider|keep)\s+(?:only\s+|just\s+)?(?:the\s+)?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|this month|last month)\w*(?:\s+20\d\d)?(?:\s+(?:data|numbers|only))?[.!?]*$/.test(t)) return "modify";
+  // any other period said the same way: "go with only 1-15 dec data", "use Q4 numbers", "keep the first half of december" (2026-12-26)
+  const mod = /^(?:(?:no|ok|okay|so|then|now|but|and)\s+)*(?:go with|use|consider|keep)\s+(?:only\s+|just\s+)?(?:the\s+)?(.+?)(?:\s+(?:data|numbers|only))?[.!?]*$/.exec(t);
+  const per = mod ? periodAsked(mod[1]) : null;
+  if (mod && per && per.kind !== "all" && !mod[1].replace(per.said, " ").replace(/\b(?:the|of|from|for|in|during)\b/g, " ").trim()) return "modify";
   if (/^(?:what(?:'s| is| are| does| do)\s+(?:an?\s+|the\s+)?["'“]?[a-z0-9 +/.-]{2,30}?["'”]?\s+(?:mean|means|stand for|stands for)\b|define\b|meaning of\b|what(?:'s| is) (?:an?|the) (?:tr ?-?\d|hr round|no.?show|ctc|lpa|oa)\b|what is (?:tr ?-?\d|ctc|lpa|oa)\b)/.test(t)) return "define";
   if (/\b(?:how many|how much|number of|count of|total|percentage|percent|rate|average|pool size|size of)\b/.test(t.split(/\s+/).slice(0, 7).join(" "))) return "count";
   if (/^(?:why|what (?:are|is|were|was) (?:the )?(?:main |top |common |biggest |key )?(?:[\w-]+ ){0,3}reasons?\b|reasons?\b|where do\b|where did\b|at which (?:round|stage))/.test(t)) return "why";
@@ -175,6 +190,27 @@ export function askKind(text: string): AskKind {
 
 /** Small talk before the real asks ("hi, i am new here, …"): not an ask of its own. */
 const PREAMBLE = /^(?:hi|hey|hello|ok|okay|so|i am new(?: here)?|i'm new(?: here)?|new here|quick question|one more thing|thanks|thank you)\b[^?]{0,30}$/i;
+/** Words around a short subject that are not part of it ("ok so moengage?"). */
+const FILLER = /\b(?:please|pls|plz|ok|okay|so|hi|hey|hello|thanks|thank you|got it|cool|great|nice|hmm|fine|sure|right|yes|no|wait|also|and|now|then|but|just)\b/gi;
+/**
+ * "Moengage conversion? how many we sent vs got hired, and how did u calculate the %": a short first piece with no ask word of
+ * its own (1 to 4 words, past the filler) is the subject of the asks after it, not an ask (2026-12-27, v-n007: split, the
+ * first piece went to the AI planner and the second lost MoEngage and got the overall rate).
+ */
+function topicPiece(text: string): string {
+  const t = text.replace(/[?.!:\-–—\s]+$/, "").trim();
+  if (!t || new RegExp(`\\b${ASK_START}\\b`, "i").test(t) || PREAMBLE.test(t)) return "";
+  const rest = t.replace(FILLER, " ").replace(/\s+/g, " ").trim();
+  const n = rest ? rest.split(" ").length : 0;
+  return n >= 1 && n <= 4 && (rest.match(/[a-z]/gi) ?? []).length >= 3 ? t : "";
+}
+/**
+ * "most applied company in oct, how many we shared": a bare "how many we sent / shared" has no subject of its own and asks
+ * about the one before it (2026-12-27: split, it lost the company and got every profile we ever sent).
+ */
+const BARE_SENT = /^(?:and\s+)?how many(?: (?:profiles?|cvs?|resumes?|candidates?|people|students?))? (?:did |have |had |do )?(?:we|u|you) (?:sen[dt]|shared?|forwarded?)(?: (?:to )?(?:it|them|there|that company))?(?: (?:that month|then|in it))?[?.!\s]*$/i;
+/** "…, and show the formula", "how did you calculate it": the working of the ask before it, not an ask of its own (2026-12-27) */
+const BARE_HOW = /^(?:and\s+)?(?:(?:pls|please)\s+)?(?:(?:show|give|tell|share)(?: me| us)? (?:the |your |that )?(?:formula|calculation|working|maths?)|how (?:did|do|was|is|were) (?:u|you|it|this|that|they) (?:calculat\w*|comput\w*|work(?:ed)? (?:it |this |that )?out|arriv\w* at|get (?:it|this|that))(?: (?:it|this|that|the (?:%|percent\w*|rates?|numbers?)))?)[?.!\s]*$/i;
 
 export interface AskPlan {
   /** single: one ask · joint: several asks of one kind, answered by one plan (and checked for each) · split: answered one by one */
@@ -195,11 +231,19 @@ export function analyzeAsks(raw: string): AskPlan {
   const groups: AskPart[] = [];
   for (const p of pieces) {
     const bare = askKind(p.text) === "yesno" && words(p.text) <= 6 && !/[A-Z0-9]/.test(p.text.slice(1)) && !/\b(?:interviews?|tr ?-?\d|rounds?|applications?|roles?|openings?|week|month|today|tomorrow)\b/i.test(p.text);
-    if (groups.length && (p.dependsOnPrevious || bare)) groups[groups.length - 1] = { text: `${groups[groups.length - 1].text.replace(/[?.!\s]+$/, "")} and ${p.text.charAt(0).toLowerCase()}${p.text.slice(1)}`, dependsOnPrevious: false };
+    if (groups.length && (p.dependsOnPrevious || bare || BARE_SENT.test(p.text.trim()) || BARE_HOW.test(p.text.trim()))) groups[groups.length - 1] = { text: `${groups[groups.length - 1].text.replace(/[?.!\s]+$/, "")} and ${p.text.charAt(0).toLowerCase()}${p.text.slice(1)}`, dependsOnPrevious: false };
     else groups.push({ ...p, dependsOnPrevious: false });
   }
-  if (groups.length < 2) return { mode: "joint", parts: pieces };
+  // the kinds as before, the subject piece included: a short subject before two different asks still splits them
   const kinds = groups.map((g) => askKind(g.text));
+  // the short subject first goes into the next ask ("Moengage conversion: how many we sent vs got hired, …") and in front of
+  // every later ask that doesn't name it (a definition needs no subject); with one ask left, the message is one ask (2026-12-27)
+  const topic = groups.length > 1 && kinds[1] !== "define" ? topicPiece(groups[0].text) : "";
+  if (topic) {
+    const rest = groups.slice(1).map((g, i) => ((i === 0 || !g.text.toLowerCase().includes(topic.toLowerCase())) && kinds[i + 1] !== "define" ? { ...g, text: `${topic}: ${g.text.charAt(0).toLowerCase()}${g.text.slice(1)}` } : g));
+    groups.splice(0, groups.length, ...rest);
+  }
+  if (groups.length < 2) return { mode: "joint", parts: pieces };
   const mixed = new Set(kinds).size > 1 || kinds.includes("define");
   return mixed ? { mode: "split", parts: groups } : { mode: "joint", parts: pieces };
 }

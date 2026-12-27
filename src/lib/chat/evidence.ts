@@ -113,6 +113,18 @@ export function countsOf(rows: Record<string, unknown>[], columns: string[], tot
   return Object.keys(out).length ? out : undefined;
 }
 
+/**
+ * How many different people a list holds, by uid when every row has one, else by name: a person hired by two companies is
+ * two rows and one person (2026-12-27: "(25 people)" was written over 25 hires of 24 people). Undefined for a table of
+ * groups. Only for a complete list: the caller checks that nothing was cut. Pure.
+ */
+export function peopleIn(rows: Record<string, unknown>[]): number | undefined {
+  if (!rows.length || !("name" in rows[0])) return undefined;
+  const byUid = "uid" in rows[0] && rows.every((r) => r.uid !== null && r.uid !== undefined && r.uid !== "");
+  const keys = new Set(rows.map((r) => (byUid ? String(r.uid) : String(r.name ?? "").trim().toLowerCase())).filter(Boolean));
+  return keys.size || undefined;
+}
+
 /** True when a query's own LIMIT cut the list ("top 3"): its rows are not everything. Pure. */
 export function cutByLimit(sql: string, rows: number): boolean {
   const m = /\blimit (\d+)\s*$/i.exec(sql) ?? /\bfetch first (\d+) rows with ties\s*$/i.exec(sql);
@@ -154,8 +166,19 @@ export function overviewLead(blocks: EvidenceBlock[]): string {
     return none.length === 1 && Number(none[0].rows[0].profiles_sent) === 0 ? `We have not sent any profile to ${none[0].title.split(":")[0]} yet [${none[0].id}].` : "";
   }
   const n = (k: string) => o.row[k] || 0;
-  const parts = [n("selected") ? `${n("selected")} hired` : "none hired", ...([["rejected", "rejected"], ["still_active", "still active"], ["on_hold", "on hold"], ["role_closed_without_result", "closed by the company before a result"], ["no_show", "no-show"]] as const).filter(([k]) => n(k)).map(([k, w]) => `${n(k)} ${w}`)];
-  return `We sent ${n("profiles_sent")} ${n("profiles_sent") === 1 ? "profile" : "profiles"} to ${o.company}: ${parts.join(", ")} [${o.id}].`;
+  // in the company's rounds and sent with no reply yet, apart, when the overview has them (2026-12-27); "still active" otherwise
+  const split = "in_company_rounds" in o.row || "sent_no_reply_yet" in o.row;
+  const words: Array<[string, string]> = [
+    ["rejected", "rejected"],
+    ...(split ? ([["in_company_rounds", "in the company's rounds now"], ["sent_no_reply_yet", "sent with no reply yet"]] as Array<[string, string]>) : ([["still_active", "still active"]] as Array<[string, string]>)),
+    ["on_hold", "on hold"],
+    ["role_closed_without_result", "closed by the company before a result"],
+    ["no_show", "no-show"],
+  ];
+  const parts = [n("selected") ? `${n("selected")} hired` : "none hired", ...words.filter(([k]) => n(k)).map(([k, w]) => `${n(k)} ${w}`)];
+  // a person sent for two roles is one person: said next to the profiles, so "33 people" is never read for 28 (2026-12-27)
+  const people = n("people") && n("people") < n("profiles_sent") ? `, ${n("people")} different people (some went for more than one role)` : "";
+  return `We sent ${n("profiles_sent")} ${n("profiles_sent") === 1 ? "profile" : "profiles"} to ${o.company}${people}: ${parts.join(", ")} [${o.id}].`;
 }
 
 /** "Placement rate: 4.7% (23 of 493)" from a one-row block with a percentage and the two numbers it is made of. Pure. */
@@ -166,8 +189,14 @@ export function rateOf(b: EvidenceBlock): string {
   if (!pc) return "";
   const p = Number(r[pc]);
   const nums = b.columns.filter((c) => c !== pc && !/pct|percent|rate/.test(c)).map((c) => ({ c, v: Number(r[c]) })).filter((x) => Number.isFinite(x.v) && x.v > 0);
-  for (const a of nums) for (const w of nums) if (a !== w && a.v <= w.v && Math.abs((a.v / w.v) * 100 - p) <= 0.6)
-    return `${pc.replace(/_/g, " ").replace(/\b(pct|percent|percentage)\b/, "").trim().replace(/^./, (x) => x.toUpperCase())}: ${p}% (${a.v.toLocaleString("en-IN")} of ${w.v.toLocaleString("en-IN")}) [${b.id}].`;
+  // the pair closest to the rate, not the first one near it: 4.8% of a pool of 500 is 24 people hired, and the first pair
+  // within 0.6 points was 25 placements of 500 (2026-12-27: "Placed of pool: 4.8% (25 of 500)" was wrong)
+  let best: { a: number; w: number; gap: number } | null = null;
+  for (const a of nums) for (const w of nums) {
+    const gap = Math.abs((a.v / w.v) * 100 - p);
+    if (a !== w && a.v <= w.v && gap <= 0.6 && (!best || gap < best.gap)) best = { a: a.v, w: w.v, gap };
+  }
+  if (best) return `${pc.replace(/_/g, " ").replace(/\b(pct|percent|percentage)\b/, "").replace(/\s+/g, " ").trim().replace(/^./, (x) => x.toUpperCase())}: ${p}% (${best.a.toLocaleString("en-IN")} of ${best.w.toLocaleString("en-IN")}) [${b.id}].`;
   return "";
 }
 
@@ -179,7 +208,7 @@ export function safeLead(blocks: EvidenceBlock[]): string {
   if (!b || b.tool === "search") return "";
   const title = b.title.replace(/[.:]\s*$/, "");
   if (b.columns.includes("name")) return b.people !== undefined ? `${title}: ${b.people} ${b.people === 1 ? "person" : "people"} [${b.id}].` : "";
-  // "Rakesh 3, Faraaz 2, Gaurav 1 (not recorded: 17)"
+  // "Orrin 3, Tamsel 2, Vireo 1 (not recorded: 17)"
   const [group, count, ...more] = b.columns;
   if (b.rows.length > 1 && count && more.every((c) => b.rows.every((r) => Number(r[c]) === Number(r[count]))) && !b.truncated && b.rows.length >= b.total && b.rows.every((r) => Number.isFinite(Number(r[count])))) {
     const named = b.rows.filter((r) => r[group] !== null && r[group] !== "");

@@ -42,6 +42,24 @@ function comingUp(question: string, blocks: EvidenceBlock[]): KeyFact[] {
   });
 }
 
+/**
+ * "How is the Run AI Intelligence process going?": the people in the company's rounds whose next step has no date yet or who
+ * wait for a result, by name (2026-12-27 review: the answer said "3 profiles are in company rounds" and named only one of them).
+ * comingUp names the dated ones; when none has a date, this names the people in rounds, up to 6, with no count made up in code.
+ */
+function inRoundsNow(question: string, blocks: EvidenceBlock[]): KeyFact[] {
+  if (!/\bhow (?:is|are)\b|\bstatus\b|\bupdate\b|\bgoing\b|\bprocess\b|\bprogress\b|\bin (?:the )?rounds?\b|\bwhere (?:do|does|are|is)\b/i.test(question)) return [];
+  const b = blocks.find((x) => x.tool === "company" && x.title.endsWith("interviews coming up or waiting for a result") && x.columns.includes("name") && x.columns.includes("result") && !x.error);
+  // a dated interview is the line that matters most, and comingUp says it: this one only when nothing has a date
+  if (!b || b.rows.some((r) => r.result === "upcoming")) return [];
+  const by = new Map<string, string>();
+  for (const r of b.rows) if (str(r.name) && (r.result === "to_be_scheduled" || r.result === "result_awaited") && !by.has(str(r.name))) by.set(str(r.name), [str(r.round), (plainWord("result", r.result) ?? "").toLowerCase()].filter(Boolean).join(", "));
+  if (!by.size) return [];
+  const names = [...by.keys()];
+  const shown = names.slice(0, 6);
+  return [{ line: `**In the company's rounds now:** ${shown.map((n) => `${n}${by.get(n) ? ` (${by.get(n)})` : ""}`).join("; ")}${names.length > shown.length ? "; and others in the table below" : ""} [${b.id}].`, said: (a) => shown.every((n) => normalize(a).includes(normalize(n))) }];
+}
+
 /** The results companies still owe us: the nearest thing to an offer in "how do we increase placements". */
 function resultsDue(blocks: EvidenceBlock[]): KeyFact[] {
   const b = blocks.find((x) => x.tool === "placement" && x.title.startsWith("Interviews held, result still awaited"));
@@ -171,7 +189,7 @@ function roles(blocks: EvidenceBlock[]): KeyFact[] {
   return [{ line: `${[...by].map(([c, rs]) => `* **${c}**: ${uniq(rs).join("; ")} [${b.id}]`).join("\n")}`, said: (a) => names.filter((n) => normalize(a).includes(normalize(n))).length >= names.length * 0.8 }];
 }
 
-/** "Rakesh has the most hires, 3" while 17 hires have no mentor written down: the reader must know. */
+/** "Orrin has the most hires, 3" while 17 hires have no mentor written down: the reader must know. */
 function notRecorded(blocks: EvidenceBlock[]): KeyFact[] {
   if (blocks.length !== 1) return [];
   const b = blocks[0];
@@ -377,6 +395,10 @@ export function topLine(question: string, blocks: EvidenceBlock[]): string {
 function resumeLinks(blocks: EvidenceBlock[]): KeyFact[] {
   const b = blocks.find((x) => x.columns.includes("resume_url") && x.rows.length && !x.error);
   if (!b) return [];
+  // the ranking list names its résumé columns resume_company / resume_via / resume_on (2026-12-27)
+  const co = (u: Record<string, unknown>) => str(u.company ?? u.resume_company);
+  const via = (u: Record<string, unknown>) => str(u.via ?? u.resume_via);
+  const on = (u: Record<string, unknown>) => str(u.on_date ?? u.resume_on);
   const files = new Map<string, { name: string; url: string; uses: Array<Record<string, unknown>> }>();
   for (const r of b.rows) {
     const url = str(r.resume_url);
@@ -388,20 +410,40 @@ function resumeLinks(blocks: EvidenceBlock[]): KeyFact[] {
   }
   const people = uniq([...files.values()].map((f) => f.name));
   const one = people.length === 1;
-  // newest first; one person: up to 20 applications, everyone else: up to 30 people
-  const latest = (f: { uses: Array<Record<string, unknown>> }) => f.uses.map((u) => str(u.on_date)).sort().pop() ?? "";
-  const shown = [...files.values()].sort((a, b) => latest(b).localeCompare(latest(a))).filter((f) => people.slice(0, 30).includes(f.name)).slice(0, one ? 20 : 40);
-  const how = (u: Record<string, unknown>) => (str(u.via) === "sent_by_us" ? "sent by us" : "applied");
+  // one person's files on record ("Resume files on record"): how many DIFFERENT files, and the companies that hired them
+  const count = blocks.find((x) => x.columns.includes("resume_files") && x.rows.length && !x.error)?.rows[0];
+  const hiredAt = new Set(str(count?.hired_at).split(",").map((s) => normalize(s.trim())).filter(Boolean));
+  // newest first, but for one person the file a hiring company saw comes first, then the latest file we sent (2026-12-27: the
+  // newest five were applications, and the résumé that got the offer was not among them)
+  const latest = (f: { uses: Array<Record<string, unknown>> }) => f.uses.map(on).sort().pop() ?? "";
+  const latestSent = (f: { uses: Array<Record<string, unknown>> }) => f.uses.filter((u) => via(u) === "sent_by_us").map(on).sort().pop() ?? "";
+  const rank = (f: { uses: Array<Record<string, unknown>> }) => (f.uses.some((u) => via(u) === "sent_by_us" && hiredAt.has(normalize(co(u)))) ? 0 : 1);
+  const newest = [...files.values()].sort((a, b) => latest(b).localeCompare(latest(a)));
+  const sentFirst = one ? newest.filter((f) => latestSent(f)).sort((a, b) => latestSent(b).localeCompare(latestSent(a)))[0] : undefined;
+  const ordered = one ? [...newest].sort((a, b) => rank(a) - rank(b) || (a === sentFirst ? -1 : b === sentFirst ? 1 : 0)) : newest;
+  // one person: up to 5 files, everyone else: up to 30 people
+  const shown = ordered.filter((f) => people.slice(0, 30).includes(f.name)).slice(0, one ? 5 : 40);
+  // how the file was used, only as the data says it: no "applied" made up when the block has no via column
+  const how = (u: Record<string, unknown>) => (via(u) === "sent_by_us" ? "sent by us" : via(u) === "applied" ? "applied" : "");
   const lines = shown.map((f) => {
-    const cos = uniq(f.uses.map((u) => str(u.company))).filter(Boolean);
-    const last = f.uses.map((u) => str(u.on_date)).sort().pop() ?? "";
+    const cos = uniq(f.uses.map(co)).filter(Boolean);
+    const last = f.uses.map(on).sort().pop() ?? "";
     const roles = uniq(f.uses.map((u) => str(u.role))).filter(Boolean);
-    const where = cos.length ? `${cos.slice(0, 3).join(", ")}${cos.length === 1 && roles.length === 1 ? ` (${roles[0]})` : ""}${cos.length > 3 ? ` and ${cos.length - 3} more` : ""}` : "company not recorded";
-    const what = `${where}; ${uniq(f.uses.map(how)).join(" / ")}${last ? ` ${plainDate(last) ?? last}` : ""}`;
-    return one ? `* ${what}: [Open resume](${f.url}) [${b.id}]` : `* **${f.name}**: ${what}: [Open resume](${f.url}) [${b.id}]`;
+    const where = cos.length ? `${cos.slice(0, 3).join(", ")}${cos.length === 1 && roles.length === 1 ? ` (${roles[0]})` : ""}${cos.length > 3 ? ` and ${cos.length - 3} more` : ""}` : "";
+    const used = [uniq(f.uses.map(how)).filter(Boolean).join(" / "), last ? (plainDate(last) ?? last) : ""].filter(Boolean).join(" ");
+    // no company recorded: just the link and the date
+    const what = [where, used].filter(Boolean).join("; ");
+    const link = `[Open resume](${f.url}) [${b.id}]`;
+    return one ? `* ${what ? `${what}: ` : ""}${link}` : `* **${f.name}**${what ? `: ${what}` : ""}: ${link}`;
   });
   const total = b.total > b.rows.length ? b.total : b.rows.length;
-  const more = people.length > 30 || files.size > shown.length || total > b.rows.length ? `\nThe rest are in the table below (${total.toLocaleString("en-IN")} in all).` : "";
+  const filesInAll = count ? Number(count.resume_files) : NaN;
+  const more =
+    people.length > 30 || files.size > shown.length || total > b.rows.length
+      ? Number.isFinite(filesInAll) && one
+        ? `\nThe rest are in the table below (${filesInAll.toLocaleString("en-IN")} different files on record).`
+        : `\nThe rest are in the table below (${total.toLocaleString("en-IN")} in all).`
+      : "";
   return [{ line: `${lines.join("\n")}${more}`, said: (a) => shown.every((f) => a.includes(f.url)) }];
 }
 
@@ -415,7 +457,7 @@ function eachCompany(blocks: EvidenceBlock[]): KeyFact[] {
 }
 
 export function keyFacts(question: string, blocks: EvidenceBlock[]): KeyFact[] {
-  return [...resumeLinks(blocks), ...eachCompany(blocks), ...companyInAll(question, blocks), ...everyone(question, blocks), ...topGroups(question, blocks), ...breakdown(question, blocks), ...mainStage(question, blocks), ...personInterviews(question, blocks), ...hardestRound(question, blocks), ...interviewTotals(question, blocks), ...neverSent(blocks), ...pipeline(blocks), ...period(blocks), ...found(blocks), ...strongest(blocks), ...rateNumbers(blocks), ...sentTo(question, blocks), ...roles(blocks), ...notRecorded(blocks), ...hired(blocks), ...resultsDue(blocks), ...comingUp(question, blocks)].slice(0, 6);
+  return [...resumeLinks(blocks), ...eachCompany(blocks), ...companyInAll(question, blocks), ...inRoundsNow(question, blocks), ...everyone(question, blocks), ...topGroups(question, blocks), ...breakdown(question, blocks), ...mainStage(question, blocks), ...personInterviews(question, blocks), ...hardestRound(question, blocks), ...interviewTotals(question, blocks), ...neverSent(blocks), ...pipeline(blocks), ...period(blocks), ...found(blocks), ...strongest(blocks), ...rateNumbers(blocks), ...sentTo(question, blocks), ...roles(blocks), ...notRecorded(blocks), ...hired(blocks), ...resultsDue(blocks), ...comingUp(question, blocks)].slice(0, 6);
 }
 
 /** The lines an answer still needs ("" when it says everything). */

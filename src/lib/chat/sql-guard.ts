@@ -23,6 +23,7 @@ const ALLOWED_FUNCTIONS = new Set(
     "stddev_samp", "variance", "row_number", "rank", "dense_rank", "ntile", "lag", "lead", "first_value", "last_value",
     "date", "age", "make_date", "to_date", "corr", "sign", "power", "sqrt", "div", "mod", "any", "all", "trunc", "format",
     "array_position", "array_remove", "exists", "lpad", "rpad", "reverse", "starts_with", "jsonb_array_length", "count_if",
+    "string_to_array", "regexp_split_to_array",
   ].map((s) => s.toLowerCase()),
 );
 
@@ -68,7 +69,7 @@ export function guardSql(input: string): GuardResult {
       const name = t.name.toLowerCase();
       if (t.schema) problems.push(`schema-qualified table "${t.schema}.${t.name}" is not allowed; use the entity names`);
       else if (isEntityName(name)) entities.add(name);
-      else if (!ctes.has(name)) problems.push(`"${t.name}" is not an entity (use people, shares, applications, reviews, scores, requirements, events, internal_rounds, feedback)`);
+      else if (!ctes.has(name)) problems.push(`"${t.name}" is not an entity (use people, shares, interviews, applications, job_applications, reviews, scores, requirements, events, internal_rounds, feedback, all_candidates, product_funnel, product_rounds, screening, screening_runs)`);
     },
     call: (c) => {
       const fn = c.function.name.toLowerCase();

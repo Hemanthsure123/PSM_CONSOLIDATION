@@ -34,7 +34,8 @@ const SENTENCES = /(?<=(?:[a-z0-9%)"'”]{2}|[\])*])[.!?])\s+|\n+/i;
 
 /** Calendar dates ("December 7th", "7 Dec", "2026-12-07") are not counts: blanked before numbers are checked. */
 const MONTH = String.raw`(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?`;
-const DATE_RE = new RegExp(String.raw`\b\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?${MONTH}(?=[\s,.)]|$)|\b${MONTH}\s+\d{1,2}(?:st|nd|rd|th)?\b(?!\s*(?:profiles?|shares?|people|candidates|applications|rejections|selections|hires))|\b\d{4}-\d{2}(?:-\d{2})?\b|\b\d{1,2}(?::\d{2})?\s?(?:am|pm)\b`, "gi");
+// a range of days ("this week (21-27 December 2026)") is a date too: its first day was read as a count (2026-12-26)
+const DATE_RE = new RegExp(String.raw`\b\d{1,2}\s*[-–—]\s*\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?${MONTH}(?=[\s,.)]|$)|\b\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?${MONTH}(?=[\s,.)]|$)|\b${MONTH}\s+\d{1,2}(?:st|nd|rd|th)?\b(?!\s*(?:profiles?|shares?|people|candidates|applications|rejections|selections|hires))|\b\d{4}-\d{2}(?:-\d{2})?\b|\b\d{1,2}(?::\d{2})?\s?(?:am|pm)\b`, "gi");
 /** A year ("in 2026", "December 13, 2026", "2026 graduates") is not a count — unless it counts something ("2,026 profiles"). */
 const YEAR_RE = /\b20[2-3]\d\b(?!\s*(?:profiles?|shares?|people|candidates|applications|rejections|selections|hires|reviews|interviews|requirements|openings))/gi;
 export function withoutDates(text: string): string {
@@ -220,8 +221,10 @@ function labelsOf(blocks: EvidenceBlock[]): Label[] {
         if (/pct|percent|rate$/.test(c)) continue; // "selection_rate 1.6" says nothing about "16 selections"
         const n = Number(r[c]);
         if (!Number.isFinite(n)) continue;
-        // "rejections" is also written "rejection" ("107 interviews ended in a rejection", 2026-12-14)
-        for (const w of c.split("_")) if (w.length >= 4) for (const name of w === "selected" ? [w, "hired", "selection"] : w === "active" ? [w, "in company rounds", "in process"] : /^[a-z]{5,}s$/.test(w) && !/ss$/.test(w) ? [w, w.slice(0, -1)] : [w]) add(name, n, "column");
+        // "rejections" is also written "rejection" ("107 interviews ended in a rejection", 2026-12-14). Openings are also called
+        // positions or vacancies, and roles JDs or job posts: "35 available positions" for 35 open roles passed, because no
+        // label was near the number (2026-12-26 chunk-1 leftover)
+        for (const w of c.split("_")) if (w.length >= 4) for (const name of w === "selected" ? [w, "hired", "selection"] : w === "active" ? [w, "in company rounds", "in process"] : w === "openings" ? [w, "opening", "position", "vacancies", "vacancy"] : w === "roles" ? [w, "role", "jds", "job post", "job posting"] : /^[a-z]{5,}s$/.test(w) && !/ss$/.test(w) ? [w, w.slice(0, -1)] : [w]) add(name, n, "column");
       }
     }
   }
@@ -283,6 +286,9 @@ export function misboundNumbers(sentence: string, blocks: EvidenceBlock[], skip:
   for (const f of found) text = text.slice(0, f.start) + " ".repeat(f.end - f.start) + text.slice(f.end);
   // round names the cited table doesn't label by ("cleared Technical round 1 and round 2"): the digit is a name there too
   text = text.replace(/\b(?:rounds?|tr|batch|jd|tier)[ -]?\d\b(?:\s*(?:,|and|&)\s*\d\b(?!\s*(?:people|profiles|interviews|candidates)))*/gi, (m) => " ".repeat(m.length));
+  // the products "Edge 1.0" and "Edge 2.0" are names too (2026-12-26: "in the sheet: Academy assessed, Edge 2.0" next to
+  // "on hold" was flagged as a wrong count)
+  text = text.replace(/\bedge [12]\.0\b/gi, (m) => " ".repeat(m.length));
   const paired = pairedInARow(text, blocks);
   // "for 17 more, no mentor is recorded": the group without a name
   const unnamed = new Set<number>();
@@ -321,7 +327,9 @@ export function misboundNumbers(sentence: string, blocks: EvidenceBlock[], skip:
 export function rowsCalledPeople(sentence: string, blocks: EvidenceBlock[]): string[] {
   const isPeople = (c: string) => /people|persons|candidates/.test(c);
   const out: string[] = [];
-  for (const m of withoutDates(sentence).matchAll(/(?<![\w.])(\d[\d,]*)\s+(?:(?!of\b|out\b|and\b|from\b)[a-z-]+\s+){0,2}?(?:people|persons|candidates)\b/gi)) {
+  // a number never ends in a comma, here and in the checks below: "profiles sent 82, people 61" (a line made from the data)
+  // is 82 profiles and 61 people, not "82 people" (2026-12-26: that line was flagged as a wrong count)
+  for (const m of withoutDates(sentence).matchAll(/(?<![\w.])(\d(?:[\d,]*\d)?)\s+(?:(?!of\b|out\b|and\b|from\b)[a-z-]+\s+){0,2}?(?:people|persons|candidates)\b/gi)) {
     const v = parseNumber(m[1]);
     let wrong = "";
     let right = false;
@@ -343,7 +351,7 @@ export function rowsCalledPeople(sentence: string, blocks: EvidenceBlock[]): str
     if (wrong && !right) out.push(`${m[1]} people (the data has ${m[1]} as "${wrong.replace(/_/g, " ")}", not a number of people: use the people column)`);
   }
   // "the 60 people currently in the pipeline" when 60 is how many already have a result
-  for (const m of withoutDates(sentence).matchAll(/(?<![\w.])(\d[\d,]*)\s+(?:[a-z-]+\s+){0,2}?(?:people|persons|candidates|profiles)\b[^.;:()\d]{0,20}?\b(?:currently|now|still|right now)\b[^.;:()\d]{0,30}?\b(?:pipeline|process|rounds?|waiting|interviewing)\b/gi)) {
+  for (const m of withoutDates(sentence).matchAll(/(?<![\w.])(\d(?:[\d,]*\d)?)\s+(?:[a-z-]+\s+){0,2}?(?:people|persons|candidates|profiles)\b[^.;:()\d]{0,20}?\b(?:currently|now|still|right now)\b[^.;:()\d]{0,30}?\b(?:pipeline|process|rounds?|waiting|interviewing)\b/gi)) {
     const v = parseNumber(m[1]);
     const cols = blocks.flatMap((b) => [...b.rows, ...(b.totals ? [b.totals as Record<string, unknown>] : [])].flatMap((r) => b.columns.filter((c) => r[c] !== null && r[c] !== "" && Number(r[c]) === v)));
     if (cols.length && cols.every((c) => /with_a_result|rejected|cleared|interviewed|held/.test(c))) out.push(`${m[1]} people now in process (the data has ${m[1]} as "${cols[0].replace(/_/g, " ")}")`);
@@ -357,7 +365,7 @@ export function rowsCalledPeople(sentence: string, blocks: EvidenceBlock[]): str
       if (!active.includes(v) && active.reduce((sum, n) => sum + n, 0) !== v) out.push(`${m[1]} still active (the data has ${active.slice(0, 3).join(" / ")})`);
     }
   // "17 people rejected out of 23" when 23 are interviews: both sides of the pair must be people
-  for (const m of withoutDates(sentence).matchAll(/(?<![\w.])\d[\d,]*\s+(?:[a-z-]+\s+){0,2}?(?:people|persons|candidates)\b[^.;:()\d]{0,40}?\b(?:out of|of)\s+(?:the\s+|all\s+)?(\d[\d,]*)(?!\s*(?:[a-z-]+\s+)?(?:interviews?|rejections?|results?|profiles?|rounds?|companies|roles?|%|\.\d))/gi)) {
+  for (const m of withoutDates(sentence).matchAll(/(?<![\w.])\d(?:[\d,]*\d)?\s+(?:[a-z-]+\s+){0,2}?(?:people|persons|candidates)\b[^.;:()\d]{0,40}?\b(?:out of|of)\s+(?:the\s+|all\s+)?(\d[\d,]*)(?!\s*(?:[a-z-]+\s+)?(?:interviews?|rejections?|results?|profiles?|rounds?|companies|roles?|%|\.\d))/gi)) {
     const v = parseNumber(m[1]);
     const withPeople = blocks.filter((b) => b.columns.some(isPeople));
     if (!withPeople.length || blocks.some((b) => b.people === v || b.total === v)) continue;
@@ -367,7 +375,7 @@ export function rowsCalledPeople(sentence: string, blocks: EvidenceBlock[]): str
     if (col) out.push(`out of ${m[1]} people (the data has ${m[1]} as "${col.replace(/_/g, " ")}", not a number of people)`);
   }
   // "10 companies" when every row of the cited lists belongs to one of 9
-  for (const m of withoutDates(sentence).matchAll(/(?<![\w.])(\d[\d,]*)\s+(?:(?!of\b|out\b|and\b|from\b)[a-z-]+\s+){0,2}?companies\b/gi)) {
+  for (const m of withoutDates(sentence).matchAll(/(?<![\w.])(\d(?:[\d,]*\d)?)\s+(?:(?!of\b|out\b|and\b|from\b)[a-z-]+\s+){0,2}?companies\b/gi)) {
     const v = parseNumber(m[1]);
     const lists = blocks.filter((b) => b.counts?.company && b.rows.length >= b.total);
     if (lists.length !== blocks.length || !lists.length) continue;
@@ -499,7 +507,7 @@ export function notTheirs(line: string, blocks: EvidenceBlock[]): { name: string
 export function peopleCalledProfiles(sentence: string, blocks: EvidenceBlock[]): string[] {
   const out: string[] = [];
   const isPeople = (c: string) => /(?:^|_)(?:people|persons|candidates|students)(?:_|$)|^different_people/.test(c);
-  for (const m of withoutDates(sentence).matchAll(/(?<![\w.])(\d[\d,]*)\s+(?:(?!of\b|out\b|and\b)[a-z-]+\s+){0,2}?(profiles?|shares?|applications?)\b/gi)) {
+  for (const m of withoutDates(sentence).matchAll(/(?<![\w.])(\d(?:[\d,]*\d)?)\s+(?:(?!of\b|out\b|and\b)[a-z-]+\s+){0,2}?(profiles?|shares?|applications?)\b/gi)) {
     const v = parseNumber(m[1]);
     const cols = blocks.flatMap((b) => [...b.rows, ...(b.totals ? [b.totals as Record<string, unknown>] : [])].flatMap((r) => b.columns.filter((c) => r[c] !== null && r[c] !== "" && Number(r[c]) === v)));
     if (cols.length && cols.every(isPeople) && !blocks.some((b) => b.total === v)) out.push(`${m[1]} is a number of people, not of ${m[2]}`);
@@ -510,7 +518,7 @@ export function peopleCalledProfiles(sentence: string, blocks: EvidenceBlock[]):
 /** "34 profiles were rejected" when 34 is the number of COMPANIES in a list by company (2026-12-14). */
 export function groupsCalledRows(sentence: string, blocks: EvidenceBlock[]): string[] {
   const out: string[] = [];
-  for (const m of withoutDates(sentence).matchAll(/(?<![\w.])(\d[\d,]*)\s+(?:(?!of\b|out\b|and\b|from\b|different\b)[a-z-]+\s+){0,2}?(people|persons|candidates|profiles|applications|applicants|rejections|selections|hires|interviews|reviews|shares)\b/gi)) {
+  for (const m of withoutDates(sentence).matchAll(/(?<![\w.])(\d(?:[\d,]*\d)?)\s+(?:(?!of\b|out\b|and\b|from\b|different\b)[a-z-]+\s+){0,2}?(people|persons|candidates|profiles|applications|applicants|rejections|selections|hires|interviews|reviews|shares)\b/gi)) {
     const v = parseNumber(m[1]);
     const b = blocks.find((x) => isGroups(x) && x.total === v);
     if (!b || b.people === v || b.columns[0].startsWith(m[2].toLowerCase().replace(/s$/, ""))) continue;

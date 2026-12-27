@@ -4,6 +4,7 @@ import { ENTITIES, GLOSSARY } from "./semantic-model";
 import { askMistral, geminiChoice, mistralOnly, mistralReady } from "./fallback";
 import { MEASURE_FNS, type QuerySpec } from "./dsl";
 import { keyOrder, type ChatKeys } from "./stats";
+import { cachedPlan, hashKey, replayOn, savePlan } from "./replay";
 import type { DataContext } from "./context";
 
 /**
@@ -50,6 +51,16 @@ export interface Plan {
   calls: PlanCall[];
   /** A reply written by code (a definition), shown as it is. */
   reply?: string;
+  /** Recipes (2026-12-25): the reading the plan uses, shown as the first line of the answer ("How I counted: …"). */
+  assume?: string;
+  /** Recipes: what the writer must do with these blocks (kinds of evidence, sizes, an example person). */
+  notes?: string[];
+  /** Recipes: the calls are complete as they are; nothing is added to them (no company funnel, no splits). */
+  exact?: boolean;
+  /** Recipes: which one (its first sentence is written by code from the data: recipeHead). */
+  recipe?: string;
+  /** Recipes: what the code-written first lines need to know (the month, the order, the mode). */
+  meta?: Record<string, unknown>;
 }
 
 export const PLANNER_MODELS = ["gemini-3.1-flash-lite", "gemini-flash-lite-latest", "gemini-2.5-flash"];
@@ -186,7 +197,7 @@ RULES
 - Compare groups ("rejected vs selected", "Oct vs Nov") in ONE query with measure "where" filters, or group_by the dividing field.
   When the asked-for group is empty (e.g. nobody selected), compare with the next stage instead.
 - Time words: today / this week / this month use TODAY given in the request; a week starts on Monday. "November" without a year = the most recent November.
-- Team members (the mentor / actor values below, e.g. Rakesh, Gaurav) are NOT candidates: filter mentor or events.actor.
+- Team members (the mentor / actor values below) are NOT candidates: filter mentor or events.actor.
 - "Which X has the most …": filter X not_null and use limit 5 (not 1) so the answer can compare.
 - A trend or split ("by month", "by round", "by company") → group_by that field, with enough rows (limit 12 or more) so it can be drawn as a chart.
 - A count of a SUBSET ("how many in the fullstack track") also returns its whole as a second measure (count with no "where"), so the answer can say "79 of 493".
@@ -314,6 +325,11 @@ export function normalizePlan(input: unknown): Plan {
       if (out.op === "neq") out.op = "not_in";
     }
     if (out.values != null && !Array.isArray(out.values)) out.values = [out.values];
+    // { op: "eq", values: ["selected"] } has no value, so it read as "is null" and counted 0 hired (2026-12-25)
+    if (out.value == null && Array.isArray(out.values) && out.values.length) {
+      if (out.op === "eq") out.op = "in";
+      if (out.op === "neq") out.op = "not_in";
+    }
     if (Array.isArray(out.sub_filters)) out.sub_filters = (out.sub_filters as Record<string, unknown>[]).map(fixFilter);
     return out;
   };
@@ -362,12 +378,29 @@ export function parsePlanJson(raw: string): Plan {
  */
 const HEDGE_MS = 1400;
 
+/** The planner call (planLive), or for a measurement run with CHAT_PLAN_CACHE set, the plan an earlier run made. */
+export async function plan(ctx: Pick<DataContext, "enums" | "counts">, input: PlanInput, preferKeys: ChatKeys): Promise<{ plan: Plan; raw: string; backup?: boolean }> {
+  if (!process.env.CHAT_PLAN_CACHE) return planLive(ctx, input, preferKeys);
+  // measurement only (replay.ts): the same question in the same chat gets the plan the first run made
+  const key = planKey(input);
+  const hit = cachedPlan(key);
+  if (hit) return { plan: parsePlanJson(hit.raw), raw: hit.raw, ...(hit.backup ? { backup: true } : {}) };
+  if (replayOn()) console.warn(`[plan-cache] miss ${key}: ${input.question.slice(0, 90)}`);
+  const got = await planLive(ctx, input, preferKeys);
+  savePlan(key, got.raw, got.backup);
+  return got;
+}
+
+/** The plan cache's key: the question, the questions before it, who and what it resolved to, and any repair or retry. */
+const planKey = (input: PlanInput): string =>
+  hashKey(JSON.stringify({ q: input.question, before: input.history.slice(-4).map((h) => h.q), resolved: input.resolved, repair: input.repair ?? null, empty: input.empty ?? null }));
+
 /**
  * Hedged: if the first request hasn't answered in HEDGE_MS (p75 of measured planner time), a second identical
  * request starts and the first good reply wins. Cuts the slow tail (a stuck connection, a cold model replica) for
  * the price of a duplicate planner call on ~1 in 4 questions (≈ $0.0007).
  */
-export async function plan(ctx: Pick<DataContext, "enums" | "counts">, input: PlanInput, preferKeys: ChatKeys): Promise<{ plan: Plan; raw: string; backup?: boolean }> {
+async function planLive(ctx: Pick<DataContext, "enums" | "counts">, input: PlanInput, preferKeys: ChatKeys): Promise<{ plan: Plan; raw: string; backup?: boolean }> {
   if (mistralOnly()) return planWithMistral(ctx, input);
   const first = planOnce(ctx, input, preferKeys);
   let timer: ReturnType<typeof setTimeout> | undefined;

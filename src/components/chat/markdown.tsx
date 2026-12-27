@@ -55,17 +55,20 @@ export function parseAnswer(text: string, streaming = false): { blocks: Block[];
   };
 }
 
-const INLINE = /(\[[^\]\n]{1,80}\]\(https?:\/\/[^)\s]+\)|\*\*[^*]+\*\*|`[^`]+`|\[\s*E\s?\d+(?:\s*[,;&]\s*(?:and\s+)?E?\s?\d+)*\s*\])/g;
+// _italic_ (the "How I counted: ..." line under the direct answer, 2026-12-26): only between word edges, so snake_case stays
+// text; no lookbehind (older Safari cannot parse it), the left edge is checked where it is drawn
+const INLINE = /(\[[^\]\n]{1,80}\]\(https?:\/\/[^)\s]+\)|\*\*[^*]+\*\*|`[^`]+`|\[\s*E\s?\d+(?:\s*[,;&]\s*(?:and\s+)?E?\s?\d+)*\s*\]|_(?=[^\s_])[^_\n]{1,599}[^_\s]_(?![\w_]))/g;
 
 function Inline({ text, onSource }: { text: string; onSource: (id: string) => void }) {
   return (
     <>
-      {text.replace(/\s+(?=\[\s*E\s?\d)/g, "").split(INLINE).map((p, i) => {
+      {text.replace(/\s+(?=\[\s*E\s?\d)/g, "").split(INLINE).map((p, i, all) => {
         if (!p) return null;
         const link = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/.exec(p);
         if (link) return safeLink(link[2]) ? <a key={i} href={link[2]} target="_blank" rel="noopener noreferrer" className="underline underline-offset-4 hover:text-white">{link[1]}</a> : <React.Fragment key={i}>{link[1]}</React.Fragment>;
         if (p.startsWith("**") && p.endsWith("**")) return <strong key={i}>{plainWords(p.slice(2, -2))}</strong>;
         if (p.startsWith("`") && p.endsWith("`") && p.length > 2) return <code key={i} className="rounded bg-[var(--raised)] px-1 py-0.5 text-[0.875em]">{p.slice(1, -1)}</code>;
+        if (p.length > 4 && p.startsWith("_") && p.endsWith("_") && !/\w$/.test(all[i - 1] ?? "")) return <em key={i} className="text-[var(--soft)]">{plainWords(p.slice(1, -1))}</em>;
         if (/^\[\s*E/.test(p))
           return (
             <span key={i} className="whitespace-nowrap">

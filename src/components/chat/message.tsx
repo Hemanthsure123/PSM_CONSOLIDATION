@@ -87,6 +87,8 @@ const STATUS: Array<[RegExp, string]> = [
 const statusText = (t?: string) => STATUS.find(([re]) => t && re.test(t))?.[1] ?? "Thinking";
 
 const NONE: Evidence[] = [];
+/** Columns that make a block a list worth showing under the answer. */
+const LIST_LABELS = ["name", "company", "role", "skill", "product", "mentor", "track", "college", "stage", "round", "drop_stage"];
 /** Does the text already name every row of this list? */
 const namesAll = (text: string, b: Evidence) => b.rows.every((r) => text.includes(cellText(r[visibleColumns(b)[0]])));
 
@@ -109,8 +111,12 @@ export const AssistantMessage = React.memo(function AssistantMessage({
 }) {
   const { blocks, next } = React.useMemo(() => parseAnswer(m.text, m.streaming), [m.text, m.streaming]);
   const tables = React.useMemo(() => (m.streaming ? NONE : usedTables(m)), [m]);
-  // the list behind the answer is shown right here when it is the only table, or when the text points to it
-  const lists = tables.filter((b) => b.tool !== "search" && !b.chart && b.rows.length >= 4 && (tables.length === 1 || (b.columns.includes("name") && /\btable below\b|\bfull list\b/i.test(m.text))));
+  // the list behind the answer is shown right here when it is the only table, or when the text points to it: a list of
+  // companies counts as much as a list of people ("the full list is in the table below" with no table: 2026-12-25)
+  const points = /\btable below\b|\bfull list\b|\bin the table\b/i.test(m.text);
+  const lists = tables
+    .filter((b) => b.tool !== "search" && !b.chart && b.rows.length >= 4 && (tables.length === 1 || (points && LIST_LABELS.some((c) => b.columns.includes(c)))))
+    .sort((a, b) => Number(b.columns.includes("name")) - Number(a.columns.includes("name")) || b.rows.length - a.rows.length);
   const list = lists.find((b) => !namesAll(m.text, b)) ?? null;
   const stale = (m.sources ?? []).filter((x) => x.stale);
   // marks and reviews change only when someone acts: the sheets we keep reading say how fresh the answer is

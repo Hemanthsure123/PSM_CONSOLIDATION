@@ -115,10 +115,18 @@ export function canonicalInterview(raw: string): { round: string; type: Intervie
   return null;
 }
 
+/** Round cells that say nothing about the round: "Not reached", "Yes - Available", "NA", "-". */
+const NOTHING = /not reached|availab|^n\/?a$|^-+$/;
+/** A round cell with something written in it (a result, a time, a note), not blank and not one that says nothing. */
+export const says = (value: string): boolean => {
+  const s = String(value ?? "").toLowerCase().replace(/\s+/g, " ").trim();
+  return !!s && !NOTHING.test(s);
+};
+
 /** A round cell of a company sheet → its result; null = the cell says nothing ("Not reached", "Yes - Available"). */
 export function roundResult(value: string): InterviewResult | null {
   const s = value.toLowerCase().replace(/\s+/g, " ").trim();
-  if (!s || /not reached|availab|^n\/?a$|^-+$/.test(s)) return null;
+  if (!s || NOTHING.test(s)) return null;
   if (/requirement closed|position closed/.test(s)) return "closed";
   if (/no.?show|absent|not attend|didn.?t (attend|join)|did not (attend|join)/.test(s)) return "no_show";
   if (/reject|not selected|not cleared|not shortlisted|fail/.test(s)) return "rejected";
@@ -217,18 +225,40 @@ export function buildFacts(input: { shares: FactShare[]; requirements: FactRequi
 
     // Company rounds: the sheet's results, with the schedule's date and prep.
     const rows = new Map<string, InterviewRow & { order: number }>();
+    // the rounds the schedule dates for this profile: such a round took place, whatever the sheet's column order says
+    const booked = new Set(ivs.filter((iv) => iv.day !== null).map((iv) => canonicalInterview(iv.round)?.round));
+    // a hired profile's round cell with something written and no result word ("Final Round: today 7PM"), by its place in the sheet
+    const silent: Array<{ c: NonNullable<ReturnType<typeof canonicalInterview>>; at: number }> = [];
+    let lastWritten = -1;
     let lost = false;
-    for (const r of s.rounds) {
+    for (const [at, r] of s.rounds.entries()) {
       const c = canonicalInterview(r.name);
       let result = c && roundResult(r.value);
-      // rejected once, then "Rejected" typed into the columns after it: those rounds never took place
-      if (lost && result !== "cleared") continue;
+      // 2026-12-27: a column that holds a step's STATUS ("Offline Drive Status: Attended", "Interview status: Done", "Assessment
+      // Status: Received") says the person attended or the step was done, not that they cleared a round: Rapyuta's drive
+      // attendance became a cleared round for the hired people only (5 rounds for someone the sheet gives 4), and Deccan AI's
+      // "Interview status: Done" next to "TR Round 1: Selected" a second interview. Only a decision in it counts.
+      if (/\bstatus\b/i.test(r.name) && result !== "cleared" && result !== "rejected") continue;
+      if (c && says(r.value)) lastWritten = at;
+      // rejected once, then "Rejected" typed into the columns after it: those rounds never took place. Unless the schedule dates
+      // that round (2026-12-27: a BankSathi profile rejected at the assignment had its TR2 on 6 Oct, and the sheet's "TR Round 2:
+      // Rejected" was dropped as a copy)
+      if (lost && result !== "cleared" && !(c && booked.has(c.round))) continue;
       if (result === "rejected") lost = true;
+      if (c && !result && status === "selected" && says(r.value)) silent.push({ c, at });
       if (!c || !result) continue;
       if (PENDING.includes(result) && (status === "closed" || status === "on_hold")) result = status;
       if (PENDING.includes(result) && (status === "rejected" || status === "no_show")) continue; // over: this round never happens
       rows.set(c.round, { shareId: s.id, uid: s.uid, company: s.company, round: c.round, type: c.type, order: c.order, result, on: null, time: "", prep: "", prepBy: "" });
     }
+    // A hired profile's LAST round, written with no result word: they were hired, so they cleared it. Another such round counts
+    // when the schedule dates it (below). 2026-12-27: Documentation.AI's "Final Round: today 7PM" / "today 4PM" for two hired
+    // people; the schedule calls those interviews TR2, and both the sheet's final and the schedule's TR2 were lost.
+    const silentRow = (x: (typeof silent)[number], dated?: Pick<InterviewRow, "on" | "time" | "prep" | "prepBy">) => ({
+      shareId: s.id, uid: s.uid, company: s.company, round: x.c.round, type: x.c.type, order: x.c.order, result: "cleared" as InterviewResult,
+      on: null as string | null, time: "", prep: "", prepBy: "", ...dated,
+    });
+    for (const x of silent) if (x.at === lastWritten && !rows.has(x.c.round)) rows.set(x.c.round, silentRow(x));
     const lastDone = Math.max(0, ...[...rows.values()].filter((r) => ["cleared", "rejected", "result_awaited"].includes(r.result)).map((r) => r.order));
     for (const iv of ivs) {
       const c = canonicalInterview(iv.round);
@@ -246,6 +276,24 @@ export function buildFacts(input: { shares: FactShare[]; requirements: FactRequi
         else if ((cur.result === "to_be_scheduled" || cur.result === "result_awaited") && ["rejected", "cleared", "no_show"].includes(own)) cur.result = own;
         else if (cur.result === "to_be_scheduled" && own === "result_awaited") cur.result = "result_awaited";
         Object.assign(cur, dated.on ? dated : { prep: dated.prep || cur.prep, prepBy: dated.prepBy || cur.prepBy });
+        continue;
+      }
+      // the hired profile's round written with no result word, dated by the schedule under the same name: cleared on that day
+      const same = dated.on && own !== "upcoming" ? silent.find((x) => x.c.round === c.round) : undefined;
+      if (same) {
+        rows.set(c.round, silentRow(same, dated));
+        continue;
+      }
+      // A held schedule round the sheet has no column for, once the sheet has decided rounds for this profile (a later round, or a
+      // final result): the same round under the schedule's own name, not one more interview. It gives its day, time and prep to
+      // the first undated sheet round of its kind instead (2026-12-26: Rapyuta's schedule calls its rounds "Offline drive", "TR3"
+      // and "TR4", the sheet TR1, TR2, Managerial and HR, so a hired person counted 7 cleared interviews where the sheet has 4)
+      if (lastDone > 0 && own !== "upcoming" && own !== "to_be_scheduled" && (c.order < lastDone || status === "selected" || status === "rejected")) {
+        const free = [...rows.values()].filter((r) => r.type === c.type && !r.on).sort((a, b) => a.order - b.order)[0];
+        // or a hired profile's round written with no result word that no row holds yet (the schedule dates it, so it was held)
+        const spare = silent.filter((x) => x.c.type === c.type && !rows.has(x.c.round)).sort((a, b) => a.c.order - b.c.order)[0];
+        if (spare && dated.on && (!free || spare.c.order < free.order)) rows.set(spare.c.round, silentRow(spare, dated));
+        else if (free && dated.on) Object.assign(free, dated);
         continue;
       }
       let result: InterviewResult = own;

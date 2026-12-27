@@ -98,9 +98,22 @@ const HEADERS: Record<string, string> = {
   person_tech_stack: "Their tech stack",
   primary_reason: "Reason",
   crp_month: "CRP month",
+  // columns a code head reads, said plainly when the code writer or a table shows them (2026-12-27: "9 academy sent crps
+  // master", "259 candidate dropped out", "5 past applied")
+  academy_sent_crps_master: "Academy profiles sent (CRPs master)",
+  sheet_rows_read: "Company-sheet rows read",
+  candidate_left: "Profiles where the candidate left",
+  candidate_dropped_out: "Profiles where the candidate dropped out",
+  past_applied: "Past the Applied stage",
 };
 
-/** A column name as a table header. */
+/** A column name as a table header ("avg_role_pay_lpa" → "Average role pay LPA", 2026-12-27: it read "avg role pay lpa"). */
 export function plainHeader(column: string): string {
-  return HEADERS[column] ?? column.replace(/_pct$/, " %").replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
+  return HEADERS[column] ?? column.replace(/_pct$/, " %").replace(/_/g, " ").replace(/\bavg\b/g, "average").replace(/\b(?:lpa|ctc|crp|dsa|hr)\b/g, (w) => w.toUpperCase()).replace(/^./, (c) => c.toUpperCase());
+}
+/** A header inside a sentence: "average role pay LPA", "user ID"; a short form that starts it stays in capitals ("CTC from"). */
+export function headerWords(column: string): string {
+  // a product or a sheet's own name keeps its capital ("Academy profiles sent", "Edge 2.0 people")
+  const h = plainHeader(column);
+  return /^(?:Academy|Edge|HubSpot|CRPs?)\b/.test(h) ? h : h.replace(/^[A-Z](?![A-Z])/, (c) => c.toLowerCase());
 }

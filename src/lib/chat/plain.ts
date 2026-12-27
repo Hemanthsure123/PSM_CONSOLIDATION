@@ -1,4 +1,4 @@
-import { plainHeader, plainLabel } from "./words";
+import { headerWords, plainLabel } from "./words";
 
 /**
  * "Ask the pool" V1 — short forms explained the first time an answer uses them, by code, so a new team member can read
@@ -36,6 +36,10 @@ export class Explainer {
       // not inside a link, a bold name or brackets, and not as a unit after a number ("17-20 CTC")
       const open = (before.match(/\(/g)?.length ?? 0) > (before.match(/\)/g)?.length ?? 0);
       if (open || /\[[^\]]*$/.test(before) || /\*\*[^*]*$/.test(before.replace(/\*\*[^*]*\*\*/g, "")) || (i === 4 && /\d\s*$/.test(before))) return;
+      // our OWN rounds ("Edge 2.0 · TR-2 cleared", "Bucket A TR-1 Medium hire", "internal TR1") are not the company's (2026-12-25)
+      if (i <= 1 && /\b(?:internal|edge(?: [12]\.0)?|bucket [a-e]|our own|mock|academy stage|internal assessment stage)\b[^.\n]{0,40}$/i.test(before)) return;
+      // … or named right after it ("cleared the TR-2 round in Bucket A", 2026-12-26)
+      if (i <= 1 && /^[^.\n?]{0,30}\b(?:in|at|of) (?:bucket [a-e]|edge(?: [12]\.0)?|our own|internal)\b/i.test(out.slice(m.index + m[0].length))) return;
       out = `${before}${m[0]} (${t.say})${out.slice(m.index + m[0].length)}`;
       this.said.add(i);
     });
@@ -68,7 +72,8 @@ export function plainCodes(text: string): string {
             if (code === "count_distinct") return "different";
             const label = plainLabel(code);
             const generic = code.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
-            return (label !== generic && !/_/.test(label) ? label : plainHeader(code)).toLowerCase();
+            // short forms keep their capitals: "average role pay LPA", not "avg role pay lpa" (2026-12-27 leftover)
+            return label !== generic && !/_/.test(label) ? label.toLowerCase() : headerWords(code);
           }),
     )
     .join("");

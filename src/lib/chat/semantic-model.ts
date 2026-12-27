@@ -46,7 +46,36 @@ export interface Entity {
   source?: string;
 }
 
-export type EntityName = "people" | "shares" | "interviews" | "job_matches" | "applications" | "reviews" | "scores" | "requirements" | "events" | "internal_rounds" | "feedback" | "documents" | "skill_match" | "resumes";
+export type EntityName =
+  | "people"
+  | "shares"
+  | "interviews"
+  | "job_matches"
+  | "applications"
+  | "job_applications"
+  | "reviews"
+  | "scores"
+  | "requirements"
+  | "events"
+  | "internal_rounds"
+  | "feedback"
+  | "documents"
+  | "skill_match"
+  | "resumes"
+  | "all_candidates"
+  | "product_funnel"
+  | "product_rounds"
+  | "screening"
+  | "screening_runs";
+
+/**
+ * The products a person comes from, in the team's own words. The order is the team's rule (src/lib/mobile/pool/funnel.ts
+ * classifySource): in the Academy assessed pool → Academy assessed; Academy marks but not in the pool → Academy non-assessed;
+ * then Edge 2.0, then Edge 1.0. The sheet sources of app.drive_funnels use the same keys.
+ */
+export const PRODUCTS = ["Academy assessed", "Academy non-assessed", "Edge 2.0", "Edge 1.0"] as const;
+const productLabel = (col: string) =>
+  `(case ${col} when 'academy_assessed' then 'Academy assessed' when 'academy_non_assessed' then 'Academy non-assessed' when 'edge2' then 'Edge 2.0' when 'edge1' then 'Edge 1.0' when 'edge' then 'Edge (version not known)' when 'external' then 'External' else 'Not known' end)`;
 
 /** reasonKey of the feedback docs (src/lib/feedback-docs/model.ts) in plain words: codes must never reach an answer. */
 const FEEDBACK_REASONS: Record<string, string> = {
@@ -75,7 +104,7 @@ function canonicalRound(col: string): string {
   return `(case
     when ${col} is null or trim(${col}) = '' then null
     when ${col} ~* 'tele?ph?onic|telephone' then 'Telephonic round'
-    when ${col} ~* 'resume|screening|skill profile|telephonic' then 'Resume / profile screening'
+    when ${col} ~* 'resume|scre+n+i?ng|skill profile|telephonic' then 'Resume / profile screening'
     when ${col} ~* 'assignment' then 'Assignment'
     when ${col} ~* 'assessment|online coding|coding round|\\yoa\\y' then 'Online assessment'
     when ${col} ~* '\\y(tr|technical)\\s*(round)?\\s*-?\\s*2\\y' then 'Technical round 2'
@@ -112,6 +141,26 @@ export const STAGE_ORDER = [
 
 const stageOrderExpr = (col: string) =>
   `(case ${STAGE_ORDER.map((s, i) => `when ${col} = '${s}' then ${i + 1}`).join(" ")} else 99 end)`;
+
+/** A HubSpot application stage, grouped (shared by applications and job_applications). */
+const APPLICATION_STAGE_GROUP = (col: string) => `case
+          when ${col} ~* 'hired|final placement' then 'hired'
+          when ${col} ~* 'rejected|not selected' then 'rejected'
+          when ${col} ~* 'requirement closed' then 'closed'
+          when ${col} ~* 'didn.t|not attended|didn.t submit' then 'no_show'
+          when ${col} ~* 'selected' then 'progressing'
+          when ${col} ~* 'waiting|scheduled' then 'in_process'
+          when ${col} ~* '^applied' then 'applied'
+          else 'other' end`;
+
+/**
+ * The CRPs master's company and role for the sheet a screening run read (the sheet id before "·" in source_ref is the line's
+ * internal_sheet_id), each only when the sheet names one (2026-12-27: runs with a blank company and no "||" in their name were
+ * counted for no company, and their role was never named).
+ */
+const RUN_SHEET_CRP = (ru: string) =>
+  `select case when count(distinct cr.company) = 1 then max(cr.company) end as company, case when count(distinct nullif(trim(cr.role), '')) = 1 then max(nullif(trim(cr.role), '')) end as role
+    from app.crp_requirements cr where cr.internal_sheet_id = nullif(trim(split_part(${ru}.source_ref, '·', 1)), '')`;
 
 const POOL_JOIN = (alias: string, uidCol: string) =>
   `join app.pool_candidates ${alias} on ${alias}.uid = ${uidCol} and ${alias}.removed_at is null`;
@@ -214,12 +263,14 @@ export const ENTITIES: Entity[] = [
     fields: [
       { name: "uid", type: "text", desc: "the person's unique id (UID)" },
       { name: "name", type: "text", desc: "full name" },
-      { name: "yog", type: "number", desc: "year of graduation", enumerate: true, synonyms: ["batch", "graduation year", "passout"] },
+      // "2026 passouts", "'26 grads", "class of 2026" name the batch too (2026-12-27; the recipes read them with batchOf)
+      { name: "yog", type: "number", desc: "year of graduation", enumerate: true, synonyms: ["batch", "graduation year", "passout", "passouts", "pass-outs", "grads", "graduates", "class of"] },
       { name: "college", type: "text", desc: "college name" },
       { name: "course", type: "text", desc: "degree, e.g. B.Tech" },
       { name: "specialization", type: "text", desc: "branch / specialization" },
       { name: "location", type: "text", desc: "current location / city" },
-      { name: "tech_stack", type: "text", desc: "tech stack written in the pool sheet" },
+      // 2026-12-27: read as skills, it said "0 of our 500 people know Python" (441 résumés mention it)
+      { name: "tech_stack", type: "text", desc: "the pool sheet's track label for the person (FULL STACK, Frontend, Backend, AI/ML), blank for most: NOT the skills they have; for a skill, search the résumé text (documents, doc_type = 'resume')" },
       { name: "track", type: "text", desc: "placement track (mentor-set track wins over the sheet's)", enumerate: true, synonyms: ["domain", "bucket"] },
       { name: "mentor", type: "text", desc: "mentor's first name", enumerate: true },
       { name: "priority", type: "text", desc: "mentor-set priority p0..p3", enumerate: true },
@@ -246,7 +297,7 @@ export const ENTITIES: Entity[] = [
         case when coalesce(fs.status, s.status) = 'rejected' then coalesce(fd.round, ${canonicalRound("(case when s.stage ~ '·' then split_part(s.stage, '·', 1) else 'Resume / profile screening' end)")}) end as drop_stage,
         (select string_agg((x->>'name') || ': ' || (x->>'value'), '; ') from jsonb_array_elements(case when jsonb_typeof(s.rounds) = 'array' then s.rounds else '[]'::jsonb end) x) as rounds,
         (s.first_seen_at at time zone 'Asia/Kolkata')::date as shared_on,
-        to_char(s.first_seen_at at time zone 'Asia/Kolkata', 'YYYY-MM') as shared_month,
+        to_char(s.first_seen_at at time zone 'Asia/Kolkata', 'YYYY-MM') as shared_month, s.baseline as shared_on_estimated,
         (s.outcome_at at time zone 'Asia/Kolkata')::date as outcome_on, fh.month as hired_month,
         (greatest(s.changed_at, s.first_seen_at) at time zone 'Asia/Kolkata')::date as last_update_on,
         cr.ctc_min, cr.ctc_max, cr.job_type, cr.crp_month, cr.job_tech_stack,
@@ -264,7 +315,8 @@ export const ENTITIES: Entity[] = [
         select ${ctcExpr("r.ctc_text", "min")} as ctc_min, ${ctcExpr("r.ctc_text", "max")} as ctc_max,
                nullif(r.job_type, '') as job_type, nullif(r.crp_month, '') as crp_month, nullif(r.tech_stack, '') as job_tech_stack
         from app.crp_requirements r where r.sheet_id = s.sheet_id
-        order by (r.key = fr.key) desc nulls last, (lower(r.role) = lower(s.role)) desc, r.listed_at desc nulls last limit 1
+        order by (r.key = fr.key) desc nulls last, (lower(r.role) = lower(s.role)) desc,
+          coalesce(position(lower(nullif(trim(split_part(r.role, '–', 1)), '')) in lower(s.role)) > 0, false) desc, r.listed_at desc nulls last limit 1
       ) cr on true
       where s.removed_at is null
         -- applicant tabs ("Applied Users", "Academy Applied", "Total Applications", form responses) hold people who
@@ -289,6 +341,7 @@ export const ENTITIES: Entity[] = [
       { name: "rounds", type: "text", desc: "every round and its result, e.g. 'Screening Round: Selected; TR Round 1: Rejected'" },
       { name: "shared_on", type: "date", desc: "date the profile first appeared in the company sheet (IST)" },
       { name: "shared_month", type: "text", desc: "YYYY-MM of shared_on", enumerate: true },
+      { name: "shared_on_estimated", type: "bool", desc: "true = the profile was already in the sheet when we first read it (late November 2026), so shared_on is an estimate (the résumé date or the sheet's creation date), not the real send day. Say so when dates or time-to-result matter" },
       { name: "outcome_on", type: "date", desc: "date we saw the result change (recorded only since late November 2026; blank for older results)" },
       { name: "hired_month", type: "text", desc: "for selected shares: YYYY-MM the person was hired (the month that company's interview drive ended when the exact day isn't recorded). The ONLY field for \"hired in <month>\"", enumerate: true },
       { name: "last_update_on", type: "date", desc: "date this row last changed in the company sheet (use for \"no update for N days\")" },
@@ -306,7 +359,7 @@ export const ENTITIES: Entity[] = [
   },
   {
     name: "interviews",
-    source: "REAL company interviews: dates from the interview schedule, results from the company sheets; our internal assessments are not in here",
+    source: "REAL company interviews: dates from the interview schedule, results from the company sheets; our internal assessments are not in here; people in our Academy assessed pool only",
     row: "one round of a COMPANY's interview process for one person (person x company x round)",
     desc: "Company interviews: who has an interview when, with which company and round, and how it went. The ONLY source for questions about interviews, TR1 / TR2 / HR / managerial rounds, upcoming interviews and interview results.",
     synonyms: ["interviews", "company interviews", "company rounds", "interview schedule", "upcoming interviews", "tr1", "tr2", "technical round", "hr round", "managerial round"],
@@ -388,23 +441,15 @@ export const ENTITIES: Entity[] = [
   },
   {
     name: "applications",
-    row: "one HubSpot job application by a pool person",
-    desc: "Jobs the pool applied to (HubSpot) and the stage each application reached.",
+    row: "one HubSpot job application by an ASSESSED POOL person only (for every application a company / role / month received, everyone included, use job_applications)",
+    desc: "Jobs the ASSESSED POOL applied to (HubSpot) and the stage each application reached. Only applications by assessed pool people are here: for how many applications a company / role / month received in all (everyone who applied), or applications from people outside the assessed pool, use job_applications.",
     synonyms: ["applied", "job applications", "hubspot"],
     personKey: "uid",
     sql: `select h.uid, pc.name, h.job_id,
         ${co("split_part(d.deal_name, ' - ', 1)")} as company,
         nullif(substr(d.deal_name, length(split_part(d.deal_name, ' - ', 1)) + 4), '') as role,
         trim(h.stage) as stage,
-        case
-          when h.stage ~* 'hired|final placement' then 'hired'
-          when h.stage ~* 'rejected|not selected' then 'rejected'
-          when h.stage ~* 'requirement closed' then 'closed'
-          when h.stage ~* 'didn.t|not attended|didn.t submit' then 'no_show'
-          when h.stage ~* 'selected' then 'progressing'
-          when h.stage ~* 'waiting|scheduled' then 'in_process'
-          when h.stage ~* '^applied' then 'applied'
-          else 'other' end as stage_group,
+        ${APPLICATION_STAGE_GROUP("h.stage")} as stage_group,
         case when h.stage ~* 'rejected|not selected' then ${canonicalRound("regexp_replace(h.stage, '\\s*(rejected|not selected).*$', '', 'i')")} end as drop_stage,
         (h.applied_at at time zone 'Asia/Kolkata')::date as applied_on,
         to_char(h.applied_at at time zone 'Asia/Kolkata', 'YYYY-MM') as applied_month,
@@ -429,6 +474,46 @@ export const ENTITIES: Entity[] = [
       { name: "applied_on", type: "date", desc: "application date (IST)" },
       { name: "applied_month", type: "text", desc: "YYYY-MM of applied_on", enumerate: true },
       { name: "stage_read_on", type: "date", desc: "date we last read this stage from HubSpot (each application is re-read every few days)" },
+      { name: "ctc_min", type: "number", desc: "lower end of the job's CTC in LPA (CRP)" },
+      { name: "ctc_max", type: "number", desc: "upper end of the job's CTC in LPA (CRP)" },
+    ],
+  },
+  {
+    name: "job_applications",
+    source: "HubSpot job applications from EVERYONE who applied; people outside the assessed pool are counted but not identified",
+    row: "one HubSpot job application by ANYONE who applied, assessed pool or not (most applicants are outside the pool: their applications are counted, but who they are is not stored, so never count them as people). Use it for how many applications a company / role / month received in all",
+    desc: "EVERY application a job received in HubSpot, including people who are not in the assessed pool (most applicants). Use it for how many applications a company / role / month got in all, and for applications from people outside the assessed pool. Who those people are is not stored: they have no name, uid or product, so count their applications, never their people. from_pool = true marks an application by an assessed pool person (the only ones with uid and name; entity applications has more detail on them).",
+    synonyms: ["all applications", "applications received", "total applications", "applicants", "everyone who applied", "non-assessed applications", "outside the pool"],
+    noStats: true,
+    sql: `select h.deal_id as application_id, h.job_id,
+        ${co("split_part(d.deal_name, ' - ', 1)")} as company,
+        nullif(substr(d.deal_name, length(split_part(d.deal_name, ' - ', 1)) + 4), '') as role,
+        trim(h.stage) as stage,
+        ${APPLICATION_STAGE_GROUP("h.stage")} as stage_group,
+        (pc.uid is not null) as from_pool,
+        case when pc.uid is not null then 'Academy assessed (in our pool)' else 'not in the assessed pool (not identified)' end as applicant_type,
+        pc.uid, pc.name,
+        (h.applied_at at time zone 'Asia/Kolkata')::date as applied_on,
+        to_char(h.applied_at at time zone 'Asia/Kolkata', 'YYYY-MM') as applied_month,
+        cr.ctc_min, cr.ctc_max
+      from app.hubspot_applications h
+      left join app.pool_candidates pc on pc.uid = h.uid and pc.removed_at is null
+      left join app.hubspot_deals d on d.deal_id = h.job_deal_id
+      left join (select distinct on (r.job_id) r.job_id, ${ctcExpr("r.ctc_text", "min")} as ctc_min, ${ctcExpr("r.ctc_text", "max")} as ctc_max
+                 from app.crp_requirements r where nullif(r.job_id, '') is not null order by r.job_id, r.listed_at desc nulls last) cr on cr.job_id = h.job_id`,
+    fields: [
+      { name: "application_id", type: "text", desc: "application id (one per application)" },
+      { name: "job_id", type: "text", desc: "job id" },
+      { name: "company", type: "text", desc: "company (from the HubSpot job deal name)" },
+      { name: "role", type: "text", desc: "role (from the HubSpot job deal name)" },
+      { name: "stage", type: "text", desc: "HubSpot application stage, as written" },
+      { name: "stage_group", type: "text", desc: "applied, progressing, in_process, rejected, no_show, closed, hired, other" },
+      { name: "from_pool", type: "bool", desc: "true = the applicant is in our assessed pool (Academy assessed); false = not in the assessed pool, not identified" },
+      { name: "applicant_type", type: "text", desc: "'Academy assessed (in our pool)' or 'not in the assessed pool (not identified)'" },
+      { name: "uid", type: "text", desc: "person UID, only for assessed pool applicants (blank for everyone else)" },
+      { name: "name", type: "text", desc: "person's name, only for assessed pool applicants (blank for everyone else)" },
+      { name: "applied_on", type: "date", desc: "application date (IST)" },
+      { name: "applied_month", type: "text", desc: "YYYY-MM of applied_on" },
       { name: "ctc_min", type: "number", desc: "lower end of the job's CTC in LPA (CRP)" },
       { name: "ctc_max", type: "number", desc: "upper end of the job's CTC in LPA (CRP)" },
     ],
@@ -505,6 +590,7 @@ export const ENTITIES: Entity[] = [
               else 'unknown' end) as state,
         r.academy_sent, r.assessed_sent, r.non_assessed_sent, coalesce(sc.n, 0)::int as profiles_in_sheet, nullif(r.tech_stack, '') as tech_stack, nullif(r.pass_out, '') as pass_out,
         nullif(r.interview_process, '') as interview_process, (r.listed_at at time zone 'Asia/Kolkata')::date as listed_on,
+        nullif(r.requested, '') as requested, nullif(r.ise, '') as ise, nullif(r.crm, '') as crm, r.crp_week,
         nullif(array_to_string(d.mandatory_tech, ', '), '') as mandatory_tech, nullif(array_to_string(d.optional_tech, ', '), '') as optional_tech,
         nullif(left(regexp_replace(coalesce(nullif(d.shortlisting_remarks, ''), d.remarks, ''), '\\s+', ' ', 'g'), 600), '') as company_brief
       from app.crp_requirements r
@@ -536,6 +622,10 @@ export const ENTITIES: Entity[] = [
       { name: "pass_out", type: "text", desc: "eligible graduation years" },
       { name: "interview_process", type: "text", desc: "interview process described" },
       { name: "listed_on", type: "date", desc: "date the row was last listed" },
+      { name: "requested", type: "text", desc: "which profiles the company asked for, as written in the CRPs master (for example 'Academy Assessed Pool')", enumerate: true },
+      { name: "ise", type: "text", desc: "our team member (ISE) who handles this requirement, as written in the CRPs master", enumerate: true },
+      { name: "crm", type: "text", desc: "our CRM owner of this requirement, as written in the CRPs master", enumerate: true },
+      { name: "crp_week", type: "number", desc: "week (1-6) of the CRP month the requirement came in: the nearest thing to when the drive started (no start date is recorded)" },
       { name: "mandatory_tech", type: "text", desc: "must-have skills for the role (HubSpot job)" },
       { name: "optional_tech", type: "text", desc: "good-to-have skills (HubSpot job)" },
       { name: "company_brief", type: "text", desc: "what the company told us about the role / the profiles it wants (HubSpot remarks)" },
@@ -603,7 +693,7 @@ export const ENTITIES: Entity[] = [
       { name: "uid", type: "text", desc: "person UID" },
       { name: "name", type: "text", desc: "person's name" },
       { name: "bucket", type: "text", desc: "Academy bucket", enumerate: true },
-      { name: "round", type: "number", desc: "internal round number (1 or 2)" },
+      { name: "round", type: "number", desc: "internal round number: 1 = our Academy TR-1 (the internal / mock TR1 of the person's bucket), 2 = our Academy TR-2 (internal / mock TR2). 'mock TR1' or 'internal TR1' = round 1" },
       { name: "score", type: "number", desc: "score" },
       { name: "status", type: "text", desc: "status text", enumerate: true },
       { name: "cleared", type: "bool", desc: "cleared the round" },
@@ -663,31 +753,42 @@ export const ENTITIES: Entity[] = [
   },
   {
     name: "skill_match",
-    row: "one (profile we sent to a company × one must-have skill of that company) with whether the skill appears in the person's resume",
-    desc: "Must-have skills of the company (HubSpot job) checked against the resume text of each person we sent (word match, common spellings included, in any resume we have of the person).",
+    row: "one (profile we sent to a company × one must-have skill of the job it was sent for) with whether the skill appears in the person's resume",
+    desc: "Must-have skills of the job each profile was sent for (its CRP requirement's HubSpot job) checked against the resume text of each person we sent (word match, common spellings included, in any resume we have of the person).",
     synonyms: ["skill match", "must-have coverage", "resume vs requirement", "skills in resume"],
     personKey: "uid",
-    uses: ["shares", "requirements"],
+    uses: ["shares"],
     noStats: true,
-    sql: `select s.uid, s.name, s.company, s.role, s.status, s.drop_stage, t.skill,
-        (rs.txt is not null) as resume_on_file,
-        case when rs.txt is not null then rs.txt like any (t.patterns) end as in_resume
-      from shares s
-      join lateral (
-        select k.skill, (select array_agg('% ' || f || ' %') from unnest(coalesce(sf.forms, array[k.norm, replace(k.norm, ' ', ''), k.norm || 's'])) f) as patterns
+    // each profile is checked against the must-haves of its OWN job (the requirement the shares entity picks for its sheet),
+    // not every job of the company: a Backend Intern profile was counted as missing the React Native intern's skills
+    // (2026-12-26 review). The résumé text is read once per profile, the skills once per job.
+    // 2026-12-27: a sheet role written "Backend Intern || Batch 1 || JD-2" matched no requirement by name and took the newest
+    // one (the React Native intern), so 6 Backend profiles were checked for React Native skills; a requirement whose role,
+    // before its " – " detail, appears in the sheet role now comes first (the shares entity picks the same way)
+    sql: `with req_skills as materialized (
+        select k.key, k.skill, (select array_agg('% ' || f || ' %') from unnest(coalesce(sf.forms, array[k.norm, replace(k.norm, ' ', ''), k.norm || 's'])) f) as patterns
         from (
-          select distinct lower(trim(x)) as skill, trim(regexp_replace(lower(x), '[^a-z0-9+#]+', ' ', 'g')) as norm
-          from requirements r cross join lateral unnest(string_to_array(r.mandatory_tech, ', ')) as x
-          where r.company = s.company
+          select distinct r.key, lower(trim(x)) as skill, trim(regexp_replace(lower(x), '[^a-z0-9+#]+', ' ', 'g')) as norm
+          from app.crp_requirements r join app.hubspot_deals d on d.deal_id = r.hubspot_deal_id cross join lateral unnest(d.mandatory_tech) as x
         ) k
         left join (values ${skillFormsValues()}) sf(norm, forms) on sf.norm = k.norm
         where k.norm <> '' and k.norm not in (${notCheckableList()})
-      ) t on true
+      ), share_req as materialized (
+        select distinct on (cs.id) cs.id as share_id, r.key
+        from app.company_shares cs join app.crp_requirements r on r.sheet_id = cs.sheet_id left join fact_requirement fr on fr.share_id = cs.id
+        where cs.removed_at is null
+        order by cs.id, (r.key = fr.key) desc nulls last, (lower(r.role) = lower(cs.role)) desc,
+          coalesce(position(lower(nullif(trim(split_part(r.role, '–', 1)), '')) in lower(cs.role)) > 0, false) desc, r.listed_at desc nulls last
+      )
+      select s.uid, s.name, s.company, s.role, s.status, s.drop_stage, t.skill, (rs.txt is not null) as resume_on_file, t.in_resume
+      from shares s
+      join share_req rq on rq.share_id = s.share_id
       left join lateral (
         select ' ' || regexp_replace(lower(string_agg(c.text, ' ')), '[^a-z0-9+#]+', ' ', 'g') || ' ' as txt
         from chat.documents d join chat.chunks c on c.document_id = d.id
         where d.uid = s.uid and d.kind = 'resume' and d.status = 'ok'
-      ) rs on true`,
+      ) rs on true
+      join lateral (select k.skill, case when rs.txt is not null then rs.txt like any (k.patterns) end as in_resume from req_skills k where k.key = rq.key) t on true`,
     fields: [
       { name: "uid", type: "text", desc: "person UID" },
       { name: "name", type: "text", desc: "person's name" },
@@ -700,12 +801,230 @@ export const ENTITIES: Entity[] = [
       { name: "in_resume", type: "bool", desc: "the skill appears in the person's resume (null when no resume on file)" },
     ],
   },
+  {
+    name: "all_candidates",
+    source: "our own placement records of every product (Academy, Edge 2.0, Edge 1.0); Academy learners who are not assessed and have no Academy marks are not in them",
+    row: "one person known to the placement team in ANY product: Academy assessed (the pool), Academy non-assessed, Edge 2.0 or Edge 1.0",
+    desc: "Which product someone is from, and how many people each product has. The ONLY entity with Edge people and non-assessed Academy people: every other entity covers the Academy assessed pool only. 'Academy non-assessed' here = has Academy marks but is not in the assessed pool; Academy learners with no marks at all are not in the data.",
+    synonyms: ["edge", "edge candidates", "edge 2.0", "edge 1.0", "non-assessed academy", "not assessed", "which product", "every product", "all candidates", "everyone we know"],
+    personKey: "uid",
+    sql: `select coalesce(c.user_id, pc.uid) as uid, coalesce(pc.name, c.name) as name,
+        case when pc.uid is not null then 'Academy assessed' when m.candidate_id is not null then 'Academy non-assessed' when e2.candidate_id is not null then 'Edge 2.0' when e1.candidate_id is not null then 'Edge 1.0' else 'Not known' end as product,
+        nullif(concat_ws(', ', case when (pc.uid is not null or m.candidate_id is not null) and e2.candidate_id is not null then 'Edge 2.0' end,
+          case when (pc.uid is not null or m.candidate_id is not null or e2.candidate_id is not null) and e1.candidate_id is not null then 'Edge 1.0' end), '') as also_in,
+        case when pc.uid is not null then coalesce(ar.stage_label, cs.best_label) when m.candidate_id is not null then coalesce(ar.stage_label, 'Academy marks, not in the assessed pool')
+          when e2.candidate_id is not null then e2.stage_label else e1.stage_label end as internal_stage,
+        case when pc.uid is not null or m.candidate_id is not null then ar.internal_score when e2.candidate_id is not null then e2.internal_score else e1.internal_score end as internal_score,
+        coalesce(cp.yog, ar.yog, pc.yog) as yog, coalesce(nullif(cp.college, ''), nullif(pc.college, '')) as college, nullif(cp.degree, '') as degree, nullif(cp.department, '') as branch
+      from placement.candidates c
+      full join (select * from app.pool_candidates where removed_at is null) pc on pc.uid = c.user_id
+      left join (select candidate_id from placement.assessment_scores union select candidate_id from placement.academy_records) m on m.candidate_id = c.id
+      left join placement.edge2_records e2 on e2.candidate_id = c.id
+      left join placement.edge1_records e1 on e1.candidate_id = c.id
+      left join placement.candidate_standing cs on cs.candidate_id = c.id
+      left join placement.academy_records ar on ar.candidate_id = c.id
+      left join placement.candidate_profiles cp on cp.candidate_id = c.id`,
+    fields: [
+      { name: "uid", type: "text", desc: "person id (UID for Academy, user id for Edge)" },
+      { name: "name", type: "text", desc: "full name" },
+      { name: "product", type: "text", desc: "the product the person is counted under (one per person)", enumerate: true, synonyms: ["edge or academy", "candidate type", "source"] },
+      { name: "also_in", type: "text", desc: "another product the same person also has a record in (blank for most)", enumerate: true },
+      { name: "internal_stage", type: "text", desc: "OUR OWN assessment / mock-interview stage label (e.g. 'Edge 2.0 · TR-2 cleared'): our internal rounds, never a company interview" },
+      { name: "internal_score", type: "number", desc: "our own internal score of the person (0-100)" },
+      { name: "yog", type: "number", desc: "year of graduation", enumerate: true },
+      { name: "college", type: "text", desc: "college" },
+      { name: "degree", type: "text", desc: "degree" },
+      { name: "branch", type: "text", desc: "branch / department" },
+    ],
+  },
+  {
+    name: "product_funnel",
+    source: "each company sheet's rows, counted by product by the daily sheet read (counts of profiles, not people: one person can be in many sheets)",
+    row: "one company role (company sheet tab) × one product: how many profiles of that product were in it and how they ended",
+    desc: "Compare PRODUCTS (Academy assessed, Academy non-assessed, Edge 2.0, Edge 1.0) company by company: profiles, hired, rejected, dropped, still in process. Counts of sheet rows (profiles), not people. For the Academy assessed pool alone, `shares` has the person-level detail; use this to compare products.",
+    synonyms: ["academy vs edge", "edge vs academy", "product comparison", "by product", "each product", "drive funnel"],
+    sql: `select ${co("cs.company")} as company, nullif(trim(f.role), '') as role, f.tab, f.kind, ${productLabel("x.key")} as product,
+        coalesce((x.value->>'rows')::int, 0) as profiles, coalesce((x.value->'final'->>'hired')::int, 0) as hired, coalesce((x.value->'final'->>'rejected')::int, 0) as rejected,
+        coalesce((x.value->'final'->>'dropped')::int, 0) as dropped, coalesce((x.value->'final'->>'in_process')::int, 0) as in_process,
+        nullif(array_to_string(cs.crp_months, ', '), '') as crp_months, (f.computed_at at time zone 'Asia/Kolkata')::date as read_on
+      from app.drive_funnels f
+      join app.company_sheets cs on cs.sheet_id = f.sheet_id
+      cross join lateral jsonb_each(case when jsonb_typeof(f.counts) = 'object' then f.counts else '{}'::jsonb end) x`,
+    fields: [
+      { name: "company", type: "text", desc: "company" },
+      { name: "role", type: "text", desc: "role (tab of the company sheet)" },
+      { name: "tab", type: "text", desc: "tab name as written" },
+      { name: "kind", type: "text", desc: "shared = profiles WE sent to the company; applied = people who applied themselves (applicant tabs). Comparisons of what we sent use kind = 'shared'", enumerate: true },
+      { name: "product", type: "text", desc: "product of the profiles", enumerate: true, synonyms: ["edge or academy", "source"] },
+      { name: "profiles", type: "number", desc: "profiles (sheet rows) of that product" },
+      { name: "hired", type: "number", desc: "of them, hired" },
+      { name: "rejected", type: "number", desc: "of them, rejected by the company" },
+      { name: "dropped", type: "number", desc: "of them, the candidate left (backed out, declined, did not attend): not a company rejection" },
+      { name: "in_process", type: "number", desc: "of them, no final result yet" },
+      { name: "crp_months", type: "text", desc: "CRP month(s) of the company sheet" },
+      { name: "read_on", type: "date", desc: "date the sheet was last counted" },
+    ],
+  },
+  {
+    name: "product_rounds",
+    source: "each company sheet's round columns, counted by product by the daily sheet read (profiles we sent, not people)",
+    row: "one round of one company role × one product: how many profiles of that product reached, cleared or were rejected in it",
+    desc: "Round by round, by PRODUCT: where Academy profiles drop compared with Edge profiles (resume screening, TR1, HR …). Profiles we sent (applicant tabs left out). Rates: cleared ÷ reached of the same round.",
+    synonyms: ["rounds by product", "academy vs edge by round", "drop by product", "round-wise product funnel"],
+    sql: `select ${co("cs.company")} as company, nullif(trim(f.role), '') as role, ${productLabel("x.key")} as product, r.ord::int as round_no,
+        ${canonicalRound("r.name")} as round, r.name as round_as_written,
+        coalesce((x.value->'rounds'->(r.ord::int - 1)->>0)::int, 0) as reached, coalesce((x.value->'rounds'->(r.ord::int - 1)->>1)::int, 0) as cleared,
+        coalesce((x.value->'rounds'->(r.ord::int - 1)->>2)::int, 0) as rejected, coalesce((x.value->'rounds'->(r.ord::int - 1)->>3)::int, 0) as no_show,
+        coalesce((x.value->'rounds'->(r.ord::int - 1)->>4)::int, 0) as on_hold, coalesce((x.value->'rounds'->(r.ord::int - 1)->>5)::int, 0) as pending
+      from app.drive_funnels f
+      join app.company_sheets cs on cs.sheet_id = f.sheet_id
+      cross join lateral jsonb_each(case when jsonb_typeof(f.counts) = 'object' then f.counts else '{}'::jsonb end) x
+      cross join lateral jsonb_array_elements_text(case when jsonb_typeof(f.rounds) = 'array' then f.rounds else '[]'::jsonb end) with ordinality r(name, ord)
+      where f.kind = 'shared'`,
+    fields: [
+      { name: "company", type: "text", desc: "company" },
+      { name: "role", type: "text", desc: "role" },
+      { name: "product", type: "text", desc: "product of the profiles", enumerate: true, synonyms: ["edge or academy", "source"] },
+      { name: "round_no", type: "number", desc: "position of the round in that company's process (1 = first)" },
+      { name: "round", type: "text", desc: "canonical round", enumerate: true },
+      { name: "round_as_written", type: "text", desc: "round name as written in the sheet" },
+      { name: "reached", type: "number", desc: "profiles that reached this round" },
+      { name: "cleared", type: "number", desc: "of them, cleared it" },
+      { name: "rejected", type: "number", desc: "of them, rejected in it" },
+      { name: "no_show", type: "number", desc: "of them, did not attend / left" },
+      { name: "on_hold", type: "number", desc: "of them, on hold" },
+      { name: "pending", type: "number", desc: "of them, result not in yet" },
+    ],
+  },
+  {
+    name: "screening",
+    source: "OUR screening tool's scores (fit to the job's must-haves, read from the resume and GitHub), runs from December 2026 on; not the company's view",
+    row: "one Academy assessed pool person screened by OUR screening tool for one company role",
+    desc: "Why we picked (or did not pick) someone for a company: our tool's fit score, whether the job's must-have skills were met, domain experience, the tool's shortlist and rank, internal standing, GitHub score, where the proof came from and which must-haves were missing. Only screening runs from December 2026 on; earlier sends have no recorded reason.",
+    synonyms: ["screening tool", "fit score", "why we sent", "why shortlisted", "our shortlisting score", "must-haves met"],
+    personKey: "uid",
+    // a run keys each person by the pool uid OR by phone (the 14 Dec SalesDuo run stored phone numbers in uid, and many runs
+    // leave uid empty): match the pool on either, the pool's phones read once, so those runs are no longer 0 rows (2026-12-27)
+    // a run with a blank company and no "||" in its name ("Business Process Engineering (BPE) Intern") takes its company and
+    // role from the CRPs master line of the sheet it read (RUN_SHEET_CRP), so its people count for that company (2026-12-27)
+    sql: `with pk as materialized (
+        select uid, name, right(regexp_replace(coalesce(phone, ''), '\\D', '', 'g'), 10) as ph from app.pool_candidates where removed_at is null
+      ),
+      rc as materialized (
+        select ru.id, ru.run_day, ru.mandatory,
+          ${co(`regexp_replace(coalesce(nullif(trim(ru.company), ''), case when ru.run_name like '%||%' then trim(split_part(ru.run_name, '||', 1)) end, m.company), '\\s+[-–—]\\s+.*$', '')`)} as company,
+          coalesce(nullif(trim(ru.role), ''), case when ru.run_name like '%||%||%' and trim(split_part(ru.run_name, '||', 2)) !~* '^(internal)?$' then trim(split_part(ru.run_name, '||', 2)) end, m.role) as role
+        from automation.screening_runs ru left join lateral (${RUN_SHEET_CRP("ru")}) m on true
+      )
+      select coalesce(pu.uid, pp.uid) as uid, coalesce(pu.name, pp.name) as name, ru.company, ru.role,
+        ru.run_day as screened_on, nullif(trim(ru.mandatory), '') as must_haves, r.domain_score as fit_score, r.meets_mandatory as meets_must_haves, r.has_domain_experience,
+        r.shortlisted as shortlisted_by_tool, r.rank, nullif(r.internal_label, '') as internal_standing, r.github_score, r.status, nullif(r.excluded_reason, '') as excluded_reason,
+        nullif(array_to_string(array(select jsonb_array_elements_text(case when jsonb_typeof(r.detail->'proofSources') = 'array' then r.detail->'proofSources' else '[]'::jsonb end)), ', '), '') as proof_from,
+        nullif(array_to_string(array(select jsonb_array_elements_text(case when jsonb_typeof(r.detail->'mustHaves'->'missing') = 'array' then r.detail->'mustHaves'->'missing' else '[]'::jsonb end)), ', '), '') as must_haves_missing
+      from automation.screening_results r
+      join rc ru on ru.id = r.run_id
+      left join pk pu on pu.uid = r.uid
+      left join pk pp on pu.uid is null and length(pp.ph) = 10 and pp.ph = right(regexp_replace(coalesce(r.phone, r.uid, ''), '\\D', '', 'g'), 10)
+      where coalesce(pu.uid, pp.uid) is not null`,
+    fields: [
+      { name: "uid", type: "text", desc: "person UID" },
+      { name: "name", type: "text", desc: "person's name" },
+      { name: "company", type: "text", desc: "company the screening was for" },
+      { name: "role", type: "text", desc: "role (blank when the run did not name one)" },
+      { name: "screened_on", type: "date", desc: "date of the screening run" },
+      { name: "must_haves", type: "text", desc: "the job's must-have skills the tool checked" },
+      { name: "fit_score", type: "number", desc: "our tool's fit to the job, 0-100 (from the resume and GitHub)" },
+      { name: "meets_must_haves", type: "bool", desc: "the tool found every must-have skill in the person's proof" },
+      { name: "has_domain_experience", type: "bool", desc: "the tool found real work or projects in the job's domain" },
+      { name: "shortlisted_by_tool", type: "bool", desc: "the tool put the person on its shortlist" },
+      { name: "rank", type: "number", desc: "rank in that run (1 = best)" },
+      { name: "internal_standing", type: "text", desc: "our internal standing label at the time" },
+      { name: "github_score", type: "number", desc: "GitHub code score (blank when not checked)" },
+      { name: "status", type: "text", desc: "screened / failed (the tool could not read the resume) / skipped", enumerate: true },
+      { name: "excluded_reason", type: "text", desc: "why the tool left the person out, when it did" },
+      { name: "proof_from", type: "text", desc: "where the proof was read from (resume, GitHub …)" },
+      { name: "must_haves_missing", type: "text", desc: "must-have skills the tool did not find" },
+    ],
+  },
+  {
+    // every applicant a run checked, not only our pool: "we got 336 SalesDuo applicants, were the rest weak?" needs the whole
+    // applicant tab (336 checked, 171 with every must-have, top 20 shortlisted), which the per-person entity cannot hold
+    // (2026-12-27). Re-runs of the same tab are kept, flagged by latest_for_its_tab, so a count is never doubled.
+    name: "screening_runs",
+    source: "OUR screening tool's runs (December 2026 on): every applicant in the company's applicant tab, from any product or none",
+    row: "one run of OUR screening tool for one company role and one applicant tab",
+    desc: "How many applicants our tool checked for a company role (everyone in the tab, not only our pool), how many met every must-have skill, passed every check, and made its shortlist (its top N); with how many of them are in our assessed pool. A re-run of the same tab is a second row: count only latest_for_its_tab.",
+    synonyms: ["screening run", "applicants checked", "tool shortlist", "top 20", "everyone who applied, by our tool", "were the rest weak"],
+    noStats: true,
+    // the company and role of a run that names neither come from the CRPs master line of the sheet it read (RUN_SHEET_CRP:
+    // JioStar's BPE Intern run, 253 checked, was counted for no company); where the others stopped, from the tool's own reason;
+    // and the re-runs of one tab, with the different people shortlisted across them (A.P. Moller: 20 in the latest run, 29
+    // across both) (2026-12-27)
+    sql: `with pk as materialized (
+        select uid, right(regexp_replace(coalesce(phone, ''), '\\D', '', 'g'), 10) as ph from app.pool_candidates where removed_at is null
+      ),
+      rc as materialized (
+        select ru.id, ru.run_name, ru.source_ref, ru.run_day, ru.top_n, ru.started_at,
+          ${co(`regexp_replace(coalesce(nullif(trim(ru.company), ''), case when ru.run_name like '%||%' then trim(split_part(ru.run_name, '||', 1)) end, m.company, ru.run_name), '\\s+[-–—]\\s+.*$', '')`)} as company,
+          coalesce(nullif(trim(ru.role), ''), case when ru.run_name like '%||%||%' and trim(split_part(ru.run_name, '||', 2)) !~* '^(internal)?$' then trim(split_part(ru.run_name, '||', 2)) end, m.role) as role
+        from automation.screening_runs ru left join lateral (${RUN_SHEET_CRP("ru")}) m on true
+      )
+      select ru.id::text as run_id, ru.company, ru.role,
+        ru.run_day as screened_on, nullif(trim(split_part(ru.source_ref, '·', 2)), '') as applicant_tab, ru.top_n as shortlist_cap,
+        count(r.id)::int as applicants_in_run,
+        count(r.id) filter (where r.status = 'screened')::int as applicants_checked,
+        count(r.id) filter (where r.meets_mandatory)::int as met_every_must_have,
+        count(r.id) filter (where r.shortlisted or r.excluded_reason like 'Cleared every gate%')::int as passed_every_check,
+        count(r.id) filter (where r.shortlisted)::int as shortlisted,
+        count(distinct coalesce(pu.uid, pp.uid))::int as pool_people_checked,
+        count(distinct coalesce(pu.uid, pp.uid)) filter (where r.shortlisted)::int as pool_people_shortlisted,
+        count(r.id) filter (where r.excluded_reason like 'Domain fit%')::int as below_fit_bar,
+        max(substring(r.excluded_reason from 'below the ([0-9]+) bar')::int) as fit_bar,
+        count(r.id) filter (where r.excluded_reason ilike 'Miss%')::int as missed_a_must_have,
+        count(r.id) filter (where r.excluded_reason ilike 'No domain%')::int as no_domain_experience,
+        count(r.id) filter (where r.status = 'failed')::int as could_not_assess,
+        row_number() over (partition by ru.company, ru.run_name, ru.source_ref order by ru.started_at desc nulls last, ru.run_day desc) = 1 as latest_for_its_tab,
+        (count(*) over (partition by ru.company, ru.run_name, ru.source_ref))::int as runs_of_tab,
+        (select count(distinct coalesce(nullif(r2.phone, ''), r2.uid)) from automation.screening_results r2 join automation.screening_runs ru2 on ru2.id = r2.run_id
+          where ru2.run_name = ru.run_name and ru2.source_ref is not distinct from ru.source_ref and r2.shortlisted)::int as shortlisted_across_runs_of_tab
+      from rc ru
+      join automation.screening_results r on r.run_id = ru.id
+      left join pk pu on pu.uid = r.uid
+      left join pk pp on pu.uid is null and length(pp.ph) = 10 and pp.ph = right(regexp_replace(coalesce(r.phone, r.uid, ''), '\\D', '', 'g'), 10)
+      group by ru.id, ru.run_name, ru.source_ref, ru.run_day, ru.top_n, ru.started_at, ru.company, ru.role`,
+    fields: [
+      { name: "run_id", type: "text", desc: "the run's id" },
+      { name: "company", type: "text", desc: "company the run was for" },
+      { name: "role", type: "text", desc: "role (blank when the run did not name one)" },
+      { name: "screened_on", type: "date", desc: "date of the run" },
+      { name: "applicant_tab", type: "text", desc: "the company sheet tab the applicants came from" },
+      { name: "shortlist_cap", type: "number", desc: "the shortlist size asked for (top N; blank = no cap)" },
+      { name: "applicants_in_run", type: "number", desc: "applicants in the run (everyone in the tab)" },
+      { name: "applicants_checked", type: "number", desc: "applicants the tool read and scored" },
+      { name: "met_every_must_have", type: "number", desc: "applicants with every must-have skill found" },
+      { name: "passed_every_check", type: "number", desc: "applicants who passed every check (shortlisted, or cleared every check but ranked below the top N)" },
+      { name: "shortlisted", type: "number", desc: "applicants on the tool's shortlist" },
+      { name: "pool_people_checked", type: "number", desc: "of the applicants, people in our assessed pool" },
+      { name: "pool_people_shortlisted", type: "number", desc: "of the shortlist, people in our assessed pool" },
+      { name: "latest_for_its_tab", type: "bool", desc: "the latest run of this tab (count only these, a re-run is not new applicants)" },
+      { name: "below_fit_bar", type: "number", desc: "applicants left out because their fit score was below the run's fit bar (OUR tool's reason)" },
+      { name: "fit_bar", type: "number", desc: "the fit score the run asked for (its bar), when it left anyone out for it" },
+      { name: "missed_a_must_have", type: "number", desc: "applicants left out for a missing must-have skill (OUR tool's reason)" },
+      { name: "no_domain_experience", type: "number", desc: "applicants left out for no internship or work in the job's domain (OUR tool's reason)" },
+      { name: "could_not_assess", type: "number", desc: "applicants the tool could not assess (it could not read the resume): a tool error, not a verdict" },
+      { name: "runs_of_tab", type: "number", desc: "how many times the tool ran on this applicant tab (re-runs included)" },
+      { name: "shortlisted_across_runs_of_tab", type: "number", desc: "different applicants shortlisted across every run of this tab" },
+    ],
+  },
 ];
 
 /** Business terms, defined once. DRAFT until the team confirms them. */
 export const GLOSSARY: Array<{ term: string; means: string }> = [
   { term: "pool / Academy assessed pool / candidates", means: "rows of `people` (live rows of the Academy > 8 LPA Assessed Pool sheet)" },
-  { term: "not assessed / non-assessed / unassessed Academy people", means: "NOT in this data as people: everyone in `people` is already assessed (a blank academy_stage or internal_score = not recorded, never 'not assessed'). How many Academy learners are not assessed, or who they are → not_in_data. Only how many NON-assessed profiles were SENT is known: sum of requirements.non_assessed_sent" },
+  { term: "not assessed / non-assessed / unassessed Academy people", means: "all_candidates.product = 'Academy non-assessed' (Academy marks, not in the assessed pool). Everyone in `people` is assessed (a blank academy_stage or internal_score = not recorded, never 'not assessed'). Academy learners with no marks at all are not in the data. Profiles sent by product: product_funnel" },
+  { term: "Edge / Edge 2.0 / Edge 1.0 people, which product someone is from", means: "all_candidates.product (Edge 2.0, Edge 1.0, Academy assessed, Academy non-assessed); every other entity is the Academy assessed pool only" },
+  { term: "Academy vs Edge / by product / compare products", means: "product_funnel (profiles, hired, rejected per company role and product; kind = 'shared' for what we sent) and product_rounds (round by round). Counts are profiles (sheet rows), not people" },
+  { term: "why we sent / why shortlisted someone", means: "screening (OUR tool's fit score, must-haves met, missing must-haves; December 2026 runs on) with skill_match and reviews; older sends have no recorded reason" },
   { term: "interview / interviews / TR1 / TR2 / HR round / rounds", means: "ALWAYS the company's real interview process = `interviews` (round_type = 'interview' when counting). Our own assessments and mock rounds (`scores`, `internal_rounds`) are used only when the question says marks, score, internal, assessment or mock" },
   { term: "interviews today / this week / upcoming", means: "interviews.interview_on in that period; upcoming = interviews.result = 'upcoming'. Never use shared_on for interviews" },
   { term: "cleared TR1 / cleared an interview", means: "interviews.result = 'cleared' and interviews.round = 'Technical round 1'" },
