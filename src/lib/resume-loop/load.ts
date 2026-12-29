@@ -26,6 +26,8 @@ export interface PoolPerson {
 }
 
 const short = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 200);
+/** The Sheets read quota is shared with every other job: wait up to about a minute before giving up. */
+const patient = <T>(fn: () => Promise<T>): Promise<T> => withSheetsRetry(fn, 5, 4000);
 const g = globalThis as unknown as { __rlInternal?: Map<string, { modified: string; at: number; apps: Application[]; notes: Map<string, string>; picked: Set<string> }> };
 const internalCache = (g.__rlInternal ??= new Map());
 const REFRESH_MS = 3 * 3600_000;
@@ -62,7 +64,7 @@ export const dayStartMs = (day: string) => Date.parse(`${day}T00:00:00Z`) - IST_
 /** The shortlisting tasks on or after the start day. */
 export async function readTasks(): Promise<Task[]> {
   if (!env.sourceSheetId()) throw new Error("RESUME_LOOP_SOURCE_SHEET_ID is not set (the sheet with \"Profile Shortlisting - New\")");
-  const res = await withSheetsRetry(() =>
+  const res = await patient(() =>
     getSheets().spreadsheets.values.get({
       spreadsheetId: env.sourceSheetId(),
       range: `'${env.sourceTab().replace(/'/g, "''")}'!A1:AJ2000`,
@@ -135,11 +137,11 @@ const PICKED_STATUS = /^(shortlisted|send|selected)$/i;
 async function readOurLists(sheetId: string, client: sheets_v4.Sheets = getSheets()): Promise<{ notes: Map<string, string>; picked: Set<string> }> {
   const notes = new Map<string, string>();
   const picked = new Set<string>();
-  const meta = await withSheetsRetry(() => client.spreadsheets.get({ spreadsheetId: sheetId, fields: "sheets.properties(title,sheetType)" }));
+  const meta = await patient(() => client.spreadsheets.get({ spreadsheetId: sheetId, fields: "sheets.properties(title,sheetType)" }));
   const titles = (meta.data.sheets ?? []).map((s) => s.properties).filter((p) => p?.title && (p.sheetType ?? "GRID") === "GRID").map((p) => p!.title!);
   if (!titles.length) return { notes, picked };
   const q = (t: string) => `'${t.replace(/'/g, "''")}'`;
-  const heads = await withSheetsRetry(() => client.spreadsheets.values.batchGet({ spreadsheetId: sheetId, ranges: titles.map((t) => `${q(t)}!A1:BZ1`) }));
+  const heads = await patient(() => client.spreadsheets.values.batchGet({ spreadsheetId: sheetId, ranges: titles.map((t) => `${q(t)}!A1:BZ1`) }));
   const wanted: { title: string; final: boolean; phone: number; why: number; status: number }[] = [];
   (heads.data.valueRanges ?? []).forEach((vr, i) => {
     const h = (vr.values?.[0] ?? []).map((c) => lower(String(c ?? "")));
@@ -150,7 +152,7 @@ async function readOurLists(sheetId: string, client: sheets_v4.Sheets = getSheet
     if (final || (phone >= 0 && (why >= 0 || status >= 0))) wanted.push({ title: titles[i], final, phone, why, status });
   });
   if (!wanted.length) return { notes, picked };
-  const data = await withSheetsRetry(() => client.spreadsheets.values.batchGet({ spreadsheetId: sheetId, ranges: wanted.map((w) => `${q(w.title)}!A1:BZ3000`) }));
+  const data = await patient(() => client.spreadsheets.values.batchGet({ spreadsheetId: sheetId, ranges: wanted.map((w) => `${q(w.title)}!A1:BZ3000`) }));
   (data.data.valueRanges ?? []).forEach((vr, i) => {
     const w = wanted[i];
     const rows = vr.values ?? [];

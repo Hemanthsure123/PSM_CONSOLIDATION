@@ -29,9 +29,12 @@ const pctText = (v: number | null) => (v === null ? "-" : `${v}%`);
 
 type Cell = string | number;
 
+/** Text stays text ("29 Dec 2026", "0%" are not turned into a date or a number); formulas and numbers as they are. */
+const asEntered = (c: Cell): Cell => (typeof c === "string" && c && !c.startsWith("=") ? `'${c}` : c);
+
 async function rewrite(id: string, tab: string, rows: Cell[][]): Promise<void> {
   await sr(() => getSheetsWriter().spreadsheets.values.clear({ spreadsheetId: id, range: `${q(tab)}!A1:Z5000` }));
-  if (rows.length) await sr(() => getSheetsWriter().spreadsheets.values.update({ spreadsheetId: id, range: `${q(tab)}!A1`, valueInputOption: "USER_ENTERED", requestBody: { values: rows } }));
+  if (rows.length) await sr(() => getSheetsWriter().spreadsheets.values.update({ spreadsheetId: id, range: `${q(tab)}!A1`, valueInputOption: "USER_ENTERED", requestBody: { values: rows.map((r) => r.map(asEntered)) } }));
 }
 
 /** The health lines at the top of the dashboard. */
