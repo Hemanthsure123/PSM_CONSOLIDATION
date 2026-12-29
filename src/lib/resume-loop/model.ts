@@ -2,7 +2,7 @@
  * Résumé refinement loop — the per-candidate state, the loop status and the KPIs. Pure.
  */
 
-import { CHECK, type Check, LOOP, type LoopStatus, SHARED_OPTIONS, SLA_H, VERIFIED, WHERE } from "./config";
+import { C, CHECK, CHECK_ALIASES, type Check, HEADER_ALIASES, LOOP, type LoopStatus, OWNER_COLS, SHARED_OPTIONS, SLA_H, UPDATED_SLOTS, VALUE_ALIASES, VERIFIED, WHERE } from "./config";
 
 /** One job the candidate was not shortlisted for, as the automation remembers it. */
 export interface RejState {
@@ -24,7 +24,7 @@ export interface RejState {
   doneAt?: number;
 }
 
-/** What the automation remembers about a candidate (the hidden "State" cell, JSON). */
+/** What the automation remembers about a candidate (kept in the database, store.ts; the old sheets kept it as JSON in a hidden "State" cell). */
 export interface CandidateState {
   v: 2;
   rej: Record<string, RejState>;
@@ -36,8 +36,6 @@ export interface CandidateState {
   docReadAt?: string;
   /** 2 = the document has the empty layout (one "Company · Role · CTC" line per tab, no Overview). */
   layout?: 2;
-  /** The dropdown's options last written (to rewrite only on change). */
-  options?: string[];
 }
 
 export interface ResumeCheck {
@@ -55,10 +53,16 @@ export function emptyState(): CandidateState {
   return { v: 2, rej: {}, checks: {}, verifiedAt: {} };
 }
 
+/** The old hidden "State" cell (JSON) → state; earlier wording of the checks is read as the new one. */
 export function parseState(raw: string): CandidateState {
   try {
-    const s = JSON.parse(raw) as Partial<CandidateState>;
-    if (s && s.v === 2) return { ...emptyState(), ...s, v: 2 };
+    const s = JSON.parse(raw) as Partial<CandidateState> & { options?: unknown };
+    if (s && s.v === 2) {
+      const out: CandidateState = { ...emptyState(), ...s, v: 2 };
+      delete (out as { options?: unknown }).options;
+      for (const r of Object.values(out.rej)) r.check = (Object.values(CHECK) as string[]).includes(r.check) ? r.check : (CHECK_ALIASES[r.check] ?? CHECK.pending);
+      return out;
+    }
   } catch {
     /* empty or hand-edited: start again */
   }
@@ -142,9 +146,6 @@ export interface Kpis {
   rejections: number;
   companyScreening: number;
   nxtwaveScreening: number;
-  /** Rejections whose document tab is ready (the feedback prepared). */
-  prepared: number;
-  preparedPct: number | null;
   analysed: number;
   analysedPct: number | null;
   pending: number;
@@ -181,8 +182,6 @@ export function kpis(cands: CandidateRow[], rej: RejectionRow[], loops: Map<stri
     rejections: rej.length,
     companyScreening: rej.filter((r) => r.where === WHERE.company).length,
     nxtwaveScreening: rej.filter((r) => r.where === WHERE.nxtwave).length,
-    prepared: rej.filter((r) => r.check !== CHECK.preparing).length,
-    preparedPct: pct(rej.filter((r) => r.check !== CHECK.preparing).length, rej.length),
     analysed: done.length,
     analysedPct: pct(done.length, rej.length),
     pending: rej.filter((r) => r.check === CHECK.pending || r.check === CHECK.noTab).length,
@@ -205,6 +204,9 @@ export function kpis(cands: CandidateRow[], rej: RejectionRow[], loops: Map<stri
     linksRated: rated((c) => c.links),
   };
 }
+
+/** The IST month, YYYY-MM. */
+export const monthOf = (ms: number) => new Date(ms + 330 * 60_000).toISOString().slice(0, 7);
 
 /** Monday of the IST week, YYYY-MM-DD. */
 export function weekOf(ms: number): string {
@@ -245,4 +247,142 @@ export function improvementWritten(tabText: string): boolean {
   const words = points.join(" ").split(/\s+/).filter((w) => /[A-Za-z]/.test(w)).length;
   const real = points.filter((l) => l.split(/\s+/).length >= 4);
   return real.length >= 3 || words >= 25;
+}
+
+const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const shortDay = (ms: number) => {
+  const d = new Date(ms + 330 * 60_000);
+  return `${d.getUTCDate()} ${MON[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
+};
+
+export interface ListCell {
+  text: string;
+  /** Character ranges (UTF-16) that link to a document tab. */
+  links: { start: number; end: number; uri: string }[];
+  /** Changes whenever the text or a link changes (to rewrite the cell only then). */
+  sig: string;
+}
+
+/**
+ * The "Not shortlisted for" cell: every company, newest first, one per line —
+ * "Company · Role · CTC (15 Dec 2026)", plus " – written" once the feedback is in. Each line links to
+ * its tab in the candidate's document (a tab still being made has no link yet).
+ */
+export function listCell(items: { label: string; at: number; done: boolean; url: string | null }[]): ListCell {
+  const sorted = [...items].sort((a, b) => b.at - a.at || a.label.localeCompare(b.label));
+  const links: ListCell["links"] = [];
+  let text = "";
+  for (const it of sorted) {
+    if (text) text += "\n";
+    const line = `${it.label} (${shortDay(it.at)})${it.done ? " – written" : ""}`;
+    if (it.url) links.push({ start: text.length, end: text.length + line.length, uri: it.url });
+    text += line;
+  }
+  return { text, links, sig: `${text}|${links.map((l) => l.uri).join(",")}` };
+}
+
+// ── The stored candidate (store.ts) and the old layout ─────────────────────
+
+/** The owner's inputs in the sheet, copied to the database every pass (to rebuild a damaged sheet). */
+export interface OwnerInputs {
+  shared: string;
+  quality: string;
+  ats: string;
+  links: string;
+  notes: string;
+  resumes: { slot: number; url: string; verified: string }[];
+}
+
+export interface Stored {
+  uid: string;
+  name: string;
+  docId: string;
+  state: CandidateState;
+  inputs: OwnerInputs;
+  sharedAt: number | null;
+  /** What was last written into the "Not shortlisted for" cell. */
+  listSig: string;
+  inPool: boolean;
+}
+
+export const emptyInputs = (): OwnerInputs => ({ shared: "", quality: "", ats: "", links: "", notes: "", resumes: [] });
+export const newStored = (uid: string, name: string): Stored => ({ uid, name, docId: "", state: emptyState(), inputs: emptyInputs(), sharedAt: null, listSig: "", inPool: true });
+
+/** A row of the sheet as read, by today's column names (earlier names and dropdown values mapped). */
+export interface OldRow {
+  values: Record<string, string>;
+  /** Updated résumé links by slot (1-based index − 1). */
+  resumes: string[];
+}
+
+const isUrl = (s: string) => /^https?:\/\/\S+$/i.test(s.trim());
+
+/**
+ * The rows of a Candidates tab of any earlier layout → OldRow (by today's names). [links]: the real URL
+ * behind a linked cell, keyed "rowIndex:colIndex".
+ */
+export function oldRowsFrom(headers: string[], rows: string[][], links: Map<string, string>): OldRow[] {
+  const canon = headers.map((h) => HEADER_ALIASES[h.trim()] ?? h.trim());
+  return rows.map((r, i) => {
+    const values: Record<string, string> = {};
+    canon.forEach((h, j) => {
+      if (!h || h in values) return;
+      const v = String(r[j] ?? "").trim();
+      values[h] = VALUE_ALIASES[v] ?? v;
+    });
+    const resumes = Array.from({ length: UPDATED_SLOTS }, (_, k) => {
+      const j = canon.indexOf(C.resume(k + 1));
+      if (j < 0) return "";
+      const text = String(r[j] ?? "").trim();
+      return links.get(`${i}:${j}`) ?? (isUrl(text) ? text : "");
+    });
+    return { values, resumes };
+  });
+}
+
+/** Whether the old table had a column (by today's name). */
+export const hadColumn = (headers: string[], name: string) => headers.some((h) => (HEADER_ALIASES[h.trim()] ?? h.trim()) === name);
+
+/** The owner's inputs in an old row. */
+export function inputsFrom(row: OldRow): OwnerInputs {
+  const v = (h: string) => row.values[h] ?? "";
+  return {
+    shared: v(C.shared),
+    quality: v(C.quality),
+    ats: v(C.ats),
+    links: v(C.links),
+    notes: v(C.notes),
+    resumes: row.resumes.flatMap((url, k) => (url ? [{ slot: k + 1, url, verified: v(C.check(k + 1)) }] : [])),
+  };
+}
+
+/**
+ * The one-time move of the memory from the sheet's hidden "State", "Doc ID" columns into the database.
+ * Rows without a UID are skipped; a UID seen twice keeps its first row.
+ */
+export function importOld(rows: OldRow[], now: number): Stored[] {
+  const out = new Map<string, Stored>();
+  for (const row of rows) {
+    const uid = row.values[C.uid] ?? "";
+    if (!uid || out.has(uid)) continue;
+    const s = newStored(uid, row.values[C.name] ?? "");
+    s.state = parseState(row.values.State ?? "");
+    s.docId = row.values["Doc ID"] ?? "";
+    s.inputs = inputsFrom(row);
+    if (isShared(s.inputs.shared)) s.sharedAt = now;
+    out.set(uid, s);
+  }
+  return [...out.values()];
+}
+
+/** The owner's columns of a row as cell values, in OWNER_COLS order (a rebuilt or restored row). */
+export function ownerCells(inputs: OwnerInputs): Record<string, string> {
+  const out: Record<string, string> = { [C.shared]: inputs.shared, [C.quality]: inputs.quality, [C.ats]: inputs.ats, [C.links]: inputs.links, [C.notes]: inputs.notes };
+  for (const r of inputs.resumes) {
+    if (r.slot < 1 || r.slot > UPDATED_SLOTS) continue;
+    out[C.resume(r.slot)] = r.url;
+    out[C.check(r.slot)] = r.verified;
+  }
+  for (const h of OWNER_COLS) out[h] ??= "";
+  return out;
 }

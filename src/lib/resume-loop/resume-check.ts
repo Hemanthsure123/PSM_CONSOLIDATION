@@ -2,12 +2,13 @@ import "server-only";
 import { fetchResume } from "@/lib/resume";
 import { contentFromBytes, looksLikeResume } from "@/lib/resume-content";
 import { collectResumeUrls } from "@/lib/resume-links";
+import { LINKS_OPTIONS } from "./config";
 import type { ResumeCheck } from "./model";
 
 /**
  * The automatic check of an updated résumé (closing the loop): does it open, is it a text PDF (an
  * ATS can read it), and do its GitHub and live project links open for anyone. Written as a note on
- * the cell; Kasif still verifies the résumé.
+ * the cell; the owner still checks the résumé.
  */
 
 const PROFILE_ONLY = /linkedin\.com|mailto:|tel:|leetcode\.com|codechef\.com|codeforces\.com|hackerrank\.com|geeksforgeeks\.org|gmail\.com|instagram\.com|facebook\.com|twitter\.com|\bx\.com|wa\.me|credly\.com|coursera\.org|udemy\.com|nptel|naukri\.com|google\.com\/(?:drive|file)|drive\.google|docs\.google/i;
@@ -58,11 +59,11 @@ export async function checkUpdatedResume(url: string, now = Date.now()): Promise
     typeof content === "string"
       ? "the file could not be read"
       : textPdf
-        ? "text PDF ✓ (an ATS can read it)"
+        ? "a text PDF (an ATS can read it)"
         : content.source === "image"
-          ? "a photo or scan, not a text PDF ✗ (an ATS can't read it)"
+          ? "a photo or scan, not a text PDF (an ATS can't read it)"
           : content.source === "pdf"
-            ? "a PDF without readable text ✗ (likely a scan)"
+            ? "a PDF without readable text (likely a scan)"
             : `a ${content.source} file, not a PDF`;
   const note = [
     `Checked ${stamp(now)}: ${kind}`,
@@ -72,10 +73,10 @@ export async function checkUpdatedResume(url: string, now = Date.now()): Promise
   return { at: now, textPdf: typeof content === "string" ? null : textPdf, github: github.length, githubOpen: gOpen, live: live.length, liveOpen: lOpen, note };
 }
 
-/** The suggested "Verifiable links" rating from a check. */
+/** The suggested "Links working" rating from a check. */
 export function linksRating(c: ResumeCheck): string {
   if (c.textPdf === null) return "";
-  if (c.githubOpen > 0 && c.liveOpen > 0) return "Strong (GitHub + live)";
-  if (c.githubOpen > 0 || c.liveOpen > 0) return "Partial";
-  return "None";
+  if (c.githubOpen > 0 && c.liveOpen > 0) return LINKS_OPTIONS[0];
+  if (c.githubOpen > 0 || c.liveOpen > 0) return LINKS_OPTIONS[1];
+  return LINKS_OPTIONS[2];
 }

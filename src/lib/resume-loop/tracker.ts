@@ -1,35 +1,46 @@
 import "server-only";
 import type { sheets_v4 } from "googleapis";
 import { getSheetsWriter } from "@/lib/sheets";
-import { env, LOOP, type LoopStatus, SLA_H, TRACKER_TABS, WHERE } from "./config";
+import { env, LOOP, type LoopStatus, SLA_H, TRACKER_TABS, VERIFIED, WHERE } from "./config";
 import { TASK_STATE_TEXT, type TaskResult } from "./detect";
-import { type CandidateRow, isDoneProperly, isShared, type Kpis, type RejectionRow, weekOf } from "./model";
+import { type AlertRow, istStamp } from "./health";
+import { type CandidateRow, isDoneProperly, isShared, type Kpis, type RejectionRow } from "./model";
 import { batch, q, sr } from "./sheet";
-import { ensureTrackerLayout, HEAD_BG, rgb } from "./setup";
+import { ensureTrackerLayout } from "./setup";
+import type { MonthRow } from "./store";
 
 /**
- * The tracker spreadsheet (the lead's view): rewritten in full after every pass, so it always matches
- * Kasif's sheet. Dashboard (the three KPIs, speed and quality, jobs in scope, weekly trend), the
- * candidates in the loop, a by-company view and the overdue list.
+ * The tracker spreadsheet (the lead's view), rewritten in full after every pass. Plain words, no
+ * colours. Dashboard: health (what is blocking the loop and what to do), the summary of the current
+ * pool, the shortlisting tasks covered. Then every candidate, by company, waiting over 48 hours, and
+ * by month (the whole history, people who left the pool included).
  */
 
-const IST = 330 * 60_000;
-export const istStamp = (ms: number) => {
-  const d = new Date(ms + IST);
-  const mon = d.toLocaleString("en-GB", { month: "short", timeZone: "UTC" });
-  return `${d.getUTCDate()} ${mon} ${d.getUTCFullYear()}, ${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
-};
+const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const dayText = (iso: string) => {
-  const d = new Date(`${iso}T00:00:00Z`);
-  return `${d.getUTCDate()} ${d.toLocaleString("en-GB", { month: "short", timeZone: "UTC" })} ${d.getUTCFullYear()}`;
+  const [y, m, d] = iso.split("-").map(Number);
+  return `${d} ${MON[m - 1]} ${y}`;
 };
-const pctText = (v: number | null) => (v === null ? "–" : `${v}%`);
+const monthText = (ym: string) => {
+  const [y, m] = ym.split("-").map(Number);
+  return `${MON[m - 1]} ${y}`;
+};
+const pctText = (v: number | null) => (v === null ? "-" : `${v}%`);
 
 type Cell = string | number;
 
 async function rewrite(id: string, tab: string, rows: Cell[][]): Promise<void> {
-  await sr(() => getSheetsWriter().spreadsheets.values.clear({ spreadsheetId: id, range: `${q(tab)}!A1:Z3000` }));
+  await sr(() => getSheetsWriter().spreadsheets.values.clear({ spreadsheetId: id, range: `${q(tab)}!A1:Z5000` }));
   if (rows.length) await sr(() => getSheetsWriter().spreadsheets.values.update({ spreadsheetId: id, range: `${q(tab)}!A1`, valueInputOption: "USER_ENTERED", requestBody: { values: rows } }));
+}
+
+/** The health lines at the top of the dashboard. */
+export function healthLines(open: AlertRow[], lastOkAt: number): string[][] {
+  if (!open.length) return [[`Health: everything was read in the update of ${istStamp(lastOkAt)} IST. Nothing needs attention.`]];
+  return [
+    [`Health: ${open.length} problem${open.length === 1 ? "" : "s"} need${open.length === 1 ? "s" : ""} attention. The loop keeps running and uses the last good data meanwhile.`],
+    ...open.map((p) => [`Since ${istStamp(p.firstSeen)} IST: ${p.text}. What to do: ${p.fix}.`]),
+  ];
 }
 
 export async function writeTracker(input: {
@@ -39,6 +50,8 @@ export async function writeTracker(input: {
   rejections: RejectionRow[];
   loops: Map<string, LoopStatus>;
   docs: Map<string, string>;
+  health: AlertRow[];
+  months: MonthRow[];
   now: number;
 }): Promise<void> {
   const id = env.trackerId();
@@ -46,83 +59,41 @@ export async function writeTracker(input: {
   const ids = await ensureTrackerLayout(id);
   const { kpis: k, now } = input;
   const owner = env.owner();
+  const every = env.everyMin() === 60 ? "every hour" : `every ${env.everyMin()} minutes`;
 
   // Dashboard
   const dash: Cell[][] = [
-    ["Résumé Refinement Loop — Tracker"],
-    [`Academy assessed candidates · jobs in "${env.sourceTab()}" dated ${dayText(env.from())} onwards · updated ${istStamp(now)} IST (every ${env.everyMin()} min)`],
+    ["Résumé refinement loop: tracker"],
+    [`Updated ${istStamp(now)} IST, ${every}. Covers Academy assessed candidates and the shortlisting tasks in "${env.sourceTab()}" dated ${dayText(env.from())} onwards.`],
     [],
-    ["THE THREE KPIs", "Value", "Detail"],
-    ["KPI 1 · Input: rejections to analyse", k.rejections, `${k.companyScreening} by company screening · ${k.nxtwaveScreening} by NxtWave screening · ${k.rejectedCandidates} candidates`],
-    ["Feedback prepared (document tab ready)", pctText(k.preparedPct), `${k.prepared} of ${k.rejections} rejections have their tab in the candidate's document`],
-    [`KPI 2 · Output: analysed properly by ${owner}`, pctText(k.analysedPct), `${k.analysed} of ${k.rejections} (improvement points written in the candidate's document)`],
-    ["KPI 3 · Loop closed (verified updated résumé)", pctText(k.closedPct), `${k.closed} of ${k.rejectedCandidates} candidates with a rejection`],
+    ...healthLines(input.health, now),
     [],
-    ["SPEED AND QUALITY", "Value", "Detail"],
-    ["Analyses not done yet", k.pending + k.preparing, `${k.pending} waiting for ${owner}'s points · ${k.preparing} tabs being prepared · ${k.overdue} older than ${SLA_H} h`],
-    ["Median hours from detection to Done", k.medianHours ?? "–", `${pctText(k.withinSlaPct)} within the ${SLA_H} h target`],
-    ["Documents shared with candidates", pctText(k.docsSharedPct), `${k.docsShared} of ${k.rejectedCandidates} candidates`],
-    ["Updated résumés collected", k.resumes, `${k.withResume} candidates · ${k.verified} verified`],
-    ["Project quality (rated)", k.qualityRated, ["Strong", "Average", "Weak"].map((x) => `${x} ${k.quality[x] ?? 0}`).join(" · ")],
-    ["ATS friendly", k.atsRated ? `${Math.round((k.atsYes / k.atsRated) * 100)}%` : "–", `${k.atsYes} of ${k.atsRated} rated`],
-    ["Strong verifiable links (GitHub + live)", k.linksRated ? `${Math.round((k.linksStrong / k.linksRated) * 100)}%` : "–", `${k.linksStrong} of ${k.linksRated} rated`],
-    [],
-    ["JOBS IN SCOPE", "Task date", "Role", "CTC (LPA)", "Academy applicants", "Sent to company", "Not shortlisted (company)", "Not shortlisted (NxtWave)", "Status"],
   ];
-  const jobsStart = dash.length;
+  const bold: number[] = [0];
+  bold.push(dash.length);
+  dash.push(["Summary", "Value", "Detail"]);
+  dash.push(
+    ["Academy assessed candidates", k.candidates, ""],
+    ["Candidates not shortlisted for at least one company", k.rejectedCandidates, ""],
+    ["Not-shortlisted cases (one per candidate and company)", k.rejections, `${k.companyScreening} by the company's screening, ${k.nxtwaveScreening} by NxtWave's screening`],
+    [`Feedback written by ${owner}`, pctText(k.analysedPct), `${k.analysed} of ${k.rejections}`],
+    ["Feedback still to write", k.pending + k.preparing, `${k.overdue} waiting over ${SLA_H} hours`],
+    ["Median hours to write feedback", k.medianHours ?? "-", `${pctText(k.withinSlaPct)} within ${SLA_H} hours`],
+    ["Documents shared with candidates", pctText(k.docsSharedPct), `${k.docsShared} of ${k.rejectedCandidates} candidates`],
+    ["Updated résumés received", k.resumes, `from ${k.withResume} candidates, ${k.verified} approved`],
+    ["Loop closed (updated résumé approved)", pctText(k.closedPct), `${k.closed} of ${k.rejectedCandidates} candidates`],
+    ["Project quality rated", k.qualityRated, ["Strong", "Average", "Weak"].map((x) => `${x} ${k.quality[x] ?? 0}`).join(", ")],
+    ["ATS friendly", k.atsRated ? `${Math.round((k.atsYes / k.atsRated) * 100)}%` : "-", `${k.atsYes} of ${k.atsRated} rated`],
+    ["Links working (GitHub and live)", k.linksRated ? `${Math.round((k.linksStrong / k.linksRated) * 100)}%` : "-", `${k.linksStrong} of ${k.linksRated} rated`],
+    [],
+  );
+  bold.push(dash.length);
+  dash.push(["Shortlisting tasks covered", "Task date", "Role", "CTC (LPA)", "Academy applicants", "Sent to company", "Not shortlisted by company", "Not shortlisted by NxtWave", "Status"]);
   for (const t of input.tasks) {
-    dash.push([
-      t.task.company || t.req?.company || "",
-      dayText(t.task.day),
-      t.req?.role ?? "",
-      t.req?.ctc ?? "",
-      t.applicants,
-      t.sent,
-      t.company,
-      t.nxtwave,
-      TASK_STATE_TEXT[t.state],
-    ]);
+    dash.push([t.task.company || t.req?.company || "", dayText(t.task.day), t.req?.role ?? "", t.req?.ctc ?? "", t.applicants, t.sent, t.company, t.nxtwave, TASK_STATE_TEXT[t.state]]);
   }
-  dash.push([]);
-  const weekStart = dash.length;
-  dash.push(["BY WEEK (Monday)", "New rejections", "Analysed properly", "Résumés verified"]);
-  const weeks = new Map<string, [number, number, number]>();
-  const bump = (ms: number | null, i: 0 | 1 | 2) => {
-    if (!ms) return;
-    const w = weekOf(ms);
-    const v = weeks.get(w) ?? [0, 0, 0];
-    v[i]++;
-    weeks.set(w, v);
-  };
-  for (const r of input.rejections) {
-    bump(r.detectedAt, 0);
-    if (isDoneProperly(r)) bump(r.doneAt, 1);
-  }
-  for (const c of input.candidates) for (const ms of Object.values(c.state.verifiedAt)) bump(ms, 2);
-  for (const [w, v] of [...weeks.entries()].sort((a, b) => b[0].localeCompare(a[0])).slice(0, 12)) dash.push([`Week of ${dayText(w)}`, ...v]);
+  if (!input.tasks.length) dash.push(["No shortlisting tasks in this period yet."]);
   await rewrite(id, TRACKER_TABS.dash, dash);
-
-  const dg = ids.get(TRACKER_TABS.dash)!;
-  const section = (row: number, cols = 3): sheets_v4.Schema$Request => ({
-    repeatCell: {
-      range: { sheetId: dg, startRowIndex: row, endRowIndex: row + 1, startColumnIndex: 0, endColumnIndex: cols },
-      cell: { userEnteredFormat: { backgroundColor: HEAD_BG, textFormat: { bold: true, foregroundColor: rgb("FFFFFF") } } },
-      fields: "userEnteredFormat(backgroundColor,textFormat)",
-    },
-  });
-  await batch(id, [
-    { repeatCell: { range: { sheetId: dg, startRowIndex: 0, endRowIndex: 60, startColumnIndex: 0, endColumnIndex: 9 }, cell: { userEnteredFormat: { backgroundColor: rgb("FFFFFF"), textFormat: { bold: false, fontSize: 10, foregroundColor: rgb("222222") }, wrapStrategy: "WRAP", verticalAlignment: "MIDDLE" } }, fields: "userEnteredFormat(backgroundColor,textFormat,wrapStrategy,verticalAlignment)" } },
-    { repeatCell: { range: { sheetId: dg, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: 1 }, cell: { userEnteredFormat: { textFormat: { bold: true, fontSize: 16, foregroundColor: HEAD_BG }, wrapStrategy: "OVERFLOW_CELL" } }, fields: "userEnteredFormat(textFormat,wrapStrategy)" } },
-    { repeatCell: { range: { sheetId: dg, startRowIndex: 1, endRowIndex: 2, startColumnIndex: 0, endColumnIndex: 1 }, cell: { userEnteredFormat: { textFormat: { italic: true, foregroundColor: rgb("666666") }, wrapStrategy: "OVERFLOW_CELL" } }, fields: "userEnteredFormat(textFormat,wrapStrategy)" } },
-    section(3),
-    section(8),
-    section(jobsStart - 1, 9),
-    section(weekStart, 4),
-    { repeatCell: { range: { sheetId: dg, startRowIndex: 4, endRowIndex: 7, startColumnIndex: 1, endColumnIndex: 2 }, cell: { userEnteredFormat: { textFormat: { bold: true, fontSize: 18, foregroundColor: HEAD_BG }, horizontalAlignment: "CENTER" } }, fields: "userEnteredFormat(textFormat,horizontalAlignment)" } },
-    { repeatCell: { range: { sheetId: dg, startRowIndex: 4, endRowIndex: 7, startColumnIndex: 0, endColumnIndex: 1 }, cell: { userEnteredFormat: { textFormat: { bold: true } } }, fields: "userEnteredFormat.textFormat" } },
-    { repeatCell: { range: { sheetId: dg, startRowIndex: 9, endRowIndex: 16, startColumnIndex: 1, endColumnIndex: 2 }, cell: { userEnteredFormat: { textFormat: { bold: true }, horizontalAlignment: "CENTER" } }, fields: "userEnteredFormat(textFormat,horizontalAlignment)" } },
-    { updateDimensionProperties: { range: { sheetId: dg, dimension: "ROWS", startIndex: 4, endIndex: 7 }, properties: { pixelSize: 46 }, fields: "pixelSize" } },
-  ]);
 
   // Every Academy assessed candidate (one row each), the open loops first.
   const byUid = new Map<string, RejectionRow[]>();
@@ -131,22 +102,19 @@ export async function writeTracker(input: {
   const all = [...input.candidates].sort(
     (a, b) => order.indexOf(input.loops.get(a.uid) ?? LOOP.none) - order.indexOf(input.loops.get(b.uid) ?? LOOP.none) || a.name.localeCompare(b.name),
   );
-  const candRows: Cell[][] = [
-    ["Candidate", "Mentor", "Rejections (input)", "Analysed properly", "Analysis %", "Document shared", "Résumés collected", "Résumés verified", "Loop status", "Project quality", "ATS friendly", "Verifiable links", "Feedback document"],
-  ];
+  const candRows: Cell[][] = [["Candidate", "Mentor", "Companies", "Feedback written", "Document shared", "Résumés received", "Résumés approved", "Status", "Project quality", "ATS friendly", "Links working", "Feedback document"]];
   for (const c of all) {
     const rs = byUid.get(c.uid) ?? [];
-    const done = rs.filter(isDoneProperly).length;
     const doc = input.docs.get(c.uid);
+    const received = c.resumes.filter((r) => r.url).length;
     candRows.push([
       c.name,
       c.mentor,
-      rs.length,
-      done,
-      rs.length ? `${Math.round((done / rs.length) * 100)}%` : "–",
+      rs.length || "",
+      rs.length ? rs.filter(isDoneProperly).length : "",
       rs.length ? (isShared(c.shared) ? c.shared : "Not shared") : "",
-      c.resumes.filter((r) => r.url).length,
-      c.resumes.filter((r) => r.url && r.verified.startsWith("Verified")).length,
+      received || "",
+      received ? c.resumes.filter((r) => r.url && r.verified === VERIFIED.yes).length : "",
       input.loops.get(c.uid) ?? LOOP.none,
       c.quality,
       c.ats,
@@ -159,17 +127,17 @@ export async function writeTracker(input: {
   // By company
   const byJob = new Map<string, RejectionRow[]>();
   for (const r of input.rejections) byJob.set(r.label, [...(byJob.get(r.label) ?? []), r]);
-  const compRows: Cell[][] = [["Company · Role · CTC", "Rejections", "Company screening", "NxtWave screening", "Analysed properly", "Analysis %", "Not done yet", "Oldest not done (days)"]];
-  for (const [label, rs] of [...byJob.entries()].sort((a, b) => b[1].length - a[1].length)) {
-    const done = rs.filter(isDoneProperly).length;
+  const compRows: Cell[][] = [["Company, role and CTC", "Not-shortlisted cases", "By the company's screening", "By NxtWave's screening", "Feedback written", "Feedback still to write", "Oldest waiting (days)"]];
+  for (const [label, rs] of [...byJob.entries()].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]))) {
     const open = rs.filter((r) => !isDoneProperly(r));
     const oldest = open.reduce((m, r) => Math.min(m, r.detectedAt ?? now), now);
-    compRows.push([label, rs.length, rs.filter((r) => r.where === WHERE.company).length, rs.filter((r) => r.where === WHERE.nxtwave).length, done, `${Math.round((done / rs.length) * 100)}%`, open.length, open.length ? Math.floor((now - oldest) / 86400_000) : "–"]);
+    compRows.push([label, rs.length, rs.filter((r) => r.where === WHERE.company).length, rs.filter((r) => r.where === WHERE.nxtwave).length, rs.length - open.length, open.length, open.length ? Math.floor((now - oldest) / 86400_000) : "-"]);
   }
+  if (compRows.length === 1) compRows.push(["No companies yet."]);
   await rewrite(id, TRACKER_TABS.companies, compRows);
 
-  // Candidates with an analysis older than the target (one row per candidate).
-  const lateRows: Cell[][] = [["Candidate", "Mentor", "Companies waiting", "Oldest waiting since", "Hours waiting", "Companies"]];
+  // Candidates whose feedback has waited longer than the target (one row per candidate).
+  const lateRows: Cell[][] = [["Candidate", "Mentor", "Companies waiting", "Waiting since", "Hours waiting", "Companies"]];
   const late = [...byUid.entries()]
     .map(([uid, rs]) => ({ uid, open: rs.filter((r) => !isDoneProperly(r) && r.detectedAt !== null && now - r.detectedAt > SLA_H * 3600_000) }))
     .filter((x) => x.open.length)
@@ -180,6 +148,27 @@ export async function writeTracker(input: {
     const c = byId.get(x.uid);
     lateRows.push([c?.name ?? x.uid, c?.mentor ?? "", x.open.length, istStamp(x.oldest), Math.round((now - x.oldest) / 3600_000), x.open.map((r) => r.label).join("; ")]);
   }
-  if (!late.length) lateRows.push([`Nothing older than ${SLA_H} hours.`]);
+  if (!late.length) lateRows.push([`Nothing has waited over ${SLA_H} hours.`]);
   await rewrite(id, TRACKER_TABS.pending, lateRows);
+
+  // By month: the whole history.
+  const monthRows: Cell[][] = [["Month", "New not-shortlisted cases", "Feedback written", "Documents shared", "Updated résumés approved"]];
+  for (const m of input.months) monthRows.push([monthText(m.month), m.cases, m.written, m.shared, m.approved]);
+  if (monthRows.length === 1) monthRows.push(["Nothing yet."]);
+  await rewrite(id, TRACKER_TABS.month, monthRows);
+
+  // Plain look on every tab: formats reset, the header row (and the dashboard's section rows) bold.
+  const reqs: sheets_v4.Schema$Request[] = [];
+  for (const t of Object.values(TRACKER_TABS)) {
+    const gid = ids.get(t)!;
+    reqs.push(
+      { repeatCell: { range: { sheetId: gid }, cell: { userEnteredFormat: { verticalAlignment: "TOP", wrapStrategy: t === TRACKER_TABS.dash ? "OVERFLOW_CELL" : "CLIP" } }, fields: "userEnteredFormat" } },
+      { updateSheetProperties: { properties: { sheetId: gid, gridProperties: { frozenRowCount: t === TRACKER_TABS.dash ? 0 : 1, hideGridlines: false } }, fields: "gridProperties(frozenRowCount,hideGridlines)" } },
+      { updateDimensionProperties: { range: { sheetId: gid, dimension: "COLUMNS", startIndex: 0, endIndex: 1 }, properties: { pixelSize: t === TRACKER_TABS.dash ? 380 : 230 }, fields: "pixelSize" } },
+      { updateDimensionProperties: { range: { sheetId: gid, dimension: "COLUMNS", startIndex: 1, endIndex: 12 }, properties: { pixelSize: 140 }, fields: "pixelSize" } },
+    );
+    const rows = t === TRACKER_TABS.dash ? bold : [0];
+    for (const r of rows) reqs.push({ repeatCell: { range: { sheetId: gid, startRowIndex: r, endRowIndex: r + 1 }, cell: { userEnteredFormat: { textFormat: { bold: true } } }, fields: "userEnteredFormat.textFormat.bold" } });
+  }
+  await batch(id, reqs);
 }

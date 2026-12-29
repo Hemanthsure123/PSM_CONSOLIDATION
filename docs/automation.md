@@ -286,41 +286,91 @@ Server settings (Render → Environment):
 
 ## Résumé refinement loop
 
-Academy assessed candidates whose profile was not shortlisted for a job get feedback on their résumé, and
-the loop closes when an updated résumé is collected and verified. Code: `src/lib/resume-loop/`; on when
-`RESUME_LOOP_SHEET_ID` is set (the ticker runs a pass every `RESUME_LOOP_EVERY_MIN` minutes, default 10).
+Academy assessed candidates whose profile was not shortlisted for a job get written feedback on their
+résumé, and the loop closes when an updated résumé is collected and approved. Code: `src/lib/resume-loop/`;
+on when `RESUME_LOOP_SHEET_ID` is set. Built to run unattended for years: the database is the memory, the
+sheets are views rebuilt from it, settings live in the sheet, and every problem is reported in plain words.
 
-**Scope.** Shortlisting tasks in "Profile Shortlisting - New" dated on or after `RESUME_LOOP_FROM`. For each task's job:
-- *Company screening*: the company sheet (via `app.company_shares`) shows a screening / résumé-shortlisting rejection.
-- *NxtWave screening*: the candidate applied (internal sheet) but isn't in the company sheet, once the task was
-  delivered 24 h ago and the company sheet was read after that. A job with no company sheet in the CRPs master
-  never produces rejections (who was sent can't be told); the tracker says so.
+**When it runs.** Once an hour at the top of the IST hour (`RESUME_LOOP_EVERY_MIN`, default 60), from the
+server's one-minute ticker (`src/lib/mobile/ticker.ts`). A failed pass is tried again every 10 minutes until one
+succeeds. After a restart, the time of the last good pass (`app.resume_loop_runs`) decides, so an hour is never
+skipped or run twice. The free Render server is kept awake by pg_cron and the 5-minute GitHub tick
+(`.github/workflows/mobile-tick.yml`); if both stop, the server sleeps and the loop pauses until it wakes.
 
-**Kasif's sheet** (anyone with the link can edit): one row per Academy assessed candidate — the row count always
-equals the assessed pool (new people added, removed ones deleted, at most 25 a pass). Grey columns are the
-automation's; white columns are Kasif's (document shared, up to 5 updated résumés + Verified, project quality,
-ATS friendly, verifiable links, notes). "Not shortlisted for ▼" lists the candidate's jobs (✓ analysed, ○ not yet);
-"Open that tab" follows the pick. "Why not shortlisted" is the internal screening note — never in the document.
-Hidden: UID, Doc ID, Tab map, State (JSON: the rejections, résumé checks, when each résumé was verified).
+**Scope.** Shortlisting tasks in the task list ("Task list sheet" / "Task list tab" settings) dated on or after
+"Tasks from". For each task's job:
+- *Company screening*: the company sheet (`app.company_shares`) shows a screening / résumé-shortlisting rejection.
+- *NxtWave screening*: the candidate applied (internal sheet) but is not in the company sheet, 2 h after the
+  delivery (or 2 days after the task date with no delivery time). With no company sheet, our final shortlist in
+  the internal sheet is the sent list. A candidate who shows up in the company sheet later is dropped again
+  (unless the feedback was already written).
 
-**Documents** (team account; the Docs API is off in the service account's project): one Google Doc per
-candidate in `RESUME_LOOP_DOCS_FOLDER_ID`, anyone with the link can view, found again by Drive appProperties
-`rlUid`. One tab per job, holding only its "Company · Role · CTC" line; Kasif writes the improvement points
-below it (no overview tab, nothing pre-filled). Documents made with the first layout (Overview + a pre-filled
-résumé review) are moved to this one once (`state.layout = 2`), keeping any points already written.
+**Where the data lives.** Migration 033, written only by the hourly pass (`store.ts`):
 
-**Done properly** = below the tab's first line there are at least 3 real points (4+ words each) or 25 words. Only
-documents whose Drive modifiedTime changed are re-read. **Updated résumés**: each link is checked once (opens? text
-PDF? GitHub / live links open?) and the result is a note on the cell; ATS friendly / Verifiable links are
-suggested when empty. **Loop status**: analysis pending → share the document → waiting for updated résumé →
-résumé to verify → Closed ✓ (a résumé verified after the latest rejection); a new rejection reopens it.
+| Table | Holds |
+|---|---|
+| `app.resume_loop_candidates` | one row per candidate ever in the loop: document id, the owner's inputs, `in_pool` (kept after they leave) |
+| `app.resume_loop_rejections` | one row per candidate and job: company, role, CTC, source, tab id, feedback state, when written. Never deleted (`dropped_at`) |
+| `app.resume_loop_resumes` | updated résumés pasted by the owner: the automatic check, the approval and when |
+| `app.resume_loop_runs` | one row per pass: ok or not, counts, problems (about 8,800 rows a year) |
+| `app.resume_loop_alerts` | open problems: first seen, last emailed, resolved |
+| `app.resume_loop_settings` | the last valid value of each setting |
 
-**Tracker** (anyone with the link can view), rewritten every pass: Dashboard (KPI 1 rejections to analyse,
-KPI 2 % analysed properly, KPI 3 % loops closed; turnaround vs the 48 h target; documents shared; résumé quality;
-jobs in scope with why a job has no rejections; weekly trend), Candidates (every assessed candidate), By company,
-Pending > 48 h (one row per candidate).
+**The owner's sheet** (anyone with the link can edit). Tabs, in order:
+- *Candidates*: one row per Academy assessed candidate (the row count always equals the assessed pool; at most
+  25 rows removed in one pass). Columns: Candidate, Phone, Mentor, Track, **Not shortlisted for** (every company,
+  newest first, one line each with the date, each line linking to its tab in the document, "– written" once the
+  feedback is in), Companies, Feedback written, Last not shortlisted on, **Feedback document** (one link),
+  Document shared?, Updated résumé 1–5 with Résumé 1–5 check (Approved / Needs changes / Not checked), Résumés
+  received, Résumés approved, Status, Project quality, ATS friendly, Links working, Notes, Last updated, UID
+  (hidden). Plain look: bold headers, no colours, no symbols. The automation's columns carry a warning-only
+  protection.
+- *Settings*: Owner name, Alert emails, Tasks from, Task list sheet, Task list tab. Read every pass. An empty or
+  invalid value never stops the loop: the last valid value (else the server's env default) is used and the
+  problem shows on the tracker.
+- *How it works*: plain-words instructions, kept in step with the code every pass.
+
+**Statuses.** No companies yet, Write feedback, Share the document, Waiting for updated résumé, Check the
+updated résumé, Done (an approved résumé after the latest company). A new company opens the loop again.
+
+**Documents** (team account mockinterviews2; the Docs API is off in the service account's project): one Google
+Doc per candidate in `RESUME_LOOP_DOCS_FOLDER_ID`, anyone with the link can view, found again by Drive
+appProperties `rlUid`. One tab per job holding only "Company · Role · CTC"; the owner writes below it.
+*Feedback written* = at least 3 real points (4+ words each) or 25 words below the first line. Only documents
+whose Drive modifiedTime changed are re-read.
+
+**Self-repair.** Every pass compares the Candidates header row with the layout. If it differs (a column moved,
+renamed or deleted, or an earlier layout), the tab is rebuilt: a hidden copy "Candidates (old layout, date)" is
+kept for 30 days, the owner's typed values are carried over by column name (earlier names are mapped), a value
+from a lost column comes back from the database, and the pass refills the rest. A deleted row comes back with
+the owner's values; a row that lost its UID is matched again by phone; a second row of one person is removed.
+If the database were ever empty, the memory is imported from the newest backup tab; failing that, rejections
+are found again and documents and tabs are re-linked by uid and tab title.
+
+**Health and alerts.** The top of the tracker's Dashboard says either that everything was read, or each open
+problem with since when and what to do. A problem lasting over 24 hours (a failing hourly pass: over 3 hours)
+is emailed from the team account to "Alert emails" (Settings tab, else env `RESUME_LOOP_ALERT_TO`), at most
+once a day per problem, until it is fixed.
+
+| Problem shown | What to do |
+|---|---|
+| The internal sheet of the X task can't be opened | Share that sheet with the service account or mockinterviews2 (Viewer) |
+| The X task has no internal sheet link | Add the link in the task list |
+| The documents account (mockinterviews2) is disconnected | Reconnect the team Google account in the placement app |
+| N candidate documents could not be updated | Usually a short Google limit that clears itself; if it lasts a day, check the server logs |
+| N rows are not in the assessed pool any more | Check the assessed pool is complete; delete the rows if those people really left |
+| The setting "…" is not valid | Correct it in the Settings tab |
+| The tracker could not be updated | Check the tracker exists and is shared with the service account (Editor) |
+| The hourly update failed: … | Tried again every 10 minutes; check the task list sheet is shared and its tab name matches Settings |
+
+**Handing over to a new owner.** Change "Owner name" in the Settings tab (and "Alert emails" if needed), and
+give the new owner edit access to the sheet. Nothing else: no code change, no deploy.
+
+**Tracker** (anyone with the link can view), rewritten every pass: Dashboard (health, summary of the current
+pool, shortlisting tasks covered and why a task has no cases), Candidates, By company, Waiting over 48 hours,
+By month (the whole history from the database, people who left the pool included).
 
 **Setup / by hand.** `npx tsx scripts/resume-loop-setup.ts` (folder, sheets, sharing, layout; prints the env ids);
-`npx tsx scripts/resume-loop-pass.ts [--docs]` (one pass; `--docs` needs the team account, i.e. the server).
-Test: `npx tsx scripts/resume-loop-selftest.ts`.
+`npx tsx scripts/resume-loop-pass.ts [--docs]` (one pass; `--docs` needs the team account, i.e. the server; a
+pass without documents resolves no alerts). Test: `npx tsx scripts/resume-loop-selftest.ts`.
 

@@ -75,7 +75,7 @@ async function tickOnce(): Promise<TickResult> {
     beside("interview-rounds", () => interviewRoundsTick(), "[interview-rounds] tick failed:");
     beside("interview-reports", () => interviewReportsTick(), "[interview-reports] tick failed:");
   }
-  // Résumé refinement loop (RESUME_LOOP_SHEET_ID): rejections → feedback documents → updated résumés, every 10 min.
+  // Résumé refinement loop (RESUME_LOOP_SHEET_ID): rejections → feedback documents → updated résumés, every hour (IST clock).
   if (process.env.RESUME_LOOP_SHEET_ID) beside("resume-loop", () => resumeLoopTick(), "[resume-loop] tick failed:");
   // "Ask the pool": new and replaced resumes / feedback docs, every 10 minutes (its own turn-taking; never throws).
   beside("chat-docs", () => refreshDocsIfDue(), "[chat-docs] tick failed:");

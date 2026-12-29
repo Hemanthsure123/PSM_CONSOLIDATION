@@ -1,5 +1,5 @@
 /**
- * One pass of the résumé refinement loop by hand (the server runs it every 10 minutes):
+ * One pass of the résumé refinement loop by hand (the server runs it every hour):
  *   npx tsx scripts/resume-loop-pass.ts            — sheets only (no documents)
  *   npx tsx scripts/resume-loop-pass.ts --docs     — with documents (needs the team account)
  * Needs RESUME_LOOP_SHEET_ID (and RESUME_LOOP_TRACKER_ID, RESUME_LOOP_DOCS_FOLDER_ID) in the environment.

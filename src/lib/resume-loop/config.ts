@@ -1,35 +1,59 @@
 /**
  * Résumé refinement loop — Academy assessed candidates whose profile was not shortlisted for a job
  * (by the company's screening, or by NxtWave's own screening before sending), from the shortlisting
- * tasks in "Profile Shortlisting - New" dated on or after RESUME_LOOP_FROM.
+ * tasks in the task list dated on or after the "Tasks from" setting.
  *
  * Opening the loop: each candidate gets ONE Google Doc (team account, anyone with the link can view)
- * with one tab per job they were not shortlisted for, holding only "Company · Role · CTC"; Kasif
- * writes the improvement points and marks the row Done. Closing the loop: Kasif collects up to five
- * updated résumés per candidate and marks each Verified. Two sheets: Kasif's working sheet and the
- * tracker (KPIs) — both kept by the server; no database table is needed (state lives in the sheets,
- * documents are found again by their Drive appProperties and their tab titles).
+ * with one tab per job they were not shortlisted for, holding only "Company · Role · CTC"; the owner
+ * writes the feedback below it. Closing the loop: the owner collects up to five updated résumés per
+ * candidate and approves each. The database (store.ts) is the loop's memory; the owner's sheet and the
+ * tracker are views rebuilt from it every hour, and the sheet's Settings tab changes the owner, the
+ * task list and the alert emails without a code change.
  *
  * Pure: no I/O, so the self-test can import it.
  */
 
+/** Values from the sheet's Settings tab (settings.ts), used ahead of the environment. */
+export interface SettingValues {
+  owner: string;
+  alertTo: string;
+  from: string;
+  sourceSheetId: string;
+  sourceTab: string;
+}
+let overrides: Partial<SettingValues> = {};
+export const setSettings = (v: Partial<SettingValues>) => {
+  overrides = { ...v };
+};
+
 export const env = {
-  /** Kasif's working sheet. */
+  /** The owner's working sheet. */
   sheetId: () => process.env.RESUME_LOOP_SHEET_ID?.trim() || "",
   /** The tracker (dashboard) the lead reads. */
   trackerId: () => process.env.RESUME_LOOP_TRACKER_ID?.trim() || "",
   /** Drive folder for the candidates' feedback documents (inside the shared drive). */
   docsFolderId: () => process.env.RESUME_LOOP_DOCS_FOLDER_ID?.trim() || "",
   /** The shortlisting task list. */
-  sourceSheetId: () => process.env.RESUME_LOOP_SOURCE_SHEET_ID?.trim() || "",
-  sourceTab: () => process.env.RESUME_LOOP_SOURCE_TAB?.trim() || "Profile Shortlisting - New",
-  /** Tasks dated on or after this day (IST) are in scope. */
-  from: () => process.env.RESUME_LOOP_FROM?.trim() || "2026-12-15",
-  /** Minutes between two full passes. */
-  everyMin: () => Math.min(120, Math.max(3, Number(process.env.RESUME_LOOP_EVERY_MIN) || 10)),
-  /** Who does the analysis (the sheet's wording only). */
-  owner: () => process.env.RESUME_LOOP_OWNER?.trim() || "Kasif",
+  sourceSheetId: () => overrides.sourceSheetId || process.env.RESUME_LOOP_SOURCE_SHEET_ID?.trim() || "",
+  sourceTab: () => overrides.sourceTab || process.env.RESUME_LOOP_SOURCE_TAB?.trim() || "Profile Shortlisting - New",
+  /** Tasks dated on or after this day (IST, YYYY-MM-DD) are in scope. */
+  from: () => overrides.from || process.env.RESUME_LOOP_FROM?.trim() || "2026-12-15",
+  /** Minutes between two passes (aligned to the IST clock: 60 = at the top of every hour). */
+  everyMin: () => Math.min(180, Math.max(5, Number(process.env.RESUME_LOOP_EVERY_MIN) || 60)),
+  /** Who writes the feedback (the sheet's wording only). */
+  owner: () => overrides.owner || process.env.RESUME_LOOP_OWNER?.trim() || "Kasif",
+  /** Who gets an email when the loop is blocked (comma-separated). */
+  alertTo: () => overrides.alertTo || process.env.RESUME_LOOP_ALERT_TO?.trim() || "",
 };
+
+/** Minutes before a failed pass is tried again. */
+export const RETRY_MIN = 10;
+/** Hours a problem lasts before it is emailed (a failing hourly update: sooner), and between two emails. */
+export const ALERT_AFTER_H = 24;
+export const ALERT_FAILED_AFTER_H = 3;
+export const ALERT_EVERY_H = 24;
+/** Days a backup copy of the old "Candidates" tab is kept after a rebuild. */
+export const BACKUP_DAYS = 30;
 
 /** Hours after a shortlisting task was delivered before "not sent" counts as not shortlisted (the company sheets sync hourly). */
 export const SEND_GRACE_H = 2;
@@ -52,33 +76,39 @@ export type Where = (typeof WHERE)[keyof typeof WHERE];
 /** One company tab's analysis, as the automation sees it in the document. */
 export const CHECK = {
   preparing: "Tab being prepared",
-  pending: "Improvement points not written yet",
-  ok: "✓ Done properly",
-  noTab: "⚠ The tab was not found in the document",
+  pending: "Feedback not written yet",
+  ok: "Feedback written",
+  noTab: "Tab missing in the document",
 } as const;
+/** Earlier wording of the same checks (the old State cells), read as the new one. */
+export const CHECK_ALIASES: Record<string, Check> = {
+  "Improvement points not written yet": CHECK.pending,
+  "✓ Done properly": CHECK.ok,
+  "⚠ The tab was not found in the document": CHECK.noTab,
+};
 export type Check = (typeof CHECK)[keyof typeof CHECK];
 
 export const SHARED_OPTIONS = ["Not shared", "Shared on WhatsApp", "Shared on email"];
-export const VERIFIED = { yes: "Verified ✓", fix: "Needs changes", none: "Not checked" } as const;
+export const VERIFIED = { yes: "Approved", fix: "Needs changes", none: "Not checked" } as const;
 export const VERIFIED_OPTIONS = [VERIFIED.yes, VERIFIED.fix, VERIFIED.none];
 export const QUALITY_OPTIONS = ["Strong", "Average", "Weak"];
 export const ATS_OPTIONS = ["Yes", "No"];
-export const LINKS_OPTIONS = ["Strong (GitHub + live)", "Partial", "None"];
+export const LINKS_OPTIONS = ["Strong (GitHub and live)", "Partial", "None"];
 
 export const LOOP = {
-  none: "No rejection yet",
-  analysis: "Open · analysis pending",
-  share: "Open · share the document",
-  resume: "Open · waiting for updated résumé",
-  verify: "Open · résumé to verify",
-  closed: "Closed ✓",
+  none: "No companies yet",
+  analysis: "Write feedback",
+  share: "Share the document",
+  resume: "Waiting for updated résumé",
+  verify: "Check the updated résumé",
+  closed: "Done",
 } as const;
 export type LoopStatus = (typeof LOOP)[keyof typeof LOOP];
 
 /**
- * Kasif's sheet: ONE tab, one row per Academy assessed candidate (the row count always equals the
- * assessed pool). Per-company detail lives in the candidate's document (one tab per company) and in
- * the row's dropdown; hidden columns (automation state) last.
+ * The owner's sheet: one row per Academy assessed candidate (the row count always equals the assessed
+ * pool). Every company the candidate was not shortlisted for is listed in one cell, each line linking
+ * to its tab in the candidate's document. Plain look: no colours, no symbols.
  */
 export const CANDIDATES_TAB = "Candidates";
 export const C = {
@@ -86,30 +116,23 @@ export const C = {
   phone: "Phone",
   mentor: "Mentor",
   track: "Track",
-  latest: "Latest rejection",
-  rejections: "Rejections (input)",
-  prepared: "Feedback prepared %",
-  analysed: "Analysed properly",
-  pct: "Analysis %",
-  pick: "Not shortlisted for ▼",
-  open: "Open that tab",
+  list: "Not shortlisted for",
+  companies: "Companies",
+  written: "Feedback written",
+  latest: "Last not shortlisted on",
   doc: "Feedback document",
-  why: "Why not shortlisted (internal, never share)",
-  shared: "Document shared? ▼",
+  shared: "Document shared?",
   resume: (n: number) => `Updated résumé ${n}`,
-  verified: (n: number) => `Verified ${n} ▼`,
-  collected: "Résumés collected",
-  verifiedCount: "Résumés verified",
-  loop: "Loop status",
-  quality: "Project quality ▼",
-  ats: "ATS friendly ▼",
-  links: "Verifiable links ▼",
+  check: (n: number) => `Résumé ${n} check`,
+  received: "Résumés received",
+  approved: "Résumés approved",
+  status: "Status",
+  quality: "Project quality",
+  ats: "ATS friendly",
+  links: "Links working",
   notes: "Notes",
   updated: "Last updated",
   uid: "UID",
-  docId: "Doc ID",
-  tabMap: "Tab map",
-  state: "State",
 } as const;
 
 export const CANDIDATE_HEADERS: string[] = [
@@ -117,58 +140,47 @@ export const CANDIDATE_HEADERS: string[] = [
   C.phone,
   C.mentor,
   C.track,
+  C.list,
+  C.companies,
+  C.written,
   C.latest,
-  C.rejections,
-  C.prepared,
-  C.analysed,
-  C.pct,
-  C.pick,
-  C.open,
   C.doc,
-  C.why,
   C.shared,
-  ...Array.from({ length: UPDATED_SLOTS }, (_, i) => [C.resume(i + 1), C.verified(i + 1)]).flat(),
-  C.collected,
-  C.verifiedCount,
-  C.loop,
+  ...Array.from({ length: UPDATED_SLOTS }, (_, i) => [C.resume(i + 1), C.check(i + 1)]).flat(),
+  C.received,
+  C.approved,
+  C.status,
   C.quality,
   C.ats,
   C.links,
   C.notes,
   C.updated,
   C.uid,
-  C.docId,
-  C.tabMap,
-  C.state,
 ];
-export const CANDIDATE_HIDDEN: string[] = [C.uid, C.docId, C.tabMap, C.state];
+export const CANDIDATE_HIDDEN: string[] = [C.uid];
 
-/** The columns the automation writes (everything else is Kasif's; the pick only gets a default). */
-export const AUTO_CANDIDATE_COLS = new Set<string>([
-  C.name,
-  C.phone,
-  C.mentor,
-  C.track,
-  C.latest,
-  C.rejections,
-  C.prepared,
-  C.analysed,
-  C.pct,
-  C.open,
-  C.doc,
-  C.why,
-  C.collected,
-  C.verifiedCount,
-  C.loop,
-  C.updated,
-  C.uid,
-  C.docId,
-  C.tabMap,
-  C.state,
-]);
+/** The owner's columns (everything else is written by the automation). */
+export const OWNER_COLS: string[] = [C.shared, ...Array.from({ length: UPDATED_SLOTS }, (_, i) => [C.resume(i + 1), C.check(i + 1)]).flat(), C.quality, C.ats, C.links, C.notes];
+export const AUTO_CANDIDATE_COLS = new Set<string>(CANDIDATE_HEADERS.filter((h) => !OWNER_COLS.includes(h)));
+/** The owner's columns in words (the sheet's help text and warnings). */
+export const OWNER_COLS_TEXT = `${C.shared}, Updated résumé 1 to ${UPDATED_SLOTS}, Résumé 1 to ${UPDATED_SLOTS} check, ${C.quality}, ${C.ats}, ${C.links} and ${C.notes}`;
 
+/** Earlier names of the owner's columns (a rebuild carries their values over). */
+export const HEADER_ALIASES: Record<string, string> = {
+  "Document shared? ▼": C.shared,
+  "Project quality ▼": C.quality,
+  "ATS friendly ▼": C.ats,
+  "Verifiable links ▼": C.links,
+  ...Object.fromEntries(Array.from({ length: UPDATED_SLOTS }, (_, i) => [`Verified ${i + 1} ▼`, C.check(i + 1)])),
+};
+/** Earlier dropdown values, read as the new ones. */
+export const VALUE_ALIASES: Record<string, string> = { "Verified ✓": VERIFIED.yes, "Strong (GitHub + live)": LINKS_OPTIONS[0] };
+
+export const SETTINGS_TAB = "Settings";
 export const HOW_TAB = "How it works";
-export const TRACKER_TABS = { dash: "Dashboard", candidates: "Candidates", companies: "By company", pending: "Pending > 48 h" } as const;
+export const TRACKER_TABS = { dash: "Dashboard", candidates: "Candidates", companies: "By company", pending: "Waiting over 48 hours", month: "By month" } as const;
+/** Earlier tracker tab names (renamed in place). */
+export const TRACKER_TAB_RENAMES: Record<string, string> = { "Pending > 48 h": TRACKER_TABS.pending };
 
 /** A job as the candidate and Kasif see it: "Company · Role · CTC LPA". */
 export function jobLabel(company: string, role: string, ctc: string): string {
@@ -184,5 +196,3 @@ export function tabTitle(company: string, role: string): string {
 
 export const rejectionKey = (uid: string, jobId: string) => `${uid}|${jobId.trim().toLowerCase()}`;
 
-/** The dropdown's text for one company: ✓ analysed properly, ○ not yet. */
-export const pickLabel = (label: string, done: boolean) => `${done ? "✓" : "○"} ${label}`;

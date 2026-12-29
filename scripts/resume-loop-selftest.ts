@@ -2,13 +2,17 @@
  * Self-test for the résumé refinement loop (no network, no secrets; invented people only):
  *   npx tsx scripts/resume-loop-selftest.ts
  * Who counts as not shortlisted (company / NxtWave screening), the "done properly" rule, the loop
- * status, the KPIs, and the document's wording and Docs API index math.
+ * status, the KPIs, the document's wording and Docs API index math, the "Not shortlisted for" cell
+ * (every company, one link each), the one-time import of the old sheet, the Settings tab, and when a
+ * problem is emailed.
  */
 import "./server-only-shim";
 import assert from "node:assert/strict";
-import { CHECK, jobLabel, LOOP, pickLabel, tabTitle, VERIFIED, WHERE } from "@/lib/resume-loop/config";
+import { C, CANDIDATE_HEADERS, CHECK, jobLabel, LOOP, OWNER_COLS, tabTitle, VERIFIED, WHERE } from "@/lib/resume-loop/config";
 import { type Application, detect, type DetectInput, isScreeningRejection, type Share } from "@/lib/resume-loop/detect";
-import { type CandidateRow, emptyState, improvementWritten, kpis, loopStatus, PLACEHOLDER, rejectionRows } from "@/lib/resume-loop/model";
+import { type CandidateRow, emptyState, hadColumn, importOld, improvementWritten, inputsFrom, kpis, listCell, loopStatus, oldRowsFrom, ownerCells, parseState, PLACEHOLDER, rejectionRows } from "@/lib/resume-loop/model";
+import { readSettings, parseDay } from "@/lib/resume-loop/settings";
+import { alertEmail, type AlertRow, dueAlerts, PASS_FAILED, taskProblems } from "@/lib/resume-loop/health";
 import { isOldLayout, migrationRequests, OVERVIEW, tabBlocks, writeRequests } from "@/lib/resume-loop/content";
 
 const H = 3600_000;
@@ -19,8 +23,6 @@ const from = Date.parse("2026-12-14T18:30:00Z"); // 15 Dec IST
 assert.equal(jobLabel("Acme Robotics", "Backend Intern", "10-12 LPA"), "Acme Robotics · Backend Intern · 10-12 LPA");
 assert.equal(jobLabel("Acme", "SDE", ""), "Acme · SDE");
 assert.ok(tabTitle("A Very Long Company Name Private Limited", "Senior Software Development Engineer").length <= 48);
-assert.equal(pickLabel("Acme · SDE", true), "✓ Acme · SDE");
-assert.equal(pickLabel("Acme · SDE", false), "○ Acme · SDE");
 
 // ── Screening rejections ──
 assert.ok(isScreeningRejection({ outcome: "rejected", stage: "Screening Round · Rejected" }));
@@ -221,5 +223,95 @@ const only = migrationRequests([{ tabId: "t.0", title: OVERVIEW, text: overviewT
 assert.equal(only.deleted, 0);
 assert.ok(only.requests.length === 1 && "deleteContentRange" in only.requests[0]);
 assert.equal(migrationRequests([{ tabId: "t.4", title: "Delta · DA", text: emptyTab(kasif), end: 90 }], new Map([["t.4", "Delta · DA"]])).requests.length, 0, "already moved: nothing to do");
+
+// ── The "Not shortlisted for" cell: every company, newest first, one link each ──
+const doc = "https://docs.google.com/document/d/doc-test/edit?tab=";
+const lc = listCell([
+  { label: "Acme · SDE · 10 LPA", at: Date.parse("2026-12-15T06:00:00Z"), done: true, url: `${doc}t.1` },
+  { label: "Beta · DA · 8 LPA", at: Date.parse("2026-12-20T06:00:00Z"), done: false, url: `${doc}t.2` },
+  { label: "Gamma · Intern", at: Date.parse("2026-12-18T06:00:00Z"), done: false, url: null },
+]);
+assert.equal(lc.text, "Beta · DA · 8 LPA (20 Dec 2026)\nGamma · Intern (18 Dec 2026)\nAcme · SDE · 10 LPA (15 Dec 2026) – written");
+assert.equal(lc.links.length, 2, "a tab still being made has no link yet");
+for (const l of lc.links) assert.ok(!lc.text.slice(l.start, l.end).includes("\n"), "a link never spans two lines");
+assert.equal(lc.text.slice(lc.links[0].start, lc.links[0].end), "Beta · DA · 8 LPA (20 Dec 2026)");
+assert.equal(lc.links[0].uri, `${doc}t.2`);
+assert.equal(lc.text.slice(lc.links[1].start, lc.links[1].end), "Acme · SDE · 10 LPA (15 Dec 2026) – written");
+assert.notEqual(listCell([{ label: "Acme · SDE", at: now, done: false, url: `${doc}t.1` }]).sig, listCell([{ label: "Acme · SDE", at: now, done: false, url: `${doc}t.9` }]).sig, "a new link rewrites the cell");
+assert.equal(listCell([]).text, "");
+
+// ── The plain layout ──
+for (const h of CANDIDATE_HEADERS) assert.ok(!/[▼✓○↗⚠]/.test(h), `no symbols in "${h}"`);
+assert.ok(!CANDIDATE_HEADERS.some((h) => /prepared|why not|open that tab/i.test(h)), "the removed columns stay removed");
+assert.equal(CANDIDATE_HEADERS.filter((h) => /document/i.test(h) && !/shared/i.test(h)).length, 1, "one document link");
+for (const v of Object.values(LOOP)) assert.ok(!/[·→✓]/.test(v), `plain status "${v}"`);
+
+// ── The one-time import of the old sheet (hidden State cell, earlier column names) ──
+const oldState = { v: 2, rej: { "u-asha|job-1": { jobId: "job-1", company: "Acme", role: "SDE", ctc: "10", label: "Acme · SDE · 10 LPA", where: WHERE.company, detectedAt: now - 9 * H, at: now - 10 * H, resumeUrl: null, note: "internal", tabId: "t.1", check: "✓ Done properly", doneAt: now - 2 * H } }, checks: {}, verifiedAt: {}, layout: 2, options: ["✓ Acme · SDE · 10 LPA"] };
+const oldHeaders = ["Candidate", "Phone", "Not shortlisted for ▼", "Document shared? ▼", "Updated résumé 1", "Verified 1 ▼", "Verifiable links ▼", "Notes", "State", "Doc ID", "UID"];
+const oldRows = [
+  ["Asha Test", "9000000001", "✓ Acme · SDE · 10 LPA", "Shared on WhatsApp", "My résumé", "Verified ✓", "Strong (GitHub + live)", "call back", JSON.stringify(oldState), "doc-asha", "u-asha"],
+  ["Ravi Test", "9000000002", "", "", "", "", "", "", "", "", "u-ravi"],
+  ["Ravi Test (copy)", "9000000002", "", "", "", "", "", "", "", "", "u-ravi"],
+];
+const parsed = oldRowsFrom(oldHeaders, oldRows, new Map([["0:4", "https://example.com/asha-v2.pdf"]]));
+assert.equal(parsed[0].values[C.shared], "Shared on WhatsApp", "an earlier column name is read as today's");
+assert.equal(parsed[0].values[C.check(1)], VERIFIED.yes, "an earlier dropdown value is read as today's");
+assert.equal(parsed[0].values[C.links], "Strong (GitHub and live)");
+assert.equal(parsed[0].resumes[0], "https://example.com/asha-v2.pdf", "the URL behind a linked cell");
+assert.ok(hadColumn(oldHeaders, C.check(1)) && !hadColumn(oldHeaders, C.quality));
+const imp = importOld(parsed, now);
+assert.equal(imp.length, 2, "one candidate per UID");
+assert.equal(imp[0].docId, "doc-asha");
+assert.equal(imp[0].state.rej["u-asha|job-1"].check, CHECK.ok, "the old check wording maps to the new one");
+assert.equal(imp[0].state.rej["u-asha|job-1"].tabId, "t.1");
+assert.equal((imp[0].state as unknown as { options?: unknown }).options, undefined, "the old dropdown memory is dropped");
+assert.equal(imp[0].sharedAt, now);
+assert.deepEqual(imp[0].inputs.resumes, [{ slot: 1, url: "https://example.com/asha-v2.pdf", verified: VERIFIED.yes }]);
+assert.equal(imp[1].state.rej && Object.keys(imp[1].state.rej).length, 0);
+assert.equal(parseState("not json").v, 2, "a damaged State cell starts again");
+const cells = ownerCells(inputsFrom(parsed[0]));
+assert.deepEqual(Object.keys(cells).sort(), [...OWNER_COLS].sort(), "a rebuilt row has every owner column");
+assert.equal(cells[C.resume(1)], "https://example.com/asha-v2.pdf");
+assert.equal(cells[C.notes], "call back");
+
+// ── The Settings tab ──
+const defaults = { owner: "Owner", alertTo: "", from: "2026-12-15", sourceSheetId: "x".repeat(40), sourceTab: "Tasks" };
+assert.equal(parseDay("15 Dec 2026"), "2026-12-15");
+assert.equal(parseDay("15/12/2026"), "2026-12-15");
+assert.equal(parseDay("2026-12-15"), "2026-12-15");
+assert.equal(parseDay("soon"), null);
+const fresh = readSettings([], {}, defaults);
+assert.ok(fresh.fill && fresh.fill.length === 6, "a new tab is filled: header + 5 settings");
+assert.equal(fresh.values.owner, "Owner");
+const typed = readSettings(
+  [["Setting", "Value"], ["Owner name", "New Owner"], ["Alert emails", "team@example.com, lead@example.com"], ["Tasks from", "not a date"], ["Task list sheet", `https://docs.google.com/spreadsheets/d/${"y".repeat(40)}/edit#gid=0`], ["Task list tab", "Tasks 2027"]],
+  { from: "2026-12-01" },
+  defaults,
+);
+assert.equal(typed.fill, null, "nothing missing: nothing rewritten");
+assert.equal(typed.values.owner, "New Owner");
+assert.equal(typed.values.alertTo, "team@example.com, lead@example.com");
+assert.equal(typed.values.from, "2026-12-01", "an invalid value falls back to the last valid one");
+assert.equal(typed.values.sourceSheetId, "y".repeat(40));
+assert.equal(typed.values.sourceTab, "Tasks 2027");
+assert.deepEqual(typed.problems.map((p) => p.key), ["setting:from"], "and shows as a problem");
+assert.equal(readSettings([["Alert emails", "not-an-email"]], {}, defaults).problems.some((p) => p.key === "setting:alertTo"), true);
+
+// ── Problems and alert emails ──
+const task = (state: string, sheet: string | null) => ({ task: { row: 7, day: "2026-12-20", jobId: "JOB-7", company: "Acme", techStack: "", internalSheetId: sheet, jdUrl: null, doneBy: "", deliveredAt: null }, req: null, state, applicants: 0, sent: 0, company: 0, nxtwave: 0 }) as Parameters<typeof taskProblems>[0][number];
+const tp = taskProblems([task("internal_unreadable", "sheet-1"), task("internal_unreadable", "sheet-1"), task("no_internal_sheet", null), task("ok", "sheet-2")], "robot@example.com");
+assert.deepEqual(tp.map((p) => p.key), ["internal:sheet-1", "no-internal:job-7"], "one problem per sheet, a stable key");
+assert.ok(tp[0].fix.includes("robot@example.com"));
+const al = (key: string, ageH: number, emailedH: number | null): AlertRow => ({ key, text: `Problem ${key}`, fix: "Fix it", firstSeen: now - ageH * H, lastSeen: now, lastEmailed: emailedH === null ? null : now - emailedH * H, resolved: null });
+assert.deepEqual(dueAlerts([al("a", 23, null)], now), [], "no email before a day");
+assert.equal(dueAlerts([al("a", 25, null)], now).length, 1);
+assert.deepEqual(dueAlerts([al("a", 50, 10)], now), [], "at most one email a day per problem");
+assert.equal(dueAlerts([al("a", 50, 25)], now).length, 1);
+assert.equal(dueAlerts([al(PASS_FAILED, 3.5, null)], now).length, 1, "a failing hourly update is emailed after 3 hours");
+assert.deepEqual(dueAlerts([{ ...al("a", 50, null), resolved: now }], now), [], "a fixed problem is not emailed");
+const mail = alertEmail([al("a", 30, null)], "https://docs.google.com/spreadsheets/d/tracker-test/edit", "Owner");
+assert.ok(mail.subject.startsWith("Résumé refinement loop needs attention: Problem a"));
+assert.ok(mail.text.includes("What to do: Fix it.") && mail.text.includes("Owner's sheet keeps its last good data") && mail.text.includes("tracker-test"));
 
 console.log("resume-loop selftest: ok");

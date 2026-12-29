@@ -4,7 +4,7 @@ import { getSheetsWriter, withSheetsRetry } from "@/lib/sheets";
 
 /**
  * Small Sheets helpers for the résumé loop's two spreadsheets (service account, edit access): read a
- * tab by header name, write single cells / rows, set a cell's dropdown. Writes go in batches.
+ * tab by header name, write single cells / rows, a cell with one link per line. Writes go in batches.
  */
 
 /** Sheets calls share the service account's per-minute quota with every other job: retry for about a minute. */
@@ -136,16 +136,6 @@ export const listRule = (values: string[], strict = true): sheets_v4.Schema$Data
   strict,
 });
 
-/** A dropdown (or none, for an empty list) on single cells. */
-export function cellRule(gid: number, row: number, col: number, values: string[]): sheets_v4.Schema$Request {
-  return {
-    setDataValidation: {
-      range: { sheetId: gid, startRowIndex: row - 1, endRowIndex: row, startColumnIndex: col, endColumnIndex: col + 1 },
-      ...(values.length ? { rule: listRule(values) } : {}),
-    },
-  };
-}
-
 /** A note on a cell (the updated-résumé check). */
 export function cellNote(gid: number, row: number, col: number, note: string): sheets_v4.Schema$Request {
   return {
@@ -162,4 +152,23 @@ export async function batch(spreadsheetId: string, requests: sheets_v4.Schema$Re
     const part = requests.slice(i, i + 300);
     await sr(() => getSheetsWriter().spreadsheets.batchUpdate({ spreadsheetId, requestBody: { requests: part } }));
   }
+}
+
+/** One cell of text with links on parts of it (textFormatRuns), e.g. one link per line. */
+export function richCell(gid: number, row: number, col: number, text: string, links: { start: number; end: number; uri: string }[]): sheets_v4.Schema$Request {
+  const runs: sheets_v4.Schema$TextFormatRun[] = [];
+  let at = 0;
+  for (const l of links) {
+    if (l.start > at) runs.push({ startIndex: at, format: {} });
+    runs.push({ startIndex: l.start, format: { link: { uri: l.uri } } });
+    at = l.end;
+  }
+  if (runs.length && at < text.length) runs.push({ startIndex: at, format: {} });
+  return {
+    updateCells: {
+      range: { sheetId: gid, startRowIndex: row - 1, endRowIndex: row, startColumnIndex: col, endColumnIndex: col + 1 },
+      rows: [{ values: [{ userEnteredValue: { stringValue: text }, textFormatRuns: runs }] }],
+      fields: "userEnteredValue,textFormatRuns",
+    },
+  };
 }
