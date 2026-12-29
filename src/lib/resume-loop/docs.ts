@@ -94,6 +94,9 @@ export async function createDoc(folderId: string, uid: string, name: string): Pr
   return id;
 }
 
+/** Anyone with the link can view: repairs a document whose sharing failed right after it was made. */
+export const ensureLinkView = (id: string): Promise<void> => shareViewOnly(id);
+
 async function update(id: string, requests: Record<string, unknown>[]): Promise<docs_v1.Schema$Response[]> {
   if (!requests.length) return [];
   await pace();

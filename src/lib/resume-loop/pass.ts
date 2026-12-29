@@ -23,7 +23,7 @@ import {
 } from "./config";
 import { tabBlocks } from "./content";
 import type { Rejection } from "./detect";
-import { addTabs, createDoc, type DocTab, docsReady, docUrl, listDocs, migrateDoc, readDoc, tabUrl } from "./docs";
+import { addTabs, createDoc, type DocTab, docsReady, docUrl, ensureLinkView, listDocs, migrateDoc, readDoc, tabUrl } from "./docs";
 import { alertEmail, docErrorsProblem, DOCS_ACCOUNT, dueAlerts, failedProblem, type Problem, taskProblems } from "./health";
 import { loadAndDetect } from "./load";
 import {
@@ -289,6 +289,8 @@ async function runPass(opts: { docs?: boolean; now?: number; log?: (s: string) =
               r.st.docId = await createDoc(folder, r.st.uid, r.st.name);
               r.st.state.layout = 2;
               created.add(r);
+            } else {
+              await ensureLinkView(r.st.docId);
             }
             const tabs = await readDoc(r.st.docId);
             const used = new Set(Object.values(r.st.state.rej).map((s) => s.tabId).filter((t): t is string => Boolean(t)));

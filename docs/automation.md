@@ -335,7 +335,8 @@ updated résumé, Done (an approved résumé after the latest company). A new co
 
 **Documents** (team account mockinterviews2; the Docs API is off in the service account's project): one Google
 Doc per candidate in `RESUME_LOOP_DOCS_FOLDER_ID`, anyone with the link can view, found again by Drive
-appProperties `rlUid`. One tab per job holding only "Company · Role · CTC"; the owner writes below it.
+appProperties `rlUid`. The owner is an Editor of the folder, so every document, new ones too, inherits edit
+access. A document whose link sharing failed when it was made is shared again when its next tab is added. One tab per job holding only "Company · Role · CTC"; the owner writes below it.
 *Feedback written* = at least 3 real points (4+ words each) or 25 words below the first line. Only documents
 whose Drive modifiedTime changed are re-read.
 
@@ -364,7 +365,8 @@ once a day per problem, until it is fixed.
 | The hourly update failed: … | Tried again every 10 minutes; check the task list sheet is shared and its tab name matches Settings |
 
 **Handing over to a new owner.** Change "Owner name" in the Settings tab (and "Alert emails" if needed), and
-give the new owner edit access to the sheet. Nothing else: no code change, no deploy.
+give the new owner edit access to the sheet and to the documents folder (Editor, on the folder itself).
+Nothing else: no code change, no deploy.
 
 **Tracker** (anyone with the link can view), rewritten every pass: Dashboard (health, summary of the current
 pool, shortlisting tasks covered and why a task has no cases), Candidates, By company, Waiting over 48 hours,
