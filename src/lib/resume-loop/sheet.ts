@@ -172,3 +172,19 @@ export function richCell(gid: number, row: number, col: number, text: string, li
     },
   };
 }
+
+/**
+ * A date cell (IST day of [ms], or empty) with its "d mmm yyyy" format set on the cell itself: a typed
+ * date would make Sheets pick its own format (2026-12-18), and the pass would rewrite it every hour.
+ */
+export function dateCell(gid: number, row: number, col: number, ms: number | null): sheets_v4.Schema$Request {
+  const day = ms === null ? null : new Date(ms + 330 * 60_000);
+  const serial = day ? Date.UTC(day.getUTCFullYear(), day.getUTCMonth(), day.getUTCDate()) / 86400_000 + 25569 : null;
+  return {
+    updateCells: {
+      range: { sheetId: gid, startRowIndex: row - 1, endRowIndex: row, startColumnIndex: col, endColumnIndex: col + 1 },
+      rows: [{ values: [{ ...(serial === null ? {} : { userEnteredValue: { numberValue: serial } }), userEnteredFormat: { numberFormat: { type: "DATE", pattern: "d mmm yyyy" } } }] }],
+      fields: "userEnteredValue,userEnteredFormat.numberFormat",
+    },
+  };
+}

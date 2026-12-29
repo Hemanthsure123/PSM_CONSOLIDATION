@@ -43,7 +43,7 @@ import {
   type Stored,
 } from "./model";
 import { checkUpdatedResume, linksRating } from "./resume-check";
-import { batch, cellNote, type CellWrite, readLinks, readTable, richCell, sr, writeCells } from "./sheet";
+import { batch, cellNote, type CellWrite, dateCell, readLinks, readTable, richCell, sr, writeCells } from "./sheet";
 import { applySettings, ensureWorkingLayout, readNewestBackup } from "./setup";
 import * as store from "./store";
 import { writeTracker } from "./tracker";
@@ -70,7 +70,6 @@ const dayText = (ms: number) => {
   const d = new Date(ms + IST);
   return `${d.getUTCDate()} ${MON[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
 };
-const isoDay = (ms: number) => new Date(ms + IST).toISOString().slice(0, 10);
 const stampText = (ms: number) => {
   const d = new Date(ms + IST);
   return `'${d.getUTCDate()} ${MON[d.getUTCMonth()]}, ${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
@@ -435,7 +434,10 @@ async function runPass(opts: { docs?: boolean; now?: number; log?: (s: string) =
     }
     put(C.companies, rej.length || "", rej.length ? String(rej.length) : "");
     put(C.written, rej.length ? written : "", rej.length ? String(written) : "");
-    put(C.latest, rej.length ? isoDay(rej[0].at) : "", rej.length ? dayText(rej[0].at) : "");
+    if (cur(C.latest) !== (rej.length ? dayText(rej[0].at) : "")) {
+      requests.push(dateCell(gid, n, col(C.latest), rej.length ? rej[0].at : null));
+      changed = true;
+    }
     if (st.docId) {
       docLinks.set(st.uid, docUrl(st.docId));
       if (cur(C.doc) !== "Open document") {
@@ -517,15 +519,16 @@ async function runPass(opts: { docs?: boolean; now?: number; log?: (s: string) =
   if (res.docs === "unavailable") res.problems.push(DOCS_ACCOUNT);
   if (docErrors) res.problems.push(docErrorsProblem(docErrors));
 
-  // A pass without documents (by hand) resolves nothing: only the server's full pass knows all is well.
-  await store.touchAlerts(res.problems, Boolean(opts.docs));
+  // Only the server's full pass records problems: a pass by hand (no documents, no team account) can't
+  // read everything the server can, so it would report problems that aren't there.
+  if (opts.docs) await store.touchAlerts(res.problems, true);
   try {
     await writeTracker({ kpis: kpis(candidates, allRejections, loops, now), tasks: det.tasks, candidates, rejections: allRejections, loops, docs: docLinks, health: await store.openAlerts(), months: await store.monthly(), now });
   } catch (e) {
     const p: Problem = { key: "tracker", text: `The tracker could not be updated: ${short(e)}`, fix: "Check that the tracker sheet still exists and is shared with the service account (Editor)" };
     res.problems.push(p);
     res.errors.push(`tracker: ${short(e)}`);
-    await store.touchAlerts([p], false);
+    if (opts.docs) await store.touchAlerts([p], false);
   }
   res.ms = Date.now() - t0;
   return res;

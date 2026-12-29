@@ -372,5 +372,5 @@ By month (the whole history from the database, people who left the pool included
 
 **Setup / by hand.** `npx tsx scripts/resume-loop-setup.ts` (folder, sheets, sharing, layout; prints the env ids);
 `npx tsx scripts/resume-loop-pass.ts [--docs]` (one pass; `--docs` needs the team account, i.e. the server; a
-pass without documents resolves no alerts). Test: `npx tsx scripts/resume-loop-selftest.ts`.
+pass by hand records no alerts). Test: `npx tsx scripts/resume-loop-selftest.ts`.
 
